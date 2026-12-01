@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "corpus": "shingikai",
+  "id": "mlit_s204_dourogijyutsu01_20261030",
+  "date": "2026-10-30",
+  "title": "第２８回社会資本整備審議会 道路分科会 道路技術小委員会（2026年10月30日）",
+  "organization": "国土交通省",
+  "committee": "第２８回社会資本整備審議会 道路分科会 道路技術小委員会",
+  "url": "https://www.mlit.go.jp/policy/shingikai/road01_sg_000819.html",
+  "laws": [
+    {
+      "law_id": "327CO0000000479",
+      "title": "道路法施行令"
+    },
+    {
+      "law_id": "327M50004000025",
+      "title": "道路法施行規則"
+    },
+    {
+      "law_id": "345CO0000000320",
+      "title": "道路構造令"
+    },
+    {
+      "law_id": "413M60000800103",
+      "title": "車道及び側帯の舗装の構造の基準に関する省令"
+    },
+    {
+      "law_id": "508M60000800077",
+      "title": "車道及び側帯の舗装の構造の基準に関する省令"
+    },
+    {
+      "law_id": "327AC1000000180",
+      "title": "道路法"
+    }
+  ],
+  "speakers": []
+}
