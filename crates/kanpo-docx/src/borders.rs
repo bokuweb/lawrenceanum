@@ -119,18 +119,21 @@ fn direction(t: &Table) -> Option<bool> {
     }
 }
 fn tolerance(t: &Table, words: &[Word]) -> Option<f64> {
-    let mut sizes = t
-        .cells
-        .iter()
-        .flat_map(|c| &c.words)
-        .filter_map(|&id| words.get(id))
-        .filter(|w| w.status == WordStatus::Used)
-        .filter_map(|w| {
-            let [x, y, r, b] = w.source_box;
-            let em = (r - x).min(b - y) as f64;
-            (em.is_finite() && em > 0.).then_some(em)
-        })
-        .collect::<Vec<_>>();
+    let ems = |ids: &mut dyn Iterator<Item = &Word>| {
+        ids.filter(|w| w.status == WordStatus::Used)
+            .filter_map(|w| {
+                let [x, y, r, b] = w.source_box;
+                let em = (r - x).min(b - y) as f64;
+                (em.is_finite() && em > 0.).then_some(em)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut sizes = ems(&mut t.cells.iter().flat_map(|c| &c.words).filter_map(|&id| words.get(id)));
+    // A continued fragment can hold only blank cells; the page's own text
+    // then gives the type size.
+    if sizes.is_empty() {
+        sizes = ems(&mut words.iter());
+    }
     sizes.sort_by(f64::total_cmp);
     let em = *sizes.get(sizes.len() / 2)?;
     let minimum = t
@@ -208,11 +211,10 @@ fn segments(source: &kanpo_pdf::XObjectPageSources) -> Vec<Segment> {
         }) else {
             continue;
         };
-        if !phase.as_f64().is_some_and(f64::is_finite)
-            || array.is_empty()
-            || !draw.clips.is_empty()
-            || !opaque(draw)
-        {
+        let Some(visible) = clip_box(&draw.clips) else {
+            continue;
+        };
+        if !phase.as_f64().is_some_and(f64::is_finite) || array.is_empty() || !opaque(draw) {
             continue;
         }
         let Some(path) = source.page().paths.get(draw.path) else {
@@ -227,6 +229,15 @@ fn segments(source: &kanpo_pdf::XObjectPageSources) -> Vec<Segment> {
             continue;
         }
         let size = (path.line_width * 8.).round().clamp(1., 96.) as u8;
+        // The shortest gap of the pattern: a break in the stroke no longer
+        // than this reads as one more gap of the same dashed line.
+        let off = array
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .chain(if array.len() % 2 == 1 { &array[..] } else { &[] })
+            .filter_map(kanpo_pdf::Object::as_f64)
+            .fold(f64::INFINITY, f64::min);
         let mut own = Vec::new();
         let mut valid = true;
         for sub in &path.subpaths {
@@ -248,6 +259,9 @@ fn segments(source: &kanpo_pdf::XObjectPageSources) -> Vec<Segment> {
                     valid = false;
                     break;
                 }
+                let Some((a, b)) = visible.map_or(Some((a, b)), |clip| clipped(a, b, clip)) else {
+                    continue;
+                };
                 if (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) > 0.01 {
                     own.push(Segment {
                         a,
@@ -265,10 +279,113 @@ fn segments(source: &kanpo_pdf::XObjectPageSources) -> Vec<Segment> {
         }
         // A lone dashed text underline supplies no table enclosure evidence.
         if valid && own.len() >= 2 {
-            out.extend(own);
+            out.extend(own.into_iter().map(|s| (s, off)));
         }
     }
-    out
+    joined(out)
+}
+/// One dashed line drawn in pieces (separate paths, or one path cut by
+/// rectangular clips) is a single side when its pieces are collinear, of one
+/// width, and meet within a gap of their own dash pattern. Sides of a closed
+/// rectangle stay as drawn.
+fn joined(pieces: Vec<(Segment, f64)>) -> Vec<Segment> {
+    let (frames, mut pieces): (Vec<_>, Vec<_>) = pieces.into_iter().partition(|(s, _)| s.frame.is_some());
+    let axis = |s: &Segment| usize::from((s.a[0] - s.b[0]).abs() <= 0.01);
+    let span = |s: &Segment| {
+        let k = axis(s);
+        (s.a[k].min(s.b[k]), s.a[k].max(s.b[k]))
+    };
+    pieces.sort_by(|(x, _), (y, _)| {
+        (axis(x), x.size)
+            .cmp(&(axis(y), y.size))
+            .then(x.a[1 - axis(x)].total_cmp(&y.a[1 - axis(y)]))
+            .then(span(x).0.total_cmp(&span(y).0))
+    });
+    let mut out: Vec<(Segment, f64)> = Vec::new();
+    for (s, off) in pieces {
+        if let Some((last, last_off)) = out.last_mut() {
+            let k = axis(&s);
+            if axis(last) == k
+                && last.size == s.size
+                && (last.a[1 - k] - s.a[1 - k]).abs() <= 0.01
+                && span(&s).0 - span(last).1 <= off.min(*last_off)
+            {
+                let hi = span(last).1.max(span(&s).1);
+                let lo = span(last).0;
+                last.a[k] = lo;
+                last.b[k] = hi;
+                *last_off = off.min(*last_off);
+                continue;
+            }
+        }
+        out.push((s, off));
+    }
+    frames.into_iter().chain(out).map(|(s, _)| s).collect()
+}
+/// The visible area of a draw: `Some(None)` when nothing clips it, the
+/// intersection of its clips when each is one complete axis-aligned rectangle,
+/// and `None` for any other clip, whose visible part this writer cannot know.
+fn clip_box(clips: &[kanpo_pdf::ImageSourceClip]) -> Option<Option<[f64; 4]>> {
+    let mut out: Option<[f64; 4]> = None;
+    for clip in clips {
+        if !clip.geometry_complete || clip.origin != kanpo_pdf::ImageClipOrigin::Path {
+            return None;
+        }
+        // A lone moveto after the rectangle paints and clips nothing.
+        let [rect] = clip
+            .subpaths
+            .iter()
+            .filter(|s| s.points.len() > 1)
+            .collect::<Vec<_>>()[..]
+        else {
+            return None;
+        };
+        if rect.curved || !rect.closed {
+            return None;
+        }
+        let mut points = rect.points.clone();
+        if points.first() != points.last() {
+            points.push(points[0]);
+        }
+        let sides = points
+            .windows(2)
+            .filter(|p| (p[0][0] - p[1][0]).abs().max((p[0][1] - p[1][1]).abs()) > 0.01)
+            .map(|p| Segment {
+                a: p[0],
+                b: p[1],
+                size: 0,
+                frame: None,
+            })
+            .collect::<Vec<_>>();
+        let r = rectangle(&sides)?;
+        out = Some(match out {
+            None => r,
+            Some(o) => [o[0].max(r[0]), o[1].max(r[1]), o[2].min(r[2]), o[3].min(r[3])],
+        });
+    }
+    Some(out)
+}
+/// The part of an axis-aligned side inside `clip`, if any.
+fn clipped(a: [f64; 2], b: [f64; 2], clip: [f64; 4]) -> Option<([f64; 2], [f64; 2])> {
+    let axis = usize::from((a[0] - b[0]).abs() <= 0.01);
+    let across = 1 - axis;
+    if a[across] < clip[across] || a[across] > clip[across + 2] {
+        return None;
+    }
+    let (lo, hi) = (
+        a[axis].min(b[axis]).max(clip[axis]),
+        a[axis].max(b[axis]).min(clip[axis + 2]),
+    );
+    if hi - lo <= 0.01 {
+        return None;
+    }
+    let (mut a, mut b) = (a, b);
+    if a[axis] <= b[axis] {
+        (a[axis], b[axis]) = (lo, hi);
+    } else {
+        (a[axis], b[axis]) = (hi, lo);
+    }
+    Some((a, b))
 }
 /// A closed subpath of exactly four axis-aligned sides that trace one rectangle.
 fn rectangle(sides: &[Segment]) -> Option<[f64; 4]> {
