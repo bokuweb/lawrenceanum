@@ -1724,6 +1724,44 @@ mod tests {
         }
     }
 
+    /// The text of each two-lines-in-one run, in document order.
+    fn combined_runs(doc: &str) -> Vec<String> {
+        doc.split("<w:r>")
+            .filter(|r| r.contains("w:combine=\"1\""))
+            .map(|r| {
+                r.split("<w:t xml:space=\"preserve\">")
+                    .skip(1)
+                    .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unequal_two_lane_splits_keep_every_character_on_its_source_lane() {
+        // Word lays combined text out in equal halves; the shorter lane ends
+        // with ideographic spaces so each half is exactly one source lane.
+        // The left lane of the first runs past the right lane to the column
+        // bottom and ends at the head of the next column (「員」」).
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-12.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let pad = |n| "\u{3000}".repeat(n);
+        assert_eq!(
+            combined_runs(&doc),
+            [
+                format!("「カジノ管理委員会委員長及び委員{}サイバー通信情報監理委員会委員長及び委員」", pad(5)),
+                format!("「カジノ管理委員会に置かれる事務局{}サイバー通信情報監理委員会に置かれる事務局」", pad(5)),
+            ]
+        );
+        assert!(!doc.contains("委員・サイバー") && !doc.contains("事務局・サイバー"));
+        // An enclosed citation's lanes, separated by the renderer with a
+        // space and right lane spaced out in the source (運　輸　省　令).
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-16.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        assert_eq!(combined_runs(&doc), [format!("運輸省令{}経済安定本部令", pad(3))]);
+        assert!(doc.contains("（昭和二十四年</w:t></w:r><w:r>"));
+    }
+
     #[test]
     fn a_two_lane_heading_split_is_two_lines_in_one_without_a_joiner() {
         // 「内閣府」and「財務省」are set as two lanes inside one heading line.

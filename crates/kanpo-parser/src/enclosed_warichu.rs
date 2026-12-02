@@ -22,7 +22,16 @@ fn brackets(text: &str, stack: &mut Vec<char>) -> bool {
     true
 }
 
-pub(super) fn merge(cols: &mut Vec<Col>, rules: &PageRules) -> Vec<(usize, usize)> {
+/// A merged enclosed block by column id: the bracketed parent columns and
+/// the physical lanes between them, right lane first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Lanes {
+    pub above: usize,
+    pub lanes: Vec<Vec<usize>>,
+    pub below: usize,
+}
+
+pub(super) fn merge(cols: &mut Vec<Col>, rules: &PageRules) -> (Vec<(usize, usize)>, Vec<Lanes>) {
     let mut seen = std::collections::HashSet::new();
     if cols.iter().any(|c| {
         !seen.insert(c.id)
@@ -44,7 +53,7 @@ pub(super) fn merge(cols: &mut Vec<Col>, rules: &PageRules) -> Vec<(usize, usize
             .iter()
             .any(|r| !r.iter().all(|v| v.is_finite()) || r[2] <= r[0] || r[3] <= r[1])
     {
-        return vec![];
+        return (vec![], vec![]);
     }
     let mut proposals = vec![];
     for (a, above) in cols.iter().enumerate() {
@@ -171,12 +180,13 @@ pub(super) fn merge(cols: &mut Vec<Col>, rules: &PageRules) -> Vec<(usize, usize
             if !brackets(&text, &mut inner) || inner != opened {
                 continue;
             }
-            proposals.push((a, b, members, text));
+            proposals.push((a, b, members, text, lanes));
         }
     }
     let mut merged = vec![];
+    let mut observed = vec![];
     let mut gone = std::collections::HashSet::new();
-    for (i, (a, b, ids, text)) in proposals.iter().enumerate() {
+    for (i, (a, b, ids, text, lanes)) in proposals.iter().enumerate() {
         // Hold all competing interpretations, including overlaps with a parent.
         if proposals.iter().enumerate().any(|(j, q)| {
             i != j
@@ -192,6 +202,11 @@ pub(super) fn merge(cols: &mut Vec<Col>, rules: &PageRules) -> Vec<(usize, usize
         let root = *a;
         let root_id = cols[root].id;
         let text = format!("{}{}{}", cols[*a].text, text, cols[*b].text);
+        observed.push(Lanes {
+            above: root_id,
+            lanes: lanes.iter().map(|l| l.iter().map(|&i| cols[i].id).collect()).collect(),
+            below: cols[*b].id,
+        });
         for &id in ids.iter().chain([b]) {
             merged.push((cols[id].id, root_id));
             gone.insert(id);
@@ -211,7 +226,7 @@ pub(super) fn merge(cols: &mut Vec<Col>, rules: &PageRules) -> Vec<(usize, usize
         i += 1;
         keep
     });
-    merged
+    (merged, observed)
 }
 
 pub(super) fn expand(

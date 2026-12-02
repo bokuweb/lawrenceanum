@@ -835,7 +835,26 @@ impl Stream {
         }
         Some((flags,words))
         })();
-        if let Some((flags,words))=direct {self.flags.extend(flags);self.words.extend(words);return;}
+        // A two-lane split that ends the previous line continues into this
+        // one when this line starts with the source Word of a candidate head.
+        if let Some(last)=self.projections.last_mut().filter(|r|r.offset+r.tokens.len()==offset) {
+            let first=if direct.is_some() {ids.first().copied()} else {projection.as_ref().and_then(|r|match r.tokens.first()?.origin {
+                crate::source_line_projection::Origin::Word{word,scalar:0}=>Some(word),_=>None})};
+            for split in &mut last.splits {
+                let heads=split.next.iter().filter(|(id,n)|first==Some(*id)&&page.words.get(*id).is_some_and(|w|compact(&w.text).chars().count()==*n)).collect::<Vec<_>>();
+                if let [(_,n)]=heads[..] {split.head=*n;}
+                split.next.clear();
+            }
+        }
+        if let Some((flags,words))=direct {
+            self.flags.extend(flags);self.words.extend(words);
+            // A line read straight from its Words keeps its projection only
+            // to carry the source lanes of a two-lane split.
+            if let Some(mut record)=projection.filter(|r|!r.splits.is_empty()&&crate::source_line_projection::value(&r.tokens)==text) {
+                record.offset=offset;self.projections.push(record);
+            }
+            return;
+        }
         let recovered=projection.and_then(|mut record|{
             if crate::source_line_projection::value(&record.tokens)!=text{return None;}
             let mut flags=Vec::new();let mut words:Vec<(SourceWord,usize,usize)>=Vec::new();
@@ -859,6 +878,16 @@ impl Stream {
             self.flags.extend(flags);self.words.extend(words);self.projections.push(record);
         } else {self.complete=false;}
     }
+}
+
+/// Two Words of one line set side by side across the same extent: the
+/// lanes of a split (割注・分行) that needs the forward projection.
+fn two_lanes(page:&PageTrace,ids:&[usize])->bool{
+    let words=ids.iter().filter_map(|&id|page.words.get(id)).collect::<Vec<_>>();
+    words.iter().any(|a|words.iter().any(|b|{
+        let w=a.x1-a.x0;
+        (a.x0-b.x1).abs()<=w*0.05 && (b.x1-b.x0-w).abs()<=w*0.05 && a.y0<b.y1-w*0.5 && b.y0<a.y1-w*0.5
+    }))
 }
 
 fn annotations(
@@ -1114,7 +1143,8 @@ fn recover(
             if let Some(table)=&line.table {table.cells.iter().any(|c|{
                 crate::source_line_projection::ordered_cell(page,c).is_none_or(|ids|ids.iter().filter_map(|&id|page.words.get(id)).map(|w|compact(&w.text)).collect::<String>()!=compact(&c.text))
             })}
-            else {line.words.iter().filter_map(|&id|page.words.get(id)).map(|w|compact(&w.text)).collect::<String>()!=compact(&line.text)}
+            else {line.words.iter().filter_map(|&id|page.words.get(id)).map(|w|compact(&w.text)).collect::<String>()!=compact(&line.text)
+                || two_lanes(page,&line.words)}
         });
         let projection=if needs_projection {node.map(|node|crate::source_line_projection::Page::new(node,source.page().width as f32,source.page().height as f32,input,source))}else{None};
         let auxiliary=projection.as_ref().map(|p|p.auxiliary_locations(page)).unwrap_or_default();

@@ -36,16 +36,33 @@ pub(crate) type Text = Vec<Token>;
 pub(crate) struct Capture {
     pub entries: BTreeMap<usize, Text>,
     pub prefixes: Vec<Prefix>,
-    /// Two-lane splits whose lanes the column merge consumed completely:
-    /// entry tokens and the token range of each lane (right lane first).
-    pub splits: BTreeMap<usize, (Text, [std::ops::Range<usize>; 2])>,
+    /// Two-lane splits observed by the column merge, by owner column.
+    pub splits: BTreeMap<usize, Pending>,
+}
+/// A two-lane split as the column merge saw it. `text` is the owner entry
+/// and `lanes` the token range of each lane in it (right lane first). The
+/// left lane continues into the entry of `rest` (its own column's glyphs
+/// below the right lane) and then into one of `next` (the head of a later
+/// column), when those entries directly follow it in a projected line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pending {
+    pub text: Text,
+    pub lanes: [std::ops::Range<usize>; 2],
+    pub rest: Option<(usize, Text)>,
+    pub next: Vec<(usize, Text)>,
 }
 /// A two-lane split (割注・分行) inside a projected line: token ranges of the
 /// right and the left lane in source reading order. Tokens between them are
-/// the renderer's joiner.
+/// the renderer's joiner. The left lane may continue for `head` scalars
+/// into the next line of the field, the head of a later column whose
+/// source Word starts that line (see [`Capture::two`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Split {
     pub lanes: [std::ops::Range<usize>; 2],
+    pub head: usize,
+    /// Candidate heads (source Word, scalar count) while the next line is
+    /// unknown; resolved into `head` by the field stream.
+    pub next: Vec<(usize, usize)>,
 }
 #[derive(Clone)]
 pub(crate) struct Prefix {
@@ -121,6 +138,36 @@ impl Capture {
                 continue;
             };
             self.entries.insert(c.id, word_tokens(w));
+        }
+    }
+    /// Seed each merged enclosed block of exactly two lanes from its source
+    /// Words. The renderer separates the lanes with an ideographic space;
+    /// the lanes are the token ranges between the bracketed parents.
+    pub fn enclosed(&mut self, cols: &[Col], words: &[Word], merged: &[crate::vertical::enclosed_warichu::Lanes]) {
+        for m in merged {
+            let observed = (|| {
+                let [right, left] = &m.lanes[..] else { return None };
+                let tokens = |id: &usize| words.get(*id).filter(|w| w.id == *id).map(word_tokens);
+                let mut out = tokens(&m.above)?;
+                let mut lanes = [0..0, 0..0];
+                for (k, lane) in [right, left].into_iter().enumerate() {
+                    if k == 1 {
+                        out.push(Token { character: '\u{3000}', origin: Origin::Whitespace });
+                    }
+                    let start = out.len();
+                    for id in lane {
+                        out.extend(tokens(id)?);
+                    }
+                    lanes[k] = start..out.len();
+                }
+                out.extend(tokens(&m.below)?);
+                let [owner] = cols.iter().filter(|c| c.id == m.above).collect::<Vec<_>>()[..] else { return None };
+                (value(&out) == owner.text && lanes.iter().all(|l| !l.is_empty())).then_some((out, lanes))
+            })();
+            if let Some((text, lanes)) = observed {
+                self.splits.insert(m.above, Pending { text: text.clone(), lanes, rest: None, next: vec![] });
+                self.entries.insert(m.above, text);
+            }
         }
     }
     fn get(&self, c: &Col) -> Option<Text> {
@@ -233,14 +280,82 @@ impl Capture {
             self.entries.remove(&cols[id].id);
         }
         if let Some((text, rest, lanes)) = observed {
-            // A left lane that continues past the right lane (its remainder
-            // returns to the column) has an extent this merge does not know.
-            if rest.is_empty() {
-                self.splits.insert(right.id, (text.clone(), lanes));
+            if let Some((rest, next)) = self.left_lane(cols, spaced, left, right, &rest) {
+                let pending = Pending { text: text.clone(), lanes, rest, next };
+                self.splits.insert(right.id, pending);
             }
             self.entries.insert(right.id, text);
             self.entries.extend(rest);
         }
+    }
+    /// Where the left lane goes after the right lane ends, from glyph
+    /// geometry only; `None` when its extent is unknown. The merge returns
+    /// a left column's glyphs below the right lane to the parent column
+    /// (`rest`); they stay on the lane when that column is exactly one lane
+    /// wide at the lane position. A lane that ends a column, with nothing
+    /// directly below it, may continue at the head of a later column: a
+    /// lane-wide column whose right edge is the centre of the parent column
+    /// that resumes directly below it, with nothing directly above it and
+    /// no right lane beside it.
+    fn left_lane(
+        &self,
+        cols: &[Col],
+        spaced: &[usize],
+        left: &[usize],
+        right: &Col,
+        rest: &BTreeMap<usize, Text>,
+    ) -> Option<(Option<(usize, Text)>, Vec<(usize, Text)>)> {
+        let w = right.x1 - right.x;
+        let eps = w * 0.05;
+        let near = |a: f32, b: f32| (a - b).abs() <= eps;
+        let [lane] = left else {
+            return rest.is_empty().then(|| (None, vec![]));
+        };
+        let c = &cols[*lane];
+        let rest = match rest.iter().next() {
+            None => None,
+            Some((&id, tokens)) if rest.len() == 1 && id == c.id && near(c.x, right.x - w) && near(c.x1, right.x) => {
+                Some((id, tokens.clone()))
+            }
+            Some(_) => return None,
+        };
+        let member = |j: usize| spaced.contains(&j) || left.contains(&j);
+        // The merge accepts a left lane with a remainder without seeing the
+        // parent column; the lanes are a split only beside a parent column
+        // (centred between them) that ends directly above or resumes
+        // directly below them.
+        let top = c.y.min(right.y);
+        let parent = cols.iter().enumerate().any(|(j, p)| {
+            !member(j)
+                && near((p.x + p.x1) / 2., right.x)
+                && ((p.y1 - top).abs() < w * 0.75 || (p.y - c.y1.max(right.y1)).abs() < w * 0.75)
+        });
+        if rest.is_some() && !parent {
+            return None;
+        }
+        let overlaps = |p: &Col, x0: f32, x1: f32| p.x < x1 - eps && p.x1 > x0 + eps;
+        let bottom = c.y1.max(right.y1);
+        let below = cols.iter().enumerate().any(|(j, p)| {
+            !member(j) && overlaps(p, c.x, right.x1) && p.y >= bottom - eps && p.y < bottom + w * 1.5
+        });
+        let mut next = Vec::new();
+        for (j, q) in cols.iter().enumerate() {
+            if below || member(j) || q.x1 > c.x + eps || !near(q.x1 - q.x, w) {
+                continue;
+            }
+            let centre = q.x1;
+            let parent = cols.iter().any(|p| near((p.x + p.x1) / 2., centre) && (p.y - q.y1).abs() < w * 0.75);
+            let above = cols.iter().enumerate().any(|(k, p)| {
+                k != j && overlaps(p, q.x, centre + w) && p.y1 <= q.y + eps && p.y1 > q.y - w * 1.5
+            });
+            let beside = cols.iter().any(|p| near(p.x, centre) && near(p.x1 - p.x, w) && p.y < q.y1 && p.y1 > q.y);
+            if parent && !above && !beside {
+                if let Some(tokens) = self.get(q) {
+                    next.push((q.id, tokens));
+                }
+            }
+        }
+        Some((rest, next))
     }
 }
 
@@ -409,12 +524,14 @@ impl Page {
     /// occurs once on a page, so a split matches at most one position.
     pub fn splits(&self, tokens: &[Token]) -> Vec<Split> {
         let mut out = Vec::new();
-        for (id, (text, lanes)) in &self.capture.splits {
-            if self.capture.entries.get(id) != Some(text) {
+        let unchanged = |(id, text): &(usize, Text)| self.capture.entries.get(id) == Some(text);
+        let compact = |text: &[Token]| text.iter().filter(|t| !t.character.is_whitespace()).cloned().collect::<Vec<_>>();
+        for (id, Pending { text, lanes, rest, next }) in &self.capture.splits {
+            if self.capture.entries.get(id) != Some(text) || rest.as_ref().is_some_and(|r| !unchanged(r)) {
                 continue;
             }
             // Projections drop whitespace; map lane ranges to compact indices.
-            let mut compact = Vec::new();
+            let mut own = Vec::new();
             let mut ranges = [usize::MAX..0, usize::MAX..0];
             for (i, t) in text.iter().enumerate() {
                 if t.character.is_whitespace() {
@@ -422,21 +539,41 @@ impl Page {
                 }
                 for (lane, range) in lanes.iter().zip(&mut ranges) {
                     if lane.contains(&i) {
-                        range.start = range.start.min(compact.len());
-                        range.end = compact.len() + 1;
+                        range.start = range.start.min(own.len());
+                        range.end = own.len() + 1;
                     }
                 }
-                compact.push(t);
+                own.push(t.clone());
             }
-            if compact.is_empty() || ranges.iter().any(|r| r.start >= r.end) {
+            // Only a left lane that ends the owner entry continues: into its
+            // remainder, which follows it in the line, then possibly into a
+            // later column's head.
+            let tail = ranges[1].end == own.len();
+            if own.is_empty() || ranges.iter().any(|r| r.start >= r.end) || (!tail && (rest.is_some() || !next.is_empty())) {
                 continue;
             }
-            let found = (0..=tokens.len().saturating_sub(compact.len()))
-                .filter(|&at| tokens.get(at..at + compact.len()).is_some_and(|w| w.iter().eq(compact.iter().copied())))
+            own.extend(rest.iter().flat_map(|(_, t)| compact(t)));
+            let found = (0..=tokens.len().saturating_sub(own.len()))
+                .filter(|&at| tokens.get(at..at + own.len()) == Some(&own[..]))
                 .collect::<Vec<_>>();
-            if let [at] = found[..] {
-                out.push(Split { lanes: ranges.map(|r| r.start + at..r.end + at) });
+            let [at] = found[..] else { continue };
+            let after = &tokens[at + own.len()..];
+            let heads = next
+                .iter()
+                .filter(|n| unchanged(n))
+                .map(|(_, t)| compact(t))
+                .filter(|t| !t.is_empty() && after.starts_with(t))
+                .collect::<Vec<_>>();
+            let mut more = Vec::new();
+            if tail {
+                ranges[1].end = own.len();
+                if let [head] = &heads[..] {
+                    ranges[1].end += head.len();
+                } else if after.is_empty() {
+                    more = next.iter().filter(|n| unchanged(n)).map(|(id, t)| (*id, compact(t).len())).filter(|n| n.1 > 0).collect();
+                }
             }
+            out.push(Split { lanes: ranges.map(|r| r.start + at..r.end + at), head: 0, next: more });
         }
         out.sort_by_key(|s| s.lanes[0].start);
         out
