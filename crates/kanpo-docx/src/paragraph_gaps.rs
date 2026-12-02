@@ -19,6 +19,16 @@ pub(crate) struct Geometry {
 }
 
 pub(crate) fn geometry(page: &PageTrace, line: &Line, counts: &BTreeMap<usize, usize>) -> Option<Geometry> {
+    let boxes = line_boxes(page, line, counts)?;
+    flow(&boxes)
+}
+
+/// Original word boxes of a line whose words are all bound to it exactly once.
+fn line_boxes(
+    page: &PageTrace,
+    line: &Line,
+    counts: &BTreeMap<usize, usize>,
+) -> Option<Vec<[f32; 4]>> {
     if line.table.is_some() || line.words.is_empty() {
         return None;
     }
@@ -32,9 +42,22 @@ pub(crate) fn geometry(page: &PageTrace, line: &Line, counts: &BTreeMap<usize, u
         text.push_str(&compact(&w.text));
         boxes.push(page.original_glyph_bounds(id)?);
     }
-    if text != compact(&line.text) {
-        return None;
-    }
+    (text == compact(&line.text)).then_some(boxes)
+}
+
+/// The geometry of the leading words of a line, up to the first word that
+/// leaves its flow (a sideways 「MHz」 in a vertical line). It locates where
+/// the line starts, not how far it runs.
+pub(crate) fn head_geometry(
+    page: &PageTrace,
+    line: &Line,
+    counts: &BTreeMap<usize, usize>,
+) -> Option<Geometry> {
+    let boxes = line_boxes(page, line, counts)?;
+    (1..=boxes.len()).rev().find_map(|n| flow(&boxes[..n]))
+}
+
+fn flow(boxes: &[[f32; 4]]) -> Option<Geometry> {
     let mut choices = vec![];
     for axis in [0, 1] {
         let cross = 1 - axis;

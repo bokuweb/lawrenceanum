@@ -29,7 +29,24 @@ fn compact(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// An article label (「第二条の三」), or a whole range of them set at the head
+/// of a deleted provision (「第八条及び第九条　削除」「第二十二条から第二十六条まで　削除」)
+/// when that range is the entire original Word.
 fn label(text: &str) -> Option<&str> {
+    let first = article(text)?;
+    let rest = &text[first.len()..];
+    let range = rest
+        .strip_prefix("及び")
+        .and_then(|r| article(r).filter(|l| l.len() == r.len()))
+        .or_else(|| {
+            rest.strip_prefix("から")
+                .and_then(|r| r.strip_suffix("まで"))
+                .and_then(|r| article(r).filter(|l| l.len() == r.len()))
+        });
+    Some(if range.is_some() { text } else { first })
+}
+
+fn article(text: &str) -> Option<&str> {
     let rest = text.strip_prefix('第')?;
     let n = rest
         .chars()
@@ -53,15 +70,22 @@ fn label(text: &str) -> Option<&str> {
     }
     Some(&text[..end])
 }
+/// Roman numerals numbering the levels below （１） (「（i）」「（ii）」).
+const ROMAN: &str = "ⅰⅱⅲⅳⅴⅵⅶⅷⅸⅹⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩivx";
 /// Item subdivision labels (号の細分) of Japanese statutes, in iroha order.
 const IROHA: &str = "イロハニホヘトチリヌルヲワカヨタレソツネナラムウヰノオクヤマケフコエテアサキユメミシヱヒモセス";
 
 fn prose_label(text: &str) -> Option<&str> {
-    // A note heading or a one-letter item subdivision is a label only as a
-    // whole original Word; the measured gap after it decides any space.
+    // A note heading, a one-letter item subdivision or a parenthesized
+    // number (「（１）」「（ii）」) is a label only as a whole original Word;
+    // the measured gap after it decides any space.
     let mut letters = text.chars();
     if text == "備考"
         || matches!((letters.next(), letters.next()), (Some(c), None) if IROHA.contains(c))
+        || text
+            .strip_prefix('（')
+            .and_then(|t| t.strip_suffix('）'))
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| N.contains(c) || ROMAN.contains(c)))
     {
         return Some(text);
     }
@@ -161,7 +185,14 @@ mod tests {
     }
     #[test]
     fn branch_items_subdivisions_and_notes_keep_their_measured_gap() {
-        for (label, body) in [("一の二", "法第六条に規定する者"), ("イ", "非常災害廃棄物の処理"), ("備考", "国籍等については")] {
+        for (label, body) in [
+            ("一の二", "法第六条に規定する者"),
+            ("イ", "非常災害廃棄物の処理"),
+            ("備考", "国籍等については"),
+            ("（１）", "博士の学位を授与された者"),
+            ("（ii）", "法第三十七条に規定する"),
+            ("14", "法第十条第八項第九号に規定する"),
+        ] {
             let n = label.chars().count() as f32 * 8.;
             let mut s = Spacing::default();
             s.observe(&column(&[(label, 0., n), (body, n + 8., n + 88.)]), &[0, 1], true);
@@ -171,10 +202,83 @@ mod tests {
             tight.observe(&column(&[(label, 0., n), (body, n, n + 80.)]), &[0, 1], true);
             assert!(tight.gaps(&text, true).is_empty(), "no source gap: {text}");
         }
+        // A parenthesized number inside a longer Word is a reference, not a label.
+        let mut s = Spacing::default();
+        s.observe(
+            &column(&[("（１）から（３）まで", 0., 80.), ("に掲げる", 88., 120.)]),
+            &[0, 1],
+            true,
+        );
+        assert!(s.gaps("（１）から（３）までに掲げる", true).is_empty());
         // A one-letter Word that merely starts a longer Word is not a label.
         let mut s = Spacing::default();
         s.observe(&column(&[("イ、第四号", 0., 40.), ("ロ", 48., 56.)]), &[0, 1], true);
         assert!(s.gaps("イ、第四号ロ", true).is_empty());
+    }
+    /// 縦中横「14」 (a horizontal run, its rectangle already the glyph frame)
+    /// before vertical prose whose Poppler rectangle sits half an em right and
+    /// one em above its glyphs (case-13 p2: 「14　法第十条…」).
+    #[test]
+    fn a_horizontal_number_in_a_vertical_line_meets_prose_in_the_glyph_frame() {
+        let number = Word {
+            id: 0,
+            x0: 287.5,
+            y0: 429.9,
+            x1: 295.5,
+            y1: 438.0,
+            source_box: [287.5, 429.9, 295.5, 438.0],
+            raw: "14".into(),
+            text: "14".into(),
+            status: WordStatus::Used,
+        };
+        let src = [291.5f32, 436.8, 299.5, 780.8];
+        let em = src[2] - src[0];
+        let prose = Word {
+            id: 1,
+            x0: src[0] - em / 2.,
+            y0: src[1] + em,
+            x1: src[2] - em / 2.,
+            y1: src[3] + em,
+            source_box: src,
+            raw: "法第十条".into(),
+            text: "法第十条".into(),
+            status: WordStatus::Used,
+        };
+        assert_eq!(measured(&number, &prose), Some(1));
+        let mut s = Spacing::default();
+        s.observe(&[number.clone(), prose.clone()], &[0, 1], true);
+        assert_eq!(s.gaps("14法第十条", true), vec![(2, 1)]);
+        // A display box moved any other way is not the documented correction:
+        // the two frames stay unrelated and authorize nothing.
+        let mut moved = prose;
+        moved.y0 += 1.;
+        assert_eq!(measured(&number, &moved), None);
+    }
+    #[test]
+    fn two_one_cell_words_are_measured_along_their_line() {
+        // 「（２）　（１）に規定する」: two single-glyph numbers, one em apart.
+        let mut s = Spacing::default();
+        s.observe(
+            &column(&[
+                ("（２）", 0., 8.),
+                ("（１）", 16., 24.),
+                ("に規定する", 24., 64.),
+            ]),
+            &[0, 1, 2],
+            true,
+        );
+        assert_eq!(s.gaps("（２）（１）に規定する", true), vec![(3, 1)]);
+        let mut tight = Spacing::default();
+        tight.observe(
+            &column(&[
+                ("（２）", 0., 8.),
+                ("（１）", 8., 16.),
+                ("に規定する", 16., 56.),
+            ]),
+            &[0, 1, 2],
+            true,
+        );
+        assert!(tight.gaps("（２）（１）に規定する", true).is_empty());
     }
     #[test]
     fn letter_spaced_headings_apply_only_to_the_whole_paragraph() {
@@ -240,6 +344,16 @@ mod tests {
         s.observe(&bad, &[0, 1], false);
         assert_eq!(s.gap("第一条本文を定める。"), None);
         assert_eq!(label("第１２条の３の二本文"), Some("第１２条の３の二"));
+        assert_eq!(label("第八条及び第九条"), Some("第八条及び第九条"));
+        assert_eq!(
+            label("第二十二条から第二十六条まで"),
+            Some("第二十二条から第二十六条まで")
+        );
+        assert_eq!(label("第八条及び第九条の規定"), Some("第八条"));
+        assert_eq!(
+            label("第二十二条から第二十六条までの規定"),
+            Some("第二十二条")
+        );
     }
     #[test]
     fn numbered_prose_keeps_each_measured_label_and_definition_gap() {
@@ -288,12 +402,29 @@ mod tests {
     }
 }
 
+/// The original rectangle of a Word in the glyph frame. Poppler reports a
+/// vertical (WMode 1) Word half an em right and one em above its glyphs; the
+/// parser's display box undoes exactly that offset (`vertical.rs`). A
+/// horizontal run set inside a vertical line (縦中横「14」) has no such offset,
+/// so a pair mixing the two frames is compared only after this exact,
+/// documented correction. Any other display box keeps the source rectangle.
+fn glyph_frame(w: &Word) -> [f32; 4] {
+    let s = w.source_box;
+    let em = s[2] - s[0];
+    let legacy = [s[0] - em / 2., s[1] + em, s[2] - em / 2., s[3] + em];
+    if [w.x0, w.y0, w.x1, w.y1] == legacy {
+        legacy
+    } else {
+        s
+    }
+}
+
 /// Gap between two Words the parser placed in one line. One-letter Words are
 /// square, so the line, not the glyph shape, gives the axis: the pair must
 /// share a cross-axis center and follow each other along the other axis.
 fn line_gap(a: &Word, b: &Word) -> Option<usize> {
-    let [ax, ay, ar, ab] = a.source_box;
-    let [bx, by, br, bb] = b.source_box;
+    let [ax, ay, ar, ab] = glyph_frame(a);
+    let [bx, by, br, bb] = glyph_frame(b);
     if ![ax, ay, ar, ab, bx, by, br, bb].iter().all(|v| v.is_finite()) || ar <= ax || ab <= ay || br <= bx || bb <= by {
         return None;
     }
@@ -311,9 +442,17 @@ fn line_gap(a: &Word, b: &Word) -> Option<usize> {
     Some(if gap < em * 0.5 { 0 } else { (gap / em).round().clamp(1., 4.) as usize })
 }
 
+/// A one-cell Word (「（２）」 set as one glyph): its shape shows no writing
+/// axis, so a pair of them is measured along the line the parser built.
+fn square(w: &Word) -> bool {
+    let [x0, y0, x1, y1] = glyph_frame(w);
+    let (w, h) = (x1 - x0, y1 - y0);
+    w > 0. && h > 0. && (w / h - 1.).abs() <= 0.1
+}
+
 pub(crate) fn measured(a: &Word, b: &Word) -> Option<usize> {
-    let [ax, ay, ar, ab] = a.source_box;
-    let [bx, by, br, bb] = b.source_box;
+    let [ax, ay, ar, ab] = glyph_frame(a);
+    let [bx, by, br, bb] = glyph_frame(b);
     if !a
         .source_box
         .iter()
@@ -443,7 +582,14 @@ impl Spacing {
                     label: l.into(),
                     offset: end,
                     prose_only,
-                    spaces: measured(a, b),
+                    // Only the label itself may be a one-cell Word measured
+                    // along the line; letters spread one per Word further on
+                    // (「運　輸　省　令」 of a 割書き) keep their established rendering.
+                    spaces: measured(a, b).or_else(|| {
+                        (j == i && square(a) && square(b))
+                            .then(|| line_gap(a, b))
+                            .flatten()
+                    }),
                     whole: false,
                 });
             }
