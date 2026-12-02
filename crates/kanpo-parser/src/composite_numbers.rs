@@ -1,6 +1,36 @@
 //! DF Mincho parenthesized numbers printed as two overlaid font components.
 use crate::normalize::word_text;
 type Raw = (f32, f32, f32, f32, String);
+/// Left components (opening parenthesis and tens digit) of the overlaid numbers.
+fn left_half(c: char) -> Option<&'static str> {
+    match c {
+        '\u{EAC1}' => Some("（１"),
+        '\u{EAC2}' => Some("（２"),
+        _ => None,
+    }
+}
+/// Right components (units digit and closing parenthesis): U+EACB–U+EAD3 are
+/// 1–9 and U+EAD4 is 0. Every pair was checked against the printed glyphs of a
+/// complete (11)–(25) sequence, where U+EAC1/U+EAC2 give the tens.
+fn right_half(raw: &str) -> Option<&'static str> {
+    let mut c = raw.chars();
+    let (Some(c), None) = (c.next(), c.next()) else {
+        return None;
+    };
+    Some(match c {
+        '\u{EACB}' => "１）",
+        '\u{EACC}' => "２）",
+        '\u{EACD}' => "３）",
+        '\u{EACE}' => "４）",
+        '\u{EACF}' => "５）",
+        '\u{EAD0}' => "６）",
+        '\u{EAD1}' => "７）",
+        '\u{EAD2}' => "８）",
+        '\u{EAD3}' => "９）",
+        '\u{EAD4}' => "０）",
+        _ => return None,
+    })
+}
 /// Retain both source words and their IDs; assign each its visible half only
 /// when the known left/right font components share the same final em square.
 pub(crate) fn overlaid_private_numbers(raws: &[Raw]) -> Vec<Option<String>> {
@@ -10,19 +40,14 @@ pub(crate) fn overlaid_private_numbers(raws: &[Raw]) -> Vec<Option<String>> {
         let Some(t) = a.4.chars().last() else {
             continue;
         };
-        if !matches!(t, '\u{EAC1}' | '\u{EAC2}') {
+        let Some(left) = left_half(t) else {
             continue;
-        }
+        };
         let matching: Vec<_> = raws
             .iter()
             .enumerate()
             .filter_map(|(j, b)| {
-                let halves = match (t, b.4.as_str()) {
-                    ('\u{EAC1}', "\u{EACB}") => ("（１", "１）"),
-                    ('\u{EAC1}', "\u{EACC}") => ("（１", "２）"),
-                    ('\u{EAC2}', "\u{EACD}") => ("（２", "３）"),
-                    _ => return None,
-                };
+                let halves = (left, right_half(&b.4)?);
                 let em = b.2 - b.0;
                 if i == j
                     || em <= 0.
@@ -87,6 +112,11 @@ mod tests {
             ("\u{EAC1}", "\u{EACB}", "（１", "１）"),
             ("\u{EAC1}", "\u{EACC}", "（１", "２）"),
             ("\u{EAC2}", "\u{EACD}", "（２", "３）"),
+            ("\u{EAC1}", "\u{EACE}", "（１", "４）"),
+            ("\u{EAC1}", "\u{EACF}", "（１", "５）"),
+            ("\u{EAC1}", "\u{EAD3}", "（１", "９）"),
+            ("\u{EAC2}", "\u{EAD4}", "（２", "０）"),
+            ("\u{EAC2}", "\u{EACB}", "（２", "１）"),
         ] {
             assert_eq!(
                 overlaid_private_numbers(&[r(20., 30., 8., a), r(20., 30., 8., b), r(36., 30., 80., "比較推奨販売")]),
@@ -103,7 +133,12 @@ mod tests {
     }
     #[test]
     fn unverified_pairs_are_not_partially_restored() {
-        for (a, b) in [("\u{EAC2}", "\u{EACB}"), ("\u{EAC1}", "\u{EACE}"), ("\u{EAC3}", "\u{EACD}")] {
+        for (a, b) in [
+            ("\u{EAC1}", "\u{EAD5}"),
+            ("\u{EAC2}", "\u{EACA}"),
+            ("\u{EAC3}", "\u{EAD4}"),
+            ("\u{EAC1}", "\u{EACB}\u{EACC}"),
+        ] {
             assert!(
                 overlaid_private_numbers(&[r(20., 30., 8., a), r(20., 30., 8., b)])
                     .iter()

@@ -538,7 +538,9 @@
           "source_role": "independently viewed printed root with its own date/office; category hierarchy included where present"
         }
       ],
-      "source_review": "Column3: distinct psychology examination root follows prior exam committee membership, with its own legal/delegation paragraph and both minister signatures; new root retains both co-signers. Earlier committee remains a separate unresolved boundary in legacy output. Only this new cut verified, not full page independent accuracy."
+      "source_review": "Column3: distinct psychology examination root follows prior exam committee membership, with its own legal/delegation paragraph and both minister signatures; new root retains both co-signers. Earlier committee remains a separate unresolved boundary in legacy output. Only this new cut verified, not full page independent accuracy.",
+      "current_expected": "../native-signed-announcements/control/20260904g001980021.json",
+      "current_expected_provenance": "circled-numbers: the same page's signed-announcement control, which now reads the printed ⑫ (DF Mincho U+E7BD) before 発達心理学; historical179 expected and baseline JSON unchanged"
     },
     {
       "key": "20260911h017880010",
