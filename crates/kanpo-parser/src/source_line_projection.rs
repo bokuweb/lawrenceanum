@@ -36,6 +36,16 @@ pub(crate) type Text = Vec<Token>;
 pub(crate) struct Capture {
     pub entries: BTreeMap<usize, Text>,
     pub prefixes: Vec<Prefix>,
+    /// Two-lane splits whose lanes the column merge consumed completely:
+    /// entry tokens and the token range of each lane (right lane first).
+    pub splits: BTreeMap<usize, (Text, [std::ops::Range<usize>; 2])>,
+}
+/// A two-lane split (割注・分行) inside a projected line: token ranges of the
+/// right and the left lane in source reading order. Tokens between them are
+/// the renderer's joiner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Split {
+    pub lanes: [std::ops::Range<usize>; 2],
 }
 #[derive(Clone)]
 pub(crate) struct Prefix {
@@ -98,6 +108,7 @@ fn append(a: &mut Text, b: Text, separator: bool) {
 impl Capture {
     pub fn seed(&mut self, cols: &[Col], words: &[Word]) {
         self.entries.clear();
+        self.splits.clear();
         let mut counts = BTreeMap::<usize, usize>::new();
         for c in cols {
             *counts.entry(c.id).or_default() += 1;
@@ -214,13 +225,19 @@ impl Capture {
             if value(&tail) != actual_left {
                 return None;
             }
+            let lanes = [0..out.len(), out.len() + usize::from(join)..out.len() + usize::from(join) + tail.len()];
             append(&mut out, tail, join);
-            (value(&out) == actual).then_some((out, rest))
+            (value(&out) == actual).then_some((out, rest, lanes))
         })();
         for &id in spaced.iter().chain(left) {
             self.entries.remove(&cols[id].id);
         }
-        if let Some((text, rest)) = observed {
+        if let Some((text, rest, lanes)) = observed {
+            // A left lane that continues past the right lane (its remainder
+            // returns to the column) has an extent this merge does not know.
+            if rest.is_empty() {
+                self.splits.insert(right.id, (text.clone(), lanes));
+            }
             self.entries.insert(right.id, text);
             self.entries.extend(rest);
         }
@@ -238,6 +255,9 @@ pub struct Record {
     pub offset: usize,
     pub text: String,
     pub tokens: Vec<Token>,
+    /// Two-lane splits by token index. In-memory provenance for writers.
+    #[serde(skip)]
+    pub splits: Vec<Split>,
 }
 
 pub(crate) struct Page {
@@ -383,6 +403,43 @@ impl Page {
             }
         }
         Some(tokens)
+    }
+    /// The complete two-lane splits inside `tokens` (a validated line or
+    /// cell projection), located by token identity: each source scalar
+    /// occurs once on a page, so a split matches at most one position.
+    pub fn splits(&self, tokens: &[Token]) -> Vec<Split> {
+        let mut out = Vec::new();
+        for (id, (text, lanes)) in &self.capture.splits {
+            if self.capture.entries.get(id) != Some(text) {
+                continue;
+            }
+            // Projections drop whitespace; map lane ranges to compact indices.
+            let mut compact = Vec::new();
+            let mut ranges = [usize::MAX..0, usize::MAX..0];
+            for (i, t) in text.iter().enumerate() {
+                if t.character.is_whitespace() {
+                    continue;
+                }
+                for (lane, range) in lanes.iter().zip(&mut ranges) {
+                    if lane.contains(&i) {
+                        range.start = range.start.min(compact.len());
+                        range.end = compact.len() + 1;
+                    }
+                }
+                compact.push(t);
+            }
+            if compact.is_empty() || ranges.iter().any(|r| r.start >= r.end) {
+                continue;
+            }
+            let found = (0..=tokens.len().saturating_sub(compact.len()))
+                .filter(|&at| tokens.get(at..at + compact.len()).is_some_and(|w| w.iter().eq(compact.iter().copied())))
+                .collect::<Vec<_>>();
+            if let [at] = found[..] {
+                out.push(Split { lanes: ranges.map(|r| r.start + at..r.end + at) });
+            }
+        }
+        out.sort_by_key(|s| s.lanes[0].start);
+        out
     }
     pub fn line(&self, line: &Line, trace: &PageTrace) -> Option<Text> {
         let ids = line.words.iter().copied().collect::<BTreeSet<_>>();

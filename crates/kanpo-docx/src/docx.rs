@@ -1655,6 +1655,32 @@ mod tests {
     }
 
     #[test]
+    fn a_two_lane_heading_split_is_two_lines_in_one_without_a_joiner() {
+        // 「内閣府」and「財務省」are set as two lanes inside one heading line.
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let heading = doc.split("<w:p ").nth(1).unwrap().split_once("</w:p>").unwrap().0;
+        let runs = heading
+            .split("<w:r>")
+            .skip(1)
+            .map(|r| {
+                let text = r
+                    .split("<w:t xml:space=\"preserve\">")
+                    .skip(1)
+                    .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                    .collect::<String>();
+                (text, r.contains("<w:eastAsianLayout w:id=\"1\" w:combine=\"1\" />"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            runs,
+            [("〇".into(), false), ("内閣府財務省".into(), true), ("令第六号".into(), false)]
+        );
+        assert_eq!(doc.matches("w:combine").count(), 1);
+        assert!(!doc.contains("KanpoSourceWarichu"));
+    }
+
+    #[test]
     fn source_exponents_and_enclosed_text_remain_formatting_in_word() {
         let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-09.pdf");
         let source = kanpo_parser::media::analyze_pdf(pdf).unwrap();

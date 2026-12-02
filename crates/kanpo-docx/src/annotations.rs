@@ -13,6 +13,10 @@ pub(crate) struct Mark {
     pub ruby: usize,
     pub shift: i8,
     pub border: u8,
+    /// Source two-lane split (割注・分行) this scalar belongs to, 1-based.
+    pub warichu: u16,
+    /// The renderer's 「・」 between the two lanes; not written to Word.
+    pub joiner: bool,
 }
 #[derive(Default)]
 pub(crate) struct SourceAnnotations {
@@ -209,6 +213,7 @@ impl SourceAnnotations {
                 },
             )?;
         }
+        out.warichu(source);
         out.rubies = source
             .ruby
             .bindings
@@ -235,6 +240,47 @@ impl SourceAnnotations {
             })
             .collect();
         Ok(out)
+    }
+    /// Mark the source-certified two-lane splits. Word lays combined text out
+    /// equally between its two sub-lines, so only lanes of equal length keep
+    /// their source line membership; any other split stays plain text.
+    fn warichu(&mut self, source: &MediaAnalysis) {
+        use kanpo_parser::source_line_projection::Origin;
+        let mut group = 0u16;
+        for record in &source.underlines.line_projections {
+            let Some((expected, marks)) = self.fields[index(record.field)].as_mut() else {
+                continue;
+            };
+            // Record offsets index the native field stream; they are document
+            // positions only while that stream is the documents' field.
+            if record.splits.is_empty()
+                || kanpo_parser::source_underlines::field_text(&source.native, record.field) != *expected
+                || expected.chars().skip(record.offset).take(record.tokens.len()).collect::<String>() != record.text
+                || record.tokens.iter().map(|t| t.character).collect::<String>() != record.text
+            {
+                continue;
+            }
+            for split in &record.splits {
+                let [right, left] = &split.lanes;
+                let joiners = right.end..left.start;
+                if right.is_empty()
+                    || right.len() != left.len()
+                    || left.end > record.tokens.len()
+                    || record.tokens[joiners.clone()].iter().any(|t| !matches!(t.origin, Origin::ParallelJoin { .. }))
+                {
+                    continue;
+                }
+                let span = record.offset + right.start..record.offset + left.end;
+                if marks[span.clone()].iter().any(|m| m.ruby != 0 || m.shift != 0 || m.border != 0 || m.warichu != 0) {
+                    continue;
+                }
+                group += 1;
+                for (scalar, token) in span.zip(right.start..) {
+                    marks[scalar].warichu = group;
+                    marks[scalar].joiner = joiners.contains(&token);
+                }
+            }
+        }
     }
     /// For changed OCR fields, the final analysis supplies new scalar positions.
     /// Keep only newly certified native sizes; all other annotations retain the
@@ -323,6 +369,7 @@ impl SourceAnnotations {
         Writer {
             rubies: self.rubies.clone(),
             patches: Default::default(),
+            combined: Default::default(),
         }
     }
 }
@@ -336,6 +383,8 @@ struct Patch {
 pub(crate) struct Writer {
     rubies: Vec<Ruby>,
     patches: RefCell<Vec<Patch>>,
+    /// Runs of a two-lane split: (group, joiner, marked run, plain run).
+    combined: RefCell<Vec<(u16, bool, String, String)>>,
 }
 impl Writer {
     pub fn decorate(&self, run: Run, mark: Mark) -> Run {
@@ -377,6 +426,13 @@ impl Writer {
                     .space(0),
             );
         }
+        if mark.warichu != 0 {
+            let mut combined = self.combined.borrow_mut();
+            let base = String::from_utf8(run.build()).expect("generated run XML is UTF-8");
+            let marked = run.style(&format!("KanpoSourceWarichu{}", combined.len()));
+            combined.push((mark.warichu, mark.joiner, String::from_utf8(marked.build()).unwrap(), base));
+            return marked;
+        }
         if mark.ruby == 0 {
             return run;
         }
@@ -393,7 +449,74 @@ impl Writer {
     }
     /// docx-rs has no ruby node API. Replace only uniquely marked, complete
     /// generated runs; never locate a parent by searching for its body text.
-    pub fn finish(&self, mut xml: String) -> Result<String> {
+    pub fn finish(&self, xml: String) -> Result<String> {
+        self.combine(self.ruby(xml)?)
+    }
+    /// docx-rs has no eastAsianLayout API. A split whose runs are adjacent in
+    /// one paragraph becomes Word's two lines in one (`w:combine`) without
+    /// the joiner; otherwise its runs are restored unchanged.
+    fn combine(&self, mut xml: String) -> Result<String> {
+        let combined = self.combined.borrow();
+        let mut groups = BTreeMap::<u16, Vec<(usize, usize, bool, &str)>>::new();
+        for (group, joiner, marked, base) in combined.iter() {
+            let found = xml.match_indices(marked.as_str()).map(|(i, _)| i).collect::<Vec<_>>();
+            ensure!(found.len() == 1, "split generated run has no unique XML position");
+            groups.entry(*group).or_default().push((found[0], found[0] + marked.len(), *joiner, base));
+        }
+        let mut replacements = Vec::new();
+        for (group, mut parts) in groups {
+            parts.sort_by_key(|p| p.0);
+            let whole = parts.windows(2).all(|p| p[0].1 == p[1].0)
+                && parts.first().is_some_and(|p| !p.2)
+                && parts.last().is_some_and(|p| !p.2);
+            if !whole {
+                replacements.extend(parts.into_iter().map(|(start, end, _, base)| (start, end, base.to_string())));
+                continue;
+            }
+            let layout = format!("<w:eastAsianLayout w:id=\"{group}\" w:combine=\"1\" />");
+            // Word draws combined text at half the run size; the source lanes
+            // keep the body size, so the run carries twice that size.
+            let doubled = |base: &str| -> String {
+                let mut out = base.to_string();
+                for tag in ["<w:sz w:val=\"", "<w:szCs w:val=\""] {
+                    let Some(at) = out.find(tag).map(|at| at + tag.len()) else { continue };
+                    let end = at + out[at..].find('"').unwrap_or(0);
+                    if let Ok(size) = out[at..end].parse::<u32>() {
+                        out.replace_range(at..end, &(size * 2).to_string());
+                    }
+                }
+                out
+            };
+            let with_layout = |base: &str| -> Result<String> {
+                let base = &doubled(base);
+                Ok(if let Some(at) = base.find("</w:rPr>") {
+                    format!("{}{layout}{}", &base[..at], &base[at..])
+                } else {
+                    let rest = base
+                        .strip_prefix("<w:r><w:rPr />")
+                        .or_else(|| base.strip_prefix("<w:r>"))
+                        .ok_or_else(|| anyhow::anyhow!("unexpected run XML"))?;
+                    format!("<w:r><w:rPr>{layout}</w:rPr>{rest}")
+                })
+            };
+            // One run when the lanes share their properties, so the split
+            // does not depend on a reader linking runs by w:id.
+            let lanes = parts.iter().filter(|p| !p.2).map(|p| p.3.split_at(p.3.find("<w:t").unwrap_or(p.3.len()))).collect::<Vec<_>>();
+            let merged = if lanes.iter().all(|(head, tail)| *head == lanes[0].0 && tail.ends_with("</w:r>")) {
+                let texts = lanes.iter().map(|(_, tail)| &tail[..tail.len() - "</w:r>".len()]).collect::<String>();
+                with_layout(&format!("{}{texts}</w:r>", lanes[0].0))?
+            } else {
+                lanes.iter().map(|(head, tail)| with_layout(&format!("{head}{tail}"))).collect::<Result<String>>()?
+            };
+            replacements.push((parts[0].0, parts.last().unwrap().1, merged));
+        }
+        replacements.sort_by_key(|p| p.0);
+        for (start, end, run) in replacements.into_iter().rev() {
+            xml.replace_range(start..end, &run);
+        }
+        Ok(xml)
+    }
+    fn ruby(&self, mut xml: String) -> Result<String> {
         let patches = self.patches.borrow();
         let mut groups = BTreeMap::<usize, Vec<(usize, usize, &str, f32)>>::new();
         for p in patches.iter() {
@@ -508,6 +631,7 @@ mod tests {
         let w = Writer {
             rubies: vec!["よみ<&".into()],
             patches: Default::default(),
+            combined: Default::default(),
         };
         let a = w.decorate(
             Run::new().add_text("甲").bold(),
@@ -538,6 +662,37 @@ mod tests {
         assert!(!out.contains("KanpoSourceRuby"));
         let broken = xml.replacen("</w:r><w:r>", "</w:r></w:p><w:p><w:r>", 1);
         assert!(w.finish(broken).is_err());
+    }
+    #[test]
+    fn a_split_combines_only_its_adjacent_runs_and_drops_only_its_joiner() {
+        let w = SourceAnnotations::default().writer();
+        let lane = |text: &str, joiner: bool| {
+            let r = w.decorate(Run::new().add_text(text).bold(), Mark { warichu: 1, joiner, ..Default::default() });
+            String::from_utf8(r.build()).unwrap()
+        };
+        let parts = [lane("甲乙", false), lane("・", true), lane("丙丁", false)];
+        let out = w.finish(format!("<w:p>{}</w:p>", parts.concat())).unwrap();
+        assert_eq!(out.matches("<w:r>").count(), 1, "{out}");
+        assert!(out.contains("<w:eastAsianLayout w:id=\"1\" w:combine=\"1\" /></w:rPr><w:t xml:space=\"preserve\">甲乙</w:t><w:t xml:space=\"preserve\">丙丁</w:t>"), "{out}");
+        assert!(!out.contains('・') && !out.contains("KanpoSourceWarichu"));
+        // The lanes keep their source size: the combined run is twice it.
+        let w = SourceAnnotations::default().writer();
+        let r = w.decorate(Run::new().add_text("甲").size(16), Mark { warichu: 1, ..Default::default() });
+        let out = w.finish(String::from_utf8(r.build()).unwrap()).unwrap();
+        assert!(out.contains("<w:sz w:val=\"32\" /><w:szCs w:val=\"32\" />"), "{out}");
+        // Anything between the lanes (another paragraph, an unmarked run)
+        // leaves the source text as it was, joiner included.
+        let w = SourceAnnotations::default().writer();
+        let lane = |text: &str, joiner: bool| {
+            let r = w.decorate(Run::new().add_text(text), Mark { warichu: 1, joiner, ..Default::default() });
+            String::from_utf8(r.build()).unwrap()
+        };
+        let parts = [lane("甲乙", false), lane("・", true), lane("丙丁", false)];
+        let split = format!("<w:p>{}{}</w:p><w:p>{}</w:p>", parts[0], parts[1], parts[2]);
+        let out = w.finish(split).unwrap();
+        assert!(!out.contains("eastAsianLayout") && !out.contains("KanpoSourceWarichu"));
+        assert_eq!(out.matches("<w:t xml:space=\"preserve\">").count(), 3);
+        assert!(out.contains('・'));
     }
     #[test]
     fn final_ocr_field_rebinds_native_fonts_without_borrowing_other_annotations() {
