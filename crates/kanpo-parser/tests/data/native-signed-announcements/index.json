@@ -47,8 +47,8 @@
       "key": "20260807g001780069",
       "PDF": "tests/archive/pages/20260807g00178/20260807g001780069.pdf",
       "PDF_sha256": "a2726127dacee34c689dbb050c9ad27c18c9f86dd3a6fcb76dd96575fe7314cc",
-      "baseline_sha256": "59d5709421301ac01dfa7a3e72da71e6d65c41b9d7df36cdfbb8609689d0b49d",
-      "expected_sha256": "e2d1fa2a23cc57d481b87a573d0e940fe6c95b8f6269141a8dd0b3f3b86fa5d6",
+      "baseline_sha256": "2dd093679bee20ab62341b14a808d92792c62ffe61aff86de0dc8cae661e137f",
+      "expected_sha256": "864598914c81dfdfe3910598554d808b48006a03e6c097ce0555a0d1f0a8cb6b",
       "source": {
         "title": "社会福祉士試験委員の公告",
         "witness": "社会福祉士試験委員の公告\n第39回社会福祉士国家試験の試験委員を次のと",
@@ -141,7 +141,7 @@
     "key": "20260904g001980021",
     "PDF": "tests/archive/pages/20260904g00198/20260904g001980021.pdf",
     "PDF_sha256": "1fc4d90e29cf6cb39606cac3ec2de351e415d50ca2f87c8d01cedb7c2fbf4168",
-    "Analysis_sha256": "4360ef871ca68b276417a3efc8e625bea7dd953bb30266f29ad0af78e6530eda"
+    "Analysis_sha256": "35105caaf3d13f099357b571e698696368b25a9d8a2a42c9b1c0ea22dfb7d3e8"
   },
   "source": "All8completeoriginalpagesviewed; each published title, own complete prose/date/office and source styles/flow inspected. All8single/7whole expected ASTs constructed from frozen192 plus source-reviewed cuts with no195classifier. No accuracy estimate.",
   "oracle_repair": "First constructor wrongly stripped retained LF at2opaque-table-adjacent plain Run cuts. Fixed by preserving exact existing Run slices for every case; no runtime change. All15complete source golds exact.",

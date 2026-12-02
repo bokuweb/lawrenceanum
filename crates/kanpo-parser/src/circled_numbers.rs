@@ -1,4 +1,5 @@
-//! Restore only CFF-verified circled 11 and 12 and the unique overlaid 2+1 pair after layout.
+//! Restore page-verified circled 11 to 20, and circled 21 to 50 printed as a unique overlaid
+//! tens + units pair, after layout.
 //! Both components keep their original IDs and geometry; the right half owns no duplicate text.
 use crate::trace::{Line, Unit, Word, WordStatus};
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,19 +7,33 @@ fn private(c: char) -> bool {
     crate::normalize::is_private_use(c)
         || matches!(c as u32, 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
 }
-fn replacement(c: char, paired: bool) -> Option<&'static str> {
-    match c {
-        '\u{E7BC}' => Some("⑪"),
-        // Follows ⑪ in the same DF Mincho private range (U+E7D1–U+E7DA are ①–⑩);
-        // checked against the printed ⑫ on every test-archive page where it changes the output.
-        '\u{E7BD}' => Some("⑫"),
-        '\u{EAD6}' if paired => Some("㉑"),
-        _ => None,
-    }
+/// DF Mincho circled 11–20 (U+E7D1–U+E7DA are ①–⑩ in `normalize`). Each code point was
+/// checked against the printed glyph where it stands alone as an item label.
+const CIRCLED_11_TO_20: [char; 10] = ['\u{E7BC}', '\u{E7BD}', '\u{E7BE}', '\u{E7BF}', '\u{E7C0}', '\u{E7C1}', '\u{E7C2}', '\u{E7C3}', '\u{E7C4}', '\u{E7C5}'];
+/// Left component of an overlaid circled 21–50: the tens digit (U+EAD6–U+EAD8 are 2–4).
+fn circled_tens(c: char) -> Option<u32> {
+    matches!(c, '\u{EAD6}'..='\u{EAD8}').then(|| c as u32 - 0xEAD6 + 2)
 }
-fn mapped(w: &Word, paired: bool) -> Option<String> {
+/// Right component: the units digit (U+EADF–U+EAE7 are 1–9, U+EAE8 is 0). Every observed
+/// tens + units pair (21–27, 30, 32–34, 36–40, 41, 43, 44, 46, 47) was checked against its printed glyph.
+fn circled_units(raw: &str) -> Option<u32> {
+    let mut c = raw.chars();
+    let (Some(c @ '\u{EADF}'..='\u{EAE8}'), None) = (c.next(), c.next()) else {
+        return None;
+    };
+    Some((c as u32 - 0xEADF + 1) % 10)
+}
+/// `units` is the digit of the right component paired with this word's final left component.
+fn replacement(c: char, units: Option<u32>) -> Option<String> {
+    if let Some(i) = CIRCLED_11_TO_20.iter().position(|&k| k == c) {
+        return Some(char::from_u32(0x246A + i as u32)?.into());
+    }
+    let n = circled_tens(c)? * 10 + units?;
+    char::from_u32(if n <= 35 { 0x3251 + n - 21 } else { 0x32B1 + n - 36 }).map(String::from)
+}
+fn mapped(w: &Word, units: Option<u32>) -> Option<String> {
     if w.raw.chars().any(|c| {
-        if !private(c) || replacement(c, paired).is_some() {
+        if !private(c) || replacement(c, units).is_some() {
             return false;
         }
         if c as u32 >= 0xF0000 {
@@ -32,11 +47,11 @@ fn mapped(w: &Word, paired: bool) -> Option<String> {
     }
     let (mut old, mut new, mut part) = (String::new(), String::new(), String::new());
     for c in w.raw.chars() {
-        if let Some(m) = replacement(c, paired) {
+        if let Some(m) = replacement(c, units) {
             let n = crate::normalize::word_text(&part);
             old.push_str(&n);
             new.push_str(&n);
-            new.push_str(m);
+            new.push_str(&m);
             part.clear();
         } else {
             part.push(c);
@@ -53,13 +68,17 @@ fn same_tail(a: &Word, b: &Word) -> bool {
         && (a.x1 - b.x1).abs() < 0.02
         && a.x0 <= b.x0 + 0.02
 }
-fn partner(w: &Word, words: &[Word], attached: &BTreeMap<usize, Vec<usize>>) -> Option<usize> {
-    if !w.raw.ends_with('\u{EAD6}') || w.raw.chars().filter(|&c| c == '\u{EAD6}').count() != 1 {
+fn ends_with_tens(raw: &str) -> bool {
+    raw.chars().next_back().and_then(circled_tens).is_some()
+}
+/// The right component overlaid on this word's final left component, and its units digit.
+fn partner(w: &Word, words: &[Word], attached: &BTreeMap<usize, Vec<usize>>) -> Option<(usize, u32)> {
+    if !ends_with_tens(&w.raw) || w.raw.chars().filter(|&c| circled_tens(c).is_some()).count() != 1 {
         return None;
     }
     let candidates = words
         .iter()
-        .filter(|a| a.raw == "\u{EADF}" && same_tail(w, a))
+        .filter(|a| circled_units(&a.raw).is_some() && same_tail(w, a))
         .collect::<Vec<_>>();
     if candidates.len() != 1 {
         return None;
@@ -80,13 +99,13 @@ fn partner(w: &Word, words: &[Word], attached: &BTreeMap<usize, Vec<usize>>) -> 
     // have exactly one left component; two words sharing that endpoint are ambiguous.
     if words
         .iter()
-        .filter(|a| a.raw.ends_with('\u{EAD6}') && same_tail(a, right))
+        .filter(|a| ends_with_tens(&a.raw) && same_tail(a, right))
         .count()
         != 1
     {
         return None;
     }
-    // A third glyph at the same endpoint is another composite, not the verified 2+1 pair.
+    // A third glyph at the same endpoint is another composite, not a two-component pair.
     if words
         .iter()
         .filter(|a| same_tail(a, right))
@@ -101,7 +120,7 @@ fn partner(w: &Word, words: &[Word], attached: &BTreeMap<usize, Vec<usize>>) -> 
     if ((w.x1 - w.x0) - expected_width).abs() > width * 0.03 {
         return None;
     }
-    Some(right.id)
+    Some((right.id, circled_units(&right.raw)?))
 }
 fn all_lines(units: &[Unit]) -> Vec<&Line> {
     let mut out = vec![];
@@ -274,20 +293,21 @@ pub(crate) fn restore(units: &mut [Unit], words: &mut [Word]) {
     let mut edits = vec![];
     for w in words
         .iter()
-        .filter(|w| w.raw.contains(['\u{E7BC}', '\u{E7BD}', '\u{EAD6}']))
+        .filter(|w| w.raw.contains(CIRCLED_11_TO_20) || w.raw.chars().any(|c| circled_tens(c).is_some()))
     {
         if words.get(w.id).is_none_or(|a| a.id != w.id) {
             continue;
         }
-        let companion = if w.raw.contains('') {
-            let Some(id) = partner(w, words, &attached) else {
+        let pair = if w.raw.chars().any(|c| circled_tens(c).is_some()) {
+            let Some(pair) = partner(w, words, &attached) else {
                 continue;
             };
-            Some(id)
+            Some(pair)
         } else {
             None
         };
-        let Some(new) = mapped(w, companion.is_some()) else {
+        let companion = pair.map(|p| p.0);
+        let Some(new) = mapped(w, pair.map(|p| p.1)) else {
             continue;
         };
         let existing = attached.get(&w.id).map(Vec::as_slice).unwrap_or(&[]);
@@ -382,7 +402,7 @@ pub(crate) fn restore(units: &mut [Unit], words: &mut [Word]) {
             words[e.id].status = WordStatus::Used;
             if let Some(id) = e.companion {
                 // The right component belongs to the same displayed character. Keep its raw
-                // text/bbox and attach its ID exactly once, without emitting a second ㉑.
+                // text/bbox and attach its ID exactly once, without emitting the number twice.
                 words[id].status = WordStatus::Used;
                 added.push(id);
             }
@@ -480,11 +500,24 @@ mod tests {
         assert_eq!(text(&u), "⑫　子会社等が採用した会計方針");
         assert_eq!(all_lines(&u)[0].words, [1, 0]);
         assert_eq!(ws[0].text, "⑫");
-        // Code points past the verified ⑪ and ⑫ stay unknown.
+        // Code points past the verified ⑪–⑳ stay unknown.
         unchanged(
             plain("子会社等", &[1]),
-            vec![w(0, "\u{E7BE}", "", 0.), w(1, "子会社等", "子会社等", 16.)],
+            vec![w(0, "\u{E7C6}", "", 0.), w(1, "子会社等", "子会社等", 16.)],
         );
+    }
+    #[test]
+    fn thirteen_to_twenty_read_in_a_run_of_labels() {
+        // 「⑬⑭⑯⑰⑱⑳建物については」: one source word of six circled labels.
+        let raw = "\u{E7BE}\u{E7BF}\u{E7C1}\u{E7C2}\u{E7C3}\u{E7C5}建物";
+        let mut ws = vec![w(0, raw, "建物", 0.)];
+        let mut u = plain("建物については", &[0]);
+        restore(&mut u, &mut ws);
+        assert_eq!(text(&u), "⑬⑭⑯⑰⑱⑳建物については");
+        let mut ws = vec![w(0, "\u{E7C0}〜\u{E7C4}", "〜", 0.)];
+        let mut u = plain("〜　（略）", &[0]);
+        restore(&mut u, &mut ws);
+        assert_eq!(text(&u), "⑮〜⑲　（略）");
     }
     #[test]
     fn used_pair_emits_one_twenty_one_and_owns_both_component_ids() {
@@ -560,11 +593,31 @@ mod tests {
     #[test]
     fn isolated_half_or_other_overlaid_digit_is_not_guessed() {
         unchanged(plain("６", &[0]), vec![w(0, "６\u{EAD6}", "６", 0.)]);
-        unchanged(
-            plain("６", &[0]),
-            vec![w(0, "６\u{EAD6}", "６", 0.), w(1, "\u{EAE0}", "", 0.)],
-        );
+        let mut first = w(0, "６\u{EAD6}", "６", 0.);
+        first.x1 = 16.;
+        unchanged(plain("６", &[0]), vec![first, w(1, "\u{EAE9}", "", 8.)]);
         unchanged(plain("", &[]), vec![w(0, "\u{EADF}", "", 0.)]);
+    }
+    #[test]
+    fn tens_and_units_components_give_circled_twenty_two_to_fifty() {
+        // Printed as 「Ｅ－㉜－48502」, 「Ｅ－㊵－48538」 and so on: the left component carries
+        // the tens digit, the right one overlaid on the same cell the units digit.
+        for (left, right, n) in [
+            ('\u{EAD6}', '\u{EAE0}', "㉒"),
+            ('\u{EAD6}', '\u{EAE5}', "㉗"),
+            ('\u{EAD7}', '\u{EAE8}', "㉚"),
+            ('\u{EAD7}', '\u{EAE7}', "㊴"),
+            ('\u{EAD8}', '\u{EAE8}', "㊵"),
+            ('\u{EAD8}', '\u{EAE5}', "㊼"),
+        ] {
+            let mut ws = vec![w(0, &format!("Ｅ\u{E61C}{left}"), "Ｅ－", 0.), w(1, &right.to_string(), "", 16.)];
+            ws[0].x1 = 24.;
+            ws[1].x1 = 24.;
+            let mut u = plain("Ｅ－－48502", &[0]);
+            restore(&mut u, &mut ws);
+            assert_eq!(text(&u), format!("Ｅ－{n}－48502"));
+            assert_eq!(ws[1].status, WordStatus::Used);
+        }
     }
     #[test]
     fn pair_requires_exact_geometry_unique_halves_and_unowned_empty_right() {
@@ -596,7 +649,7 @@ mod tests {
     #[test]
     fn other_unknown_private_use_keeps_entire_word_unchanged() {
         for (raw, t) in [
-            ("⑨\u{E7BC}\u{E7BE}", "⑨"),
+            ("⑨\u{E7BC}\u{E7C6}", "⑨"),
             ("\u{E7BC}\u{E952}", ""),
             ("６\u{EAD6}\u{EADF}", "６"),
             ("\u{E7BC}\u{FE952}", ""),
