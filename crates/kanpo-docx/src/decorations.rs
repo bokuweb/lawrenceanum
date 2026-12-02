@@ -52,6 +52,8 @@ pub(crate) struct Styles {
     insertions: RefCell<std::collections::BTreeMap<(usize, usize), String>>,
     indents: RefCell<crate::indents::Indents>,
     comments: std::cell::Cell<usize>,
+    /// Whether the writer is inside a block frame's own box.
+    framed: std::cell::Cell<bool>,
 }
 const FIELDS: [Field; 3] = [Field::Paragraph, Field::After, Field::Before];
 fn index(f: Field) -> usize {
@@ -165,6 +167,7 @@ impl SourceStyles {
             insertions: RefCell::default(),
             indents: RefCell::default(),
             comments: std::cell::Cell::new(0),
+            framed: std::cell::Cell::new(false),
             borders: self.borders.clone(),
             annotations: self.annotations.writer(),
             fields: std::array::from_fn(|i| {
@@ -205,7 +208,36 @@ impl Styles {
         field: Field,
         physical: bool,
     ) -> crate::borders::CellPlan {
-        self.borders.table(t, field, physical)
+        self.borders.table(t, field, physical, self.framed.get())
+    }
+    /// Run `write` as the content of a block frame's box: tables in it no
+    /// longer take the frame's sides as their own dashed edges.
+    pub fn in_frame<T>(&self, write: impl FnOnce() -> T) -> T {
+        let outer = self.framed.replace(true);
+        let out = write();
+        self.framed.set(outer);
+        out
+    }
+    /// The scalar position the next text of `field` is written at.
+    pub fn position(&self, field: Field) -> Option<usize> {
+        Some(self.fields[index(field)].as_ref()?.borrow().position)
+    }
+    /// The block frames of `field` that enclose exactly the text being
+    /// written at their positions: (scalar range, stroke size).
+    pub fn block_frames(&self, field: Field) -> Vec<(std::ops::Range<usize>, u8)> {
+        let Some(state) = &self.fields[index(field)] else {
+            return vec![];
+        };
+        let state = state.borrow();
+        self.borders
+            .frames()
+            .iter()
+            .filter(|f| {
+                f.field == field
+                    && state.expected.chars().skip(f.range.start).take(f.range.len()).eq(f.text.chars())
+            })
+            .map(|f| (f.range.clone(), f.size))
+            .collect()
     }
     /// Permute source scalars by the same certified cell map as an image table.
     /// This is positional identity, including repeated/identical cell strings.
