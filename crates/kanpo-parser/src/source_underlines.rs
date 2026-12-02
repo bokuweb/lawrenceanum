@@ -1177,16 +1177,16 @@ fn recover(
                         // Geometry may fail to render an irregular cell, but
                         // cannot silently discard or duplicate its source IDs.
                         if let Some(ordered)=ordered {
-                            let record=projection.as_ref().and_then(|p|p.cell(cell,page)).map(|tokens|crate::source_line_projection::Record{
-                                page:pi,region:ri,line:li,cell:Some(ci),field:Field::role(region.role),offset:0,text:compact(&cell.text),tokens,
-                            });
+                            let record=projection.as_ref().and_then(|p|p.cell(cell,page).map(|tokens|crate::source_line_projection::Record{
+                                page:pi,region:ri,line:li,cell:Some(ci),field:Field::role(region.role),offset:0,text:compact(&cell.text),splits:p.splits(&tokens),tokens,
+                            }));
                             stream.projected_part(&cell.text,&ordered,page,&styles,pi,record);
                         } else {stream.complete=false;}
                     }
                 } else {
-                    let record=projection.as_ref().and_then(|p|p.line(line,page)).map(|tokens|crate::source_line_projection::Record{
-                        page:pi,region:ri,line:li,cell:None,field:Field::role(region.role),offset:0,text:compact(&line.text),tokens,
-                    });
+                    let record=projection.as_ref().and_then(|p|p.line(line,page).map(|tokens|crate::source_line_projection::Record{
+                        page:pi,region:ri,line:li,cell:None,field:Field::role(region.role),offset:0,text:compact(&line.text),splits:p.splits(&tokens),tokens,
+                    }));
                     stream.projected_part(&line.text, &line.words, page, &styles, pi,record);
                 }
             }

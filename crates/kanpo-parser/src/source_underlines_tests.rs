@@ -11,7 +11,7 @@ fn original_forward_projections_have_complete_source_styles_in_all_reordered_cel
         let styles=word_styles(page,sources[pi].page(),&sources[pi],&scene,pi,&BTreeSet::new(),&aux,&mut vec![],&mut vec![],&mut BTreeMap::new());
         for (ri,r) in page.regions.iter().enumerate(){for (li,l) in r.lines.iter().enumerate(){
             let mut check=|text:&str,ids:&[usize],cell:Option<usize>,tokens:Option<Vec<crate::source_line_projection::Token>>|{
-                let record=tokens.map(|tokens|crate::source_line_projection::Record{page:pi,region:ri,line:li,cell,field:Field::Paragraph,offset:0,text:compact(text),tokens});
+                let record=tokens.map(|tokens|crate::source_line_projection::Record{page:pi,region:ri,line:li,cell,field:Field::Paragraph,offset:0,text:compact(text),tokens,splits:vec![]});
                 let mut s=Stream::new();s.projected_part(text,ids,page,&styles,pi,record);
                 assert!(s.complete,"page {pi} region {ri} line {li} cell {cell:?}");
                 assert_eq!(s.flags.len(),compact(text).chars().count());

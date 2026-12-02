@@ -65,6 +65,26 @@ fn actual_prefix_slices_keep_non_bmp_scalars_and_the_remaining_source_suffix() {
 }
 
 #[test]
+fn only_a_left_lane_consumed_whole_records_a_two_lane_split() {
+    let words = vec![word(0, "甲乙"), word(1, "丙丁"), word(2, "戊己庚")];
+    let cols = vec![
+        col(0, 16., 0., &words[0].text),
+        col(1, 8., 0., &words[1].text),
+        col(2, 8., 0., &words[2].text),
+    ];
+    let mut capture = Capture::default();
+    capture.seed(&cols, &words);
+    capture.two(&cols, &[0], &[1], &cols[0], "丙丁", true, "甲乙・丙丁");
+    assert_eq!(capture.splits[&0], (capture.entries[&0].clone(), [0..2, 3..5]));
+    // The left lane continues past the right one: its extent is unknown.
+    let mut capture = Capture::default();
+    capture.seed(&cols, &words);
+    capture.two(&cols, &[0], &[2], &cols[0], "戊己", true, "甲乙・戊己");
+    assert_eq!(value(&capture.entries[&2]), "庚");
+    assert!(capture.splits.is_empty());
+}
+
+#[test]
 fn a_three_part_observation_follows_the_actual_join_decisions() {
     let words = vec![word(0, "甲、"), word(1, "乙"), word(2, "丙😀")];
     let cols = vec![
