@@ -137,7 +137,7 @@ fn join_wrapped_lines(lines: &[&str]) -> String {
             // 漢数字の続き（「十六号）…」）は、前の列が下まで埋まっているときだけ折り返しとみなす。
             // 短い列のあとの数は、1 列に 1 つずつ並べた地番（「四四三番二」「四四五番二」）などの区切り。
             let wrapped_number = fills_column(&lines, idx)
-                && (continues_number(line, lines[idx + 1]) || starts_reference(lines[idx + 1]) || continues_parenthetical(line, lines[idx + 1]));
+                && (continues_number(line, lines[idx + 1]) || starts_reference(lines[idx + 1]) || continues_parenthetical(line, lines[idx + 1]) || continues_enclosed_reference(line, lines[idx + 1]));
             let reference = indices[idx].checked_add(1) == Some(indices[idx+1]) && reference_breaks.contains(&indices[idx]);
             if ends_sentence || around_table || after_note || (starts_structural_marker(lines[idx + 1]) && !mid_word && !wrapped_number && !reference) {
                 out.push('\n');
@@ -190,6 +190,8 @@ fn starts_structural_marker(line: &str) -> bool {
         Some(c) if "一二三四五六七八九十".contains(c) => true,
         Some(c) if "イロハニホヘトチリヌルヲワカヨタレソツネ".contains(c) => true,
         Some(c) if c.is_ascii_digit() || ('０'..='９').contains(&c) => true,
+        // 括弧付きの番号を 1 字で組んだ号の細分（「⑴」「⒤」）。原本の字形は「（ｉ）」と同じ位置に立つ。
+        Some(c) if ('⑴'..='⒇').contains(&c) || ('⒜'..='⒵').contains(&c) => true,
         // 省略・新設などの印（「〔四・五　略〕」「〔新設〕」「［表略］」）は、本文の後ろに続けず行を分ける。
         Some('〔') | Some('［') => is_bracket_note(line),
         _ => false,
@@ -267,6 +269,13 @@ fn starts_reference(line: &str) -> bool {
     }
     let kind = chars.next();
     digits > 0 && matches!(kind, Some('号' | '項')) && !chars.next().is_some_and(char::is_whitespace)
+}
+
+/// 行頭の括弧付き番号の 1 字（「⒳」）が細分の頭でなく、`prev` の行末の参照（「同号（４０）」「第二号」）から
+/// 折り返した参照の続き（「同号（４０）」＋「⒳中「及び換気用」を…」）か。
+fn continues_enclosed_reference(prev: &str, line: &str) -> bool {
+    line.starts_with(|c: char| ('⑴'..='⒇').contains(&c) || ('⒜'..='⒵').contains(&c)) && prev.ends_with(['）', ')', '号', '項', '条'])
+        && !prev.ends_with("。）")
 }
 
 /// 行頭の `（` が見出し（「（経過措置）」）や番号（「（１）」「（イ）」）でなく、`prev` の行から折り返した
@@ -2927,6 +2936,17 @@ mod tests {
         let after_first = text.split('\n').collect::<Vec<_>>();
         assert!(after_first.iter().any(|l| l.trim() == "一（略）"), "{text}");
         assert!(after_first.iter().any(|l| l.starts_with("二当該さめ")), "{text}");
+    }
+
+    #[test]
+    fn a_parenthesized_number_glyph_starts_a_subdivision() {
+        // 添付一覧 No.8: 号の細分（ⅰ）を 1 字「⒤」で組み、前の行の「次に掲げる事項」に追い込んでいた。
+        let lines = ["（２）通信による教育を行う場合次に掲げる事項", "⒤その一年の対面により行う授業の授業時間数が百二十時間以上であること。", "（ii）その修業期間を通ずる単位数"];
+        assert_eq!(join_wrapped_lines(&lines).split('\n').collect::<Vec<_>>(), lines);
+        assert!(join_wrapped_lines(&["次に掲げるもの", "⑴甲"]).contains('\n'));
+        // 列末まで組んだ行の参照から折り返した番号（2026-10-09 号外223号 3 ページ）は続き。
+        let text = join_wrapped_lines(&["別表第二の三第二号の二（４０）（vii）中「部分品」の下に「並びにその他のガスタービン」を加え、同号（４０）", "⒳中「及び換気用」を「、換気用」に改め、「フード」の下に「及び密閉形の生物学的安全キャビネッ"]);
+        assert!(!text.contains('\n'), "{text}");
     }
 
     #[test]

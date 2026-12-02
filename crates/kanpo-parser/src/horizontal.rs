@@ -4636,7 +4636,9 @@ fn repeat_marks(left: &[Col], right: &[Col]) -> bool {
 
 /// 溝が欧文の語間か。両端揃えの欧文の段落では、語間がたまたま行をまたいで縦に揃い、列の溝に
 /// 見える。溝の両側に語のある行の半分以上で、溝の左右の語が欧文の語の境目なら語間とみなす。
+/// キリル文字・ギリシア文字の語（「script:」「Катиба」）も欧文の語。
 fn latin_word_gap(words: &[Col], cut: f32) -> bool {
+    let script = |t: &str| t.replace(|c: char| ('\u{0370}'..='\u{052F}').contains(&c), "a");
     let (mut both, mut latin) = (0, 0);
     for line in group_lines(words) {
         let left = line.words.iter().filter(|w| x_center(w) < cut).max_by(|a, b| a.x1.total_cmp(&b.x1));
@@ -4644,7 +4646,7 @@ fn latin_word_gap(words: &[Col], cut: f32) -> bool {
         if let (Some(l), Some(r)) = (left, right) {
             both += 1;
             let em = (l.y1 - l.y).min(r.y1 - r.y).max(1.0);
-            if r.x - l.x1 < em * 1.5 && latin_word_break(&l.text, &r.text) {
+            if r.x - l.x1 < em * 1.5 && latin_word_break(&script(&l.text), &script(&r.text)) {
                 latin += 1;
             }
         }
@@ -5278,6 +5280,26 @@ mod tests {
             read(words),
             "Proizvodstvennoe Predpriyatie Zavod Iskra; JSC Research and Production\nEnterprise Plant Iskra; NPP Plant Iskra; NPP Zavod Iskra; Aktsionernoe Obshchestvo"
         );
+        // キリル文字の語間も欧文の語間（号外特第56号 1 ページ。「script:」「Катиба」の空きと「）」「⒝」の全角の空きが縦に
+        // 揃い、行末の「Катиба　Джамаа」と「⒝ジャマーアト…」が右の列として後に読まれていた）。
+        let c = |id: usize, x: f32, x1: f32, y: f32, text: &str| Col { id, x, x1, y, y1: y + 8.184, text: text.to_string() };
+        let words = vec![
+            c(0, 444.984, 486.8088, 458.6871, "JAMAAT"),
+            c(1, 489.456, 541.1512, 458.6871, "AL‑TAWHID"),
+            c(2, 543.8296, 654.8464, 458.6871, "WAL‑JIHAD（KTJ）（original"),
+            c(3, 657.4936, 678.3424, 458.6871, "script"),
+            c(4, 680.2792, 682.2792, 460.6871, ":"),
+            c(5, 684.984, 732.984, 458.5271, "Катиба"),
+            c(6, 740.984, 788.984, 458.5271, "Джамаа"),
+            c(7, 444.984, 452.984, 472.4231, "т"),
+            c(8, 460.984, 527.448, 472.4231, "ат‑Таухид"),
+            c(9, 535.448, 629.92, 472.4231, "валь‑Джихад））"),
+            c(10, 453.0, 469.0, 486.2883, "別名"),
+            c(11, 477.0, 618.3952, 486.2883, "⒜ジャナット・オシクラリ（JANNAT"),
+            c(12, 620.756, 677.0, 486.4483, "OSHIKLARI）"),
+            c(13, 685.0, 789.0, 486.2883, "⒝ジャマーアト・アル・タウ"),
+        ];
+        assert_eq!(column_cut(&words, &[]), None);
     }
 
     #[test]

@@ -982,6 +982,163 @@ mod tests {
         assert!(!paragraphs.iter().any(|p| p == "その国籍等（住民基本台帳法（昭和42年法律第81号）"));
     }
 
+    #[test]
+    fn wrapped_body_lines_continue_their_paragraph() {
+        // 一次確認（添付一覧 No.7・No.13・No.14）: 段落の途中の行が「次項」「別警戒区域」「ただし」で始まると、
+        // 別の段落になっていた。原本では前の行が列末まで組まれ、次の行は段落の続きの字下げにある。
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let paragraphs = |pdf: &[u8]| {
+            let doc = xml(&crate::convert(pdf, &[]).unwrap());
+            rows_and_paragraphs(&doc)
+                .1
+                .iter()
+                .map(|p| compact(p))
+                .collect::<Vec<_>>()
+        };
+        let has = |ps: &[String], s: &str| ps.iter().any(|p| p.contains(s));
+        let starts = |ps: &[String], s: &str| ps.iter().any(|p| p.starts_with(s));
+        // 括弧の中の「。」で列が終わっても文は続く。
+        let no7 = paragraphs(include_bytes!(
+            "../../kanpo-parser/tests/data/workbook/case-07.pdf"
+        ));
+        assert!(has(
+            &no7,
+            "確定した場合には一月とする。次項及び第三項において同じ。）を経過した日"
+        ));
+        assert!(!starts(&no7, "次項及び第三項において同じ。"));
+        // 語の途中の折り返し（「土砂災害特」＋「別警戒区域」）。
+        let no13 = paragraphs(include_bytes!(
+            "../../kanpo-parser/tests/data/workbook/case-13.pdf"
+        ));
+        assert!(has(
+            &no13,
+            "急傾斜地崩壊危険区域、土砂災害特別警戒区域又は浸水被害防止区域と重複していない区域"
+        ));
+        // 括弧の外の「。」で列が終わると、続きの字下げにある後段も別の段落のまま
+        // （同じ位置に組まれる日付や「なお、」の段落と字形では見分けられない）。
+        assert!(starts(
+            &no13,
+            "この場合において、これらの金額の計算上生じた損失"
+        ));
+        // 加える項（「14」）は、改正文の続きの字下げに立っても別の段落。
+        assert!(starts(&no13, "14第九項及び第十一項に規定する基準日とは"));
+        // 次の号の細分（イ）は別の段落。
+        let no14 = paragraphs(include_bytes!(
+            "../../kanpo-parser/tests/data/workbook/case-14.pdf"
+        ));
+        assert!(starts(
+            &no14,
+            "ただし、次のいずれかに該当する社債の取得を除く。"
+        ));
+        assert!(starts(&no14, "イ銀行業を営む者"));
+    }
+
+    #[test]
+    fn separate_paragraphs_at_the_continuation_indent_stay_apart() {
+        // 前の段落の終わりと次の段落の始まり。原本では次の段落が前の段落の続きの
+        // 字下げに組まれているが、括弧の外の「。」で終わる段落の後や、列末まで
+        // 届かない見出し・名称の後なので、折り返しではない。
+        let cases: [(&[u8], &str, &str); 12] = [
+            (
+                include_bytes!("../../kanpo-parser/tests/archive/pages/20260818g00184/20260818g001840038.pdf"),
+                "月以内にお申し出下さい。",
+                "なお、右期間内にお申し出",
+            ),
+            (
+                include_bytes!("../../kanpo-parser/tests/archive/pages/20260731h01759/20260731h017590006.pdf"),
+                "は、なお従前の例による。",
+                "令和八年七月三十一日",
+            ),
+            (
+                include_bytes!("../../kanpo-parser/tests/archive/pages/20261002g00218/20261002g002180074.pdf"),
+                "きは清算から除斥します。",
+                "令和八年十月二日",
+            ),
+            (
+                include_bytes!("../../kanpo-parser/tests/data/native-unresolved-identity167/20260902h017810031.pdf"),
+                "することにいたしました。",
+                "この合併に対し異議のある",
+            ),
+            (
+                include_bytes!("../../kanpo-parser/tests/archive/pages/20260930g00215/20260930g002150454.pdf"),
+                "管理・運用等を行う。",
+                "②医療費助成のオンライン",
+            ),
+            (
+                include_bytes!("../../kanpo-parser/tests/archive/pages/20260803g00174/20260803g001740034.pdf"),
+                "ティの活性化が実現する。",
+                "・テレワーク及びオンライ",
+            ),
+            (
+                include_bytes!("../../kanpo-parser/tests/archive/pages/20261002t00056/20261002t000560001.pdf"),
+                "Джихад））",
+                "別名⒜ジャナット・オシク",
+            ),
+            (
+                include_bytes!("../../kanpo-parser/tests/data/native-caption-scopes164/20260716h017490031.pdf"),
+                "る有価証券報告書提出済。",
+                "令和八年七月十六日",
+            ),
+            (
+                include_bytes!("../../kanpo-parser/tests/data/native-signed-announcements/20260729h017570006.pdf"),
+                "下へ御祝電を発せられた。",
+                "天皇陛下は、タイ国王陛下",
+            ),
+            (
+                include_bytes!("../../kanpo-parser/tests/data/source-frame-fences/20260925g002120075.pdf"),
+                "終事業年度はありません。",
+                "令和八年九月二十五日",
+            ),
+            // 目次の項目（末尾の「七」は頁）と次の項目。
+            (
+                include_bytes!("../../kanpo-parser/tests/data/ruled-cell-flow/20261019h018100001.pdf"),
+                "験の施行（国土交通省）七",
+                "第六十八回原子炉主任技術",
+            ),
+            // 英文の名称と次の行の別称。
+            (
+                include_bytes!("../../kanpo-parser/tests/archive/pages/20261002t00057/20261002t000570004.pdf"),
+                "omeEquipment",
+                "別称：株式会社航空機器・",
+            ),
+        ];
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        for (pdf, end, start) in cases {
+            let doc = xml(&crate::convert(pdf, &[]).unwrap());
+            let paragraphs = rows_and_paragraphs(&doc)
+                .1
+                .iter()
+                .map(|p| compact(p))
+                .collect::<Vec<_>>();
+            assert!(
+                !paragraphs
+                    .iter()
+                    .any(|p| p.contains(&format!("{end}{start}"))),
+                "{end}|{start}"
+            );
+            assert!(paragraphs.iter().any(|p| p.ends_with(end)), "{end}");
+            assert!(paragraphs.iter().any(|p| p.starts_with(start)), "{start}");
+        }
+    }
+
+    #[test]
+    fn a_parenthesized_subdivision_glyph_starts_a_paragraph() {
+        // 添付一覧 No.8: 号の細分「⒤」が前の行「（２）…次に掲げる事項」に追い込まれていた。
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-08.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let (_, paragraphs) = rows_and_paragraphs(&doc);
+        let items = paragraphs
+            .iter()
+            .filter(|p| p.starts_with("（２）") && p.contains("通信による教育を行う場合"))
+            .collect::<Vec<_>>();
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(
+            items.iter().all(|p| p.ends_with("次に掲げる事項")),
+            "{items:?}"
+        );
+        assert_eq!(paragraphs.iter().filter(|p| p.starts_with('⒤')).count(), 2);
+    }
+
     fn xml(bytes: &[u8]) -> String {
         let mut zip = zip_reader(bytes);
         zip.remove("word/document.xml").expect("document.xml")
