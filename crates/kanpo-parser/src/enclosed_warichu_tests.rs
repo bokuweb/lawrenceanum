@@ -38,9 +38,12 @@ fn lane_count_and_wording_are_not_fixed() {
     for n in [2, 3, 4, 7, 16] {
         let mut cs = sample(n);
         let expected: String = cs[2..].iter().map(|c| c.text.as_str()).collect();
-        let ownership = enclosed_warichu::merge(&mut cs, &PageRules::default());
+        let (ownership, lanes) = enclosed_warichu::merge(&mut cs, &PageRules::default());
         assert_eq!(cs.len(), 1, "lanes={n}");
         assert_eq!(ownership.len(), n * 3 + 1);
+        // The physical lanes by column id, right lane first.
+        let ids = (0..n).map(|k| (0..3).map(|j| 2 + k * 3 + j).collect()).collect::<Vec<Vec<_>>>();
+        assert_eq!(lanes, [enclosed_warichu::Lanes { above: 0, lanes: ids, below: 1 }]);
         assert!(cs.iter().any(|c| c
             .text
             .chars()
@@ -93,7 +96,7 @@ fn absent_brackets_parent_axis_mismatch_and_crossing_words_are_held() {
             _ => cs[2].x1 += 2.,
         }
         assert!(
-            enclosed_warichu::merge(&mut cs, &PageRules::default()).is_empty(),
+            enclosed_warichu::merge(&mut cs, &PageRules::default()).0.is_empty(),
             "mode={mode}"
         );
         assert_eq!(cs.len(), 14);
@@ -122,7 +125,7 @@ fn crossed_rules_or_invalid_duplicate_or_unknown_source_cannot_authorize_a_merge
             _ => cs[2].y1 = cs[2].y,
         }
         assert!(
-            enclosed_warichu::merge(&mut cs, &rules).is_empty(),
+            enclosed_warichu::merge(&mut cs, &rules).0.is_empty(),
             "mode={mode}"
         );
         assert_eq!(cs.len(), 14);
@@ -157,7 +160,7 @@ fn malformed_rule_coordinates_hold_the_source_partition() {
         y0: 0.,
         y1: 200.,
     });
-    assert!(enclosed_warichu::merge(&mut cs, &rules).is_empty());
+    assert!(enclosed_warichu::merge(&mut cs, &rules).0.is_empty());
     assert_eq!(cs.len(), 14);
 }
 
@@ -195,7 +198,7 @@ fn competing_enclosing_parent_interpretations_are_held() {
         text: c.text.clone(),
     });
     let before: Vec<_> = cs.iter().map(|c| (c.id, c.text.clone())).collect();
-    assert!(enclosed_warichu::merge(&mut cs, &PageRules::default()).is_empty());
+    assert!(enclosed_warichu::merge(&mut cs, &PageRules::default()).0.is_empty());
     assert_eq!(
         cs.iter()
             .map(|c| (c.id, c.text.clone()))

@@ -2812,10 +2812,10 @@ fn page_words_with_styles_capture(
     drop_ruby(&mut cols, &mut words);
     let minus = if source_projection.is_some(){attach_minus_signs_observed(&mut cols,&words,source_projection.as_deref_mut())}else{attach_minus_signs(&mut cols,&words)};
     // Resolve complete native citation spans before the older lossy projections.
-    let inline_merged = page_rules.map(|r| enclosed_warichu::merge(&mut cols,r)).unwrap_or_default();
+    let (inline_merged, inline_lanes) = page_rules.map(|r| enclosed_warichu::merge(&mut cols,r)).unwrap_or_default();
     let mut protected:std::collections::HashSet<usize> = inline_merged.iter().map(|&(_, owner)| owner).collect();
     if !sideways && !rotated {for plan in crate::native_parallel_quotes::prove(&words,&native_bounds,&native_axes,&projected_flows){protected.extend(plan.members());}}
-    if let Some(capture)=source_projection.as_deref_mut(){capture.seed(&cols,&words);}
+    if let Some(capture)=source_projection.as_deref_mut(){capture.seed(&cols,&words);capture.enclosed(&cols,&words,&inline_lanes);}
     let merged = if source_projection.is_some(){merge_warichu_observed(&mut cols,&protected,source_projection)}else{merge_warichu(&mut cols,&protected)};
     ((cols, words, rotated, sideways, merged, minus, native_styles, native_bounds, native_content_styles, native_axes, native_rulings, inline_merged, native_flows, projected_flows, cell_origins),advance_bands)
 }
@@ -3113,7 +3113,7 @@ fn drop_ruby(cols: &mut Vec<Col>, words: &mut [Word]) {
 /// 行頭の割注（上に親の列が無い）は、そのように字間を空けた右半分と左半分の上下がそろうものを
 /// 割注とする。
 #[path = "enclosed_warichu.rs"]
-mod enclosed_warichu;
+pub(crate) mod enclosed_warichu;
 fn merge_warichu(cols: &mut Vec<Col>, protected: &std::collections::HashSet<usize>) -> Vec<(usize, usize)> {
     merge_warichu_observed(cols,protected,None)
 }

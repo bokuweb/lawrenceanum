@@ -66,22 +66,69 @@ fn actual_prefix_slices_keep_non_bmp_scalars_and_the_remaining_source_suffix() {
 
 #[test]
 fn only_a_left_lane_consumed_whole_records_a_two_lane_split() {
-    let words = vec![word(0, "甲乙"), word(1, "丙丁"), word(2, "戊己庚")];
+    // The parent column 子 (centre 16) ends directly above the lanes.
+    let words = vec![word(0, "甲乙"), word(1, "丙丁"), word(2, "戊己庚"), word(3, "子")];
     let cols = vec![
         col(0, 16., 0., &words[0].text),
         col(1, 8., 0., &words[1].text),
         col(2, 8., 0., &words[2].text),
+        col(3, 12., -8., &words[3].text),
     ];
     let mut capture = Capture::default();
     capture.seed(&cols, &words);
     capture.two(&cols, &[0], &[1], &cols[0], "丙丁", true, "甲乙・丙丁");
-    assert_eq!(capture.splits[&0], (capture.entries[&0].clone(), [0..2, 3..5]));
-    // The left lane continues past the right one: its extent is unknown.
+    let pending = Pending { text: capture.entries[&0].clone(), lanes: [0..2, 3..5], rest: None, next: vec![] };
+    assert_eq!(capture.splits[&0], pending);
+    // A left column exactly one lane wide at the lane position stays on the
+    // lane below the right lane: its remainder continues the left lane.
     let mut capture = Capture::default();
     capture.seed(&cols, &words);
     capture.two(&cols, &[0], &[2], &cols[0], "戊己", true, "甲乙・戊己");
     assert_eq!(value(&capture.entries[&2]), "庚");
+    assert_eq!(capture.splits[&0].rest, Some((2, capture.entries[&2].clone())));
+    // Without the parent column the lanes may be lines of a narrow cell.
+    let mut capture = Capture::default();
+    capture.seed(&cols[..3], &words);
+    capture.two(&cols[..3], &[0], &[2], &cols[0], "戊己", true, "甲乙・戊己");
     assert!(capture.splits.is_empty());
+    // A wider left column also holds glyphs off the lane: extent unknown.
+    let mut wide = cols.clone();
+    wide[2].x = 4.;
+    let mut capture = Capture::default();
+    capture.seed(&wide, &words);
+    capture.two(&wide, &[0], &[2], &wide[0], "戊己", true, "甲乙・戊己");
+    assert_eq!(value(&capture.entries[&2]), "庚");
+    assert!(capture.splits.is_empty());
+}
+
+#[test]
+fn a_left_lane_ending_its_column_continues_only_at_a_lane_headed_column() {
+    // Right lane 甲 (x 16-24), left lane 乙丙 (x 8-16) to the column bottom;
+    // the next column (centre 0) starts with the lane 丁 (x -8-0) and
+    // resumes the parent 戊 directly below it. The parent 子 (centre 16)
+    // ends directly above the lanes.
+    let words = vec![word(0, "甲"), word(1, "乙丙"), word(2, "丁"), word(3, "戊"), word(4, "子")];
+    let cols = vec![
+        col(0, 16., 0., "甲"),
+        col(1, 8., 0., "乙丙"),
+        col(2, -8., 0., "丁"),
+        col(3, -4., 8., "戊"),
+        col(4, 12., -8., "子"),
+    ];
+    let mut capture = Capture::default();
+    capture.seed(&cols, &words);
+    capture.two(&cols, &[0], &[1], &cols[0], "乙", true, "甲・乙");
+    let pending = &capture.splits[&0];
+    assert_eq!(pending.rest, Some((1, capture.entries[&1].clone())));
+    assert_eq!(pending.next, vec![(2, capture.entries[&2].clone())]);
+    // A right lane beside the head means both lanes continue: no head.
+    let mut both = cols.clone();
+    both.push(col(5, 0., 0., "己"));
+    let words = [words, vec![word(5, "己")]].concat();
+    let mut capture = Capture::default();
+    capture.seed(&both, &words);
+    capture.two(&both, &[0], &[1], &both[0], "乙", true, "甲・乙");
+    assert!(capture.splits[&0].next.is_empty());
 }
 
 #[test]

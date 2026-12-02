@@ -17,6 +17,11 @@ pub(crate) struct Mark {
     pub warichu: u16,
     /// The renderer's 「・」 between the two lanes; not written to Word.
     pub joiner: bool,
+    /// 1 on the right lane, 2 on the left lane of `warichu`.
+    pub lane: u8,
+    /// Ideographic spaces after this scalar that bring the shorter lane to
+    /// the length of the longer one (see [`Writer::combine`]).
+    pub pad: u16,
 }
 #[derive(Default)]
 pub(crate) struct SourceAnnotations {
@@ -241,9 +246,8 @@ impl SourceAnnotations {
             .collect();
         Ok(out)
     }
-    /// Mark the source-certified two-lane splits. Word lays combined text out
-    /// equally between its two sub-lines, so only lanes of equal length keep
-    /// their source line membership; any other split stays plain text.
+    /// Mark the source-certified two-lane splits, with the padding that
+    /// keeps each scalar on its source lane (see [`Writer::combine`]).
     fn warichu(&mut self, source: &MediaAnalysis) {
         use kanpo_parser::source_line_projection::Origin;
         let mut group = 0u16;
@@ -264,21 +268,32 @@ impl SourceAnnotations {
                 let [right, left] = &split.lanes;
                 let joiners = right.end..left.start;
                 if right.is_empty()
-                    || right.len() != left.len()
+                    || left.is_empty()
                     || left.end > record.tokens.len()
                     || record.tokens[joiners.clone()].iter().any(|t| !matches!(t.origin, Origin::ParallelJoin { .. }))
                 {
                     continue;
                 }
-                let span = record.offset + right.start..record.offset + left.end;
-                if marks[span.clone()].iter().any(|m| m.ruby != 0 || m.shift != 0 || m.border != 0 || m.warichu != 0) {
+                // A left lane that ends the line may continue into the next.
+                let head = if left.end == record.tokens.len() { split.head } else { 0 };
+                let span = record.offset + right.start..record.offset + left.end + head;
+                if span.end > marks.len()
+                    || marks[span.clone()].iter().any(|m| m.ruby != 0 || m.shift != 0 || m.border != 0 || m.warichu != 0)
+                {
                     continue;
                 }
+                let left_len = left.len() + head;
+                let Ok(pad) = u16::try_from(right.len().abs_diff(left_len)) else {
+                    continue;
+                };
                 group += 1;
-                for (scalar, token) in span.zip(right.start..) {
+                for (scalar, token) in span.clone().zip(right.start..) {
                     marks[scalar].warichu = group;
                     marks[scalar].joiner = joiners.contains(&token);
+                    marks[scalar].lane = if token < right.end { 1 } else if token >= left.start { 2 } else { 0 };
                 }
+                let shorter_end = if right.len() < left_len { record.offset + right.end } else { span.end };
+                marks[shorter_end - 1].pad = pad;
             }
         }
     }
@@ -383,8 +398,9 @@ struct Patch {
 pub(crate) struct Writer {
     rubies: Vec<Ruby>,
     patches: RefCell<Vec<Patch>>,
-    /// Runs of a two-lane split: (group, joiner, marked run, plain run).
-    combined: RefCell<Vec<(u16, bool, String, String)>>,
+    /// Runs of a two-lane split: (group, joiner, marked run, plain run,
+    /// the plain run with the lane's padding).
+    combined: RefCell<Vec<(u16, bool, String, String, String)>>,
 }
 impl Writer {
     pub fn decorate(&self, run: Run, mark: Mark) -> Run {
@@ -429,8 +445,12 @@ impl Writer {
         if mark.warichu != 0 {
             let mut combined = self.combined.borrow_mut();
             let base = String::from_utf8(run.build()).expect("generated run XML is UTF-8");
+            let padded = match mark.pad {
+                0 => base.clone(),
+                n => String::from_utf8(run.clone().add_text("\u{3000}".repeat(n.into())).build()).unwrap(),
+            };
             let marked = run.style(&format!("KanpoSourceWarichu{}", combined.len()));
-            combined.push((mark.warichu, mark.joiner, String::from_utf8(marked.build()).unwrap(), base));
+            combined.push((mark.warichu, mark.joiner, String::from_utf8(marked.build()).unwrap(), base, padded));
             return marked;
         }
         if mark.ruby == 0 {
@@ -455,13 +475,18 @@ impl Writer {
     /// docx-rs has no eastAsianLayout API. A split whose runs are adjacent in
     /// one paragraph becomes Word's two lines in one (`w:combine`) without
     /// the joiner; otherwise its runs are restored unchanged.
+    ///
+    /// ECMA-376 §17.3.2.10 lays combined text out equally between the two
+    /// sub-lines, so the shorter lane ends with ideographic spaces up to the
+    /// length of the longer one: with equal-advance scalars the equal halves
+    /// are then exactly the source lanes.
     fn combine(&self, mut xml: String) -> Result<String> {
         let combined = self.combined.borrow();
-        let mut groups = BTreeMap::<u16, Vec<(usize, usize, bool, &str)>>::new();
-        for (group, joiner, marked, base) in combined.iter() {
+        let mut groups = BTreeMap::<u16, Vec<(usize, usize, bool, &str, &str)>>::new();
+        for (group, joiner, marked, base, padded) in combined.iter() {
             let found = xml.match_indices(marked.as_str()).map(|(i, _)| i).collect::<Vec<_>>();
             ensure!(found.len() == 1, "split generated run has no unique XML position");
-            groups.entry(*group).or_default().push((found[0], found[0] + marked.len(), *joiner, base));
+            groups.entry(*group).or_default().push((found[0], found[0] + marked.len(), *joiner, base, padded));
         }
         let mut replacements = Vec::new();
         for (group, mut parts) in groups {
@@ -470,7 +495,7 @@ impl Writer {
                 && parts.first().is_some_and(|p| !p.2)
                 && parts.last().is_some_and(|p| !p.2);
             if !whole {
-                replacements.extend(parts.into_iter().map(|(start, end, _, base)| (start, end, base.to_string())));
+                replacements.extend(parts.into_iter().map(|(start, end, _, base, _)| (start, end, base.to_string())));
                 continue;
             }
             let layout = format!("<w:eastAsianLayout w:id=\"{group}\" w:combine=\"1\" />");
@@ -501,7 +526,7 @@ impl Writer {
             };
             // One run when the lanes share their properties, so the split
             // does not depend on a reader linking runs by w:id.
-            let lanes = parts.iter().filter(|p| !p.2).map(|p| p.3.split_at(p.3.find("<w:t").unwrap_or(p.3.len()))).collect::<Vec<_>>();
+            let lanes = parts.iter().filter(|p| !p.2).map(|p| p.4.split_at(p.4.find("<w:t").unwrap_or(p.4.len()))).collect::<Vec<_>>();
             let merged = if lanes.iter().all(|(head, tail)| *head == lanes[0].0 && tail.ends_with("</w:r>")) {
                 let texts = lanes.iter().map(|(_, tail)| &tail[..tail.len() - "</w:r>".len()]).collect::<String>();
                 with_layout(&format!("{}{texts}</w:r>", lanes[0].0))?
@@ -693,6 +718,33 @@ mod tests {
         assert!(!out.contains("eastAsianLayout") && !out.contains("KanpoSourceWarichu"));
         assert_eq!(out.matches("<w:t xml:space=\"preserve\">").count(), 3);
         assert!(out.contains('・'));
+    }
+    #[test]
+    fn the_shorter_lane_is_padded_only_when_its_split_is_combined() {
+        let lanes = |w: &Writer| {
+            [
+                (Mark { warichu: 1, lane: 1, pad: 2, ..Default::default() }, "甲"),
+                (Mark { warichu: 1, joiner: true, ..Default::default() }, "・"),
+                (Mark { warichu: 1, lane: 2, ..Default::default() }, "乙丙丁"),
+            ]
+            .map(|(m, t)| String::from_utf8(w.decorate(Run::new().add_text(t), m).build()).unwrap())
+        };
+        let w = SourceAnnotations::default().writer();
+        let out = w.finish(format!("<w:p>{}</w:p>", lanes(&w).concat())).unwrap();
+        let text = |out: &str| {
+            out.split("<w:t xml:space=\"preserve\">")
+                .skip(1)
+                .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                .collect::<String>()
+        };
+        assert_eq!(text(&out), "甲\u{3000}\u{3000}乙丙丁", "{out}");
+        assert_eq!(out.matches("w:combine").count(), 1);
+        // Split across paragraphs: the source text, unpadded.
+        let w = SourceAnnotations::default().writer();
+        let [a, b, c] = lanes(&w);
+        let out = w.finish(format!("<w:p>{a}{b}</w:p><w:p>{c}</w:p>")).unwrap();
+        assert_eq!(text(&out), "甲・乙丙丁", "{out}");
+        assert!(!out.contains("w:combine"));
     }
     #[test]
     fn final_ocr_field_rebinds_native_fonts_without_borrowing_other_annotations() {

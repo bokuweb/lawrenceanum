@@ -408,10 +408,20 @@ impl Styles {
                                 .copied()
                         })
                         .unwrap_or_default();
+                    // Whitespace between the lanes of one split is the
+                    // renderer's lane boundary, like the 「・」 joiner.
+                    let previous = self.fields[index(field)].as_ref().and_then(|s| {
+                        position.checked_sub(1).and_then(|i| s.borrow().annotations.get(i).copied())
+                    });
+                    let between = previous
+                        .filter(|p| p.warichu != 0 && p.warichu == next.warichu && (p.lane, next.lane) == (1, 2))
+                        .map_or(0, |p| p.warichu);
                     crate::annotations::Mark {
                         font: next.font,
                         family: next.family,
                         weight: next.weight,
+                        warichu: between,
+                        joiner: between != 0,
                         ..Default::default()
                     }
                 } else {
