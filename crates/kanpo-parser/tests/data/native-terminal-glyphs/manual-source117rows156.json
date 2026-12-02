@@ -1,5 +1,5 @@
 {
-  "source": "Original PDFium full-page visual transcription: 96 cashflow rows including 8 empty heading amounts, plus earlier independent 21 rate/heading rows. Source Unicode I variants retained; unknown PUA enumeration 13..20 remains omitted, no character recovery claim. Nonblind implementer QA, not independent accuracy gold.",
+  "source": "Original PDFium full-page visual transcription: 96 cashflow rows including 8 empty heading amounts, plus earlier independent 21 rate/heading rows. Source Unicode I variants retained; PUA enumeration 13..20 (overlaid DF Mincho components, printed as parenthesized 13..20) re-checked against the rendered page and transcribed. Nonblind implementer QA, not independent accuracy gold.",
   "rows": [
     {
       "page": "20260724g001650654",
@@ -68,42 +68,42 @@
     },
     {
       "page": "20260724g001650654",
-      "label": "平成29年度臨時財政対策債",
+      "label": "（１３）　平成29年度臨時財政対策債",
       "amount": "2.800"
     },
     {
       "page": "20260724g001650654",
-      "label": "平成30年度臨時財政対策債",
+      "label": "（１４）　平成30年度臨時財政対策債",
       "amount": "2.870"
     },
     {
       "page": "20260724g001650654",
-      "label": "令和元年度臨時財政対策債",
+      "label": "（１５）　令和元年度臨時財政対策債",
       "amount": "2.820"
     },
     {
       "page": "20260724g001650654",
-      "label": "令和２年度臨時財政対策債",
+      "label": "（１６）　令和２年度臨時財政対策債",
       "amount": "2.820"
     },
     {
       "page": "20260724g001650654",
-      "label": "令和３年度臨時財政対策債",
+      "label": "（１７）　令和３年度臨時財政対策債",
       "amount": "2.130"
     },
     {
       "page": "20260724g001650654",
-      "label": "令和４年度臨時財政対策債",
+      "label": "（１８）　令和４年度臨時財政対策債",
       "amount": "2.910"
     },
     {
       "page": "20260724g001650654",
-      "label": "令和５年度臨時財政対策債",
+      "label": "（１９）　令和５年度臨時財政対策債",
       "amount": "1.120"
     },
     {
       "page": "20260724g001650654",
-      "label": "令和６年度臨時財政対策債",
+      "label": "（２０）　令和６年度臨時財政対策債",
       "amount": "0.770"
     },
     {

@@ -1,4 +1,4 @@
-//! Restore only CFF-verified circled 11 and the unique overlaid 2+1 pair after layout.
+//! Restore only CFF-verified circled 11 and 12 and the unique overlaid 2+1 pair after layout.
 //! Both components keep their original IDs and geometry; the right half owns no duplicate text.
 use crate::trace::{Line, Unit, Word, WordStatus};
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,6 +9,9 @@ fn private(c: char) -> bool {
 fn replacement(c: char, paired: bool) -> Option<&'static str> {
     match c {
         '\u{E7BC}' => Some("⑪"),
+        // Follows ⑪ in the same DF Mincho private range (U+E7D1–U+E7DA are ①–⑩);
+        // checked against the printed ⑫ on every test-archive page where it changes the output.
+        '\u{E7BD}' => Some("⑫"),
         '\u{EAD6}' if paired => Some("㉑"),
         _ => None,
     }
@@ -271,7 +274,7 @@ pub(crate) fn restore(units: &mut [Unit], words: &mut [Word]) {
     let mut edits = vec![];
     for w in words
         .iter()
-        .filter(|w| w.raw.contains('') || w.raw.contains(''))
+        .filter(|w| w.raw.contains(['\u{E7BC}', '\u{E7BD}', '\u{EAD6}']))
     {
         if words.get(w.id).is_none_or(|a| a.id != w.id) {
             continue;
@@ -461,6 +464,29 @@ mod tests {
         assert_eq!(ws[1].status, WordStatus::Used);
     }
     #[test]
+    fn empty_twelve_starts_its_item_after_the_measured_gap() {
+        // An item label set alone before its text, two em ahead of it.
+        let mut ws = vec![
+            w(0, "\u{E7BD}", "", 0.),
+            w(
+                1,
+                "子会社等が採用した会計方針",
+                "子会社等が採用した会計方針",
+                16.,
+            ),
+        ];
+        let mut u = plain("子会社等が採用した会計方針", &[1]);
+        restore(&mut u, &mut ws);
+        assert_eq!(text(&u), "⑫　子会社等が採用した会計方針");
+        assert_eq!(all_lines(&u)[0].words, [1, 0]);
+        assert_eq!(ws[0].text, "⑫");
+        // Code points past the verified ⑪ and ⑫ stay unknown.
+        unchanged(
+            plain("子会社等", &[1]),
+            vec![w(0, "\u{E7BE}", "", 0.), w(1, "子会社等", "子会社等", 16.)],
+        );
+    }
+    #[test]
     fn used_pair_emits_one_twenty_one_and_owns_both_component_ids() {
         let mut ws = vec![w(0, "６\u{EAD6}", "６", 0.), w(1, "\u{EADF}", "", 8.)];
         ws[0].x1 = 16.;
@@ -570,7 +596,7 @@ mod tests {
     #[test]
     fn other_unknown_private_use_keeps_entire_word_unchanged() {
         for (raw, t) in [
-            ("⑨\u{E7BC}\u{E7BD}", "⑨"),
+            ("⑨\u{E7BC}\u{E7BE}", "⑨"),
             ("\u{E7BC}\u{E952}", ""),
             ("６\u{EAD6}\u{EADF}", "６"),
             ("\u{E7BC}\u{FE952}", ""),

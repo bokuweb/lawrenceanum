@@ -13,7 +13,8 @@ fn original_parallel_columns_and_horizontal_item_order_have_forward_scalar_prove
         (include_bytes!("data/workbook/case-13.pdf").as_slice(), 0, 0),
         (
             include_bytes!("data/workbook/case-17.pdf").as_slice(),
-            26,
+            // The printed ⑫ on page 6 is read and gets its own projection, as ⑪ does.
+            27,
             1,
         ),
     ] {
@@ -69,7 +70,7 @@ fn original_parallel_columns_and_horizontal_item_order_have_forward_scalar_prove
             }
         }
         assert_eq!(actual_generated, generated);
-        assert_eq!(relocated, if count == 26 { 8 } else { 0 });
+        assert_eq!(relocated, if count == 27 { 8 } else { 0 });
         let native = kanpo_parser::analyze_item(&kanpo_parser::page_inputs(pdf).unwrap());
         assert_eq!(
             serde_json::to_value(&native).unwrap(),
