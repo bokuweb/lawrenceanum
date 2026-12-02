@@ -853,6 +853,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_dashed_frame_drawn_in_pieces_across_pages_keeps_its_outer_side() {
+        // No.4 第３: the frame around 固定電話番号 and its 構成 runs down five
+        // pages. On one page it is two paths cut by rectangular clips, on
+        // another two paths meeting at a row rule. Every fragment of the
+        // merged cell still has the frame's left side.
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-04.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let cells = doc
+            .split("<w:tc>")
+            .filter(|c| c.contains(">固定電話番号<") && !c.contains("<w:tbl>"))
+            .collect::<Vec<_>>();
+        assert_eq!(cells.len(), 2, "one framed cell per 変更後/変更前 side");
+        for cell in cells {
+            let borders = cell.split("</w:tcBorders>").next().unwrap();
+            for side in ["left", "top"] {
+                assert!(
+                    borders.contains(&format!("<w:{side} w:val=\"dashed\"")),
+                    "{side} side of the frame: {borders}"
+                );
+            }
+        }
+    }
+
     /// An empty paragraph beside a nested table is a blank line in Word. The
     /// cell needs one only between two tables or at its end.
     #[test]
