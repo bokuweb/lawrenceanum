@@ -207,6 +207,12 @@ pub(crate) fn write_documents(
                             )
                             .width(field_width, WidthType::Dxa);
                             if let Some(t) = t {
+                                // A side with no prose starts with its table, not
+                                // with the placeholder paragraph of an empty cell.
+                                if matches!(c.children.as_slice(), [TableCellContent::Paragraph(p)] if p.children.is_empty())
+                                {
+                                    c.children.clear();
+                                }
                                 c = c
                                     .add_table(table(
                                         t,
@@ -530,9 +536,13 @@ fn cell_runs(
 fn cell_runs_in_canvas(runs:&[Inline],width:usize,header:bool,prose:bool,layout:&Layout<'_>,pictures:&Pictures,styles:&Styles,field:Field,scale:f32)->TableCell{
     let mut cell = TableCell::new();
     let mut any = false;
+    // Word needs a paragraph between two tables and at the end of a cell, but
+    // not between a nested table and the text that follows it.
+    let mut after_table = false;
     for item in paragraph_items(runs) {
         match item {
             Item::Line(line) => {
+                after_table = false;
                 let line = source_label_spaces(line, layout, prose);
                 let mut p = Paragraph::new();
                 let size=styles.paragraph_font(field,&line.iter().map(|r|r.0.as_str()).collect::<String>()).unwrap_or_else(||styles.default_font());p=p.size((size as f32*scale).round().max(1.) as usize);
@@ -553,18 +563,24 @@ fn cell_runs_in_canvas(runs:&[Inline],width:usize,header:bool,prose:bool,layout:
                 any = true;
             }
             Item::Table(t) => {
-                cell = cell
-                    .add_table(table_in_canvas(t, width, layout, pictures, styles, field,scale))
-                    .add_paragraph(Paragraph::new());
+                if after_table {
+                    cell = cell.add_paragraph(Paragraph::new());
+                }
+                cell = cell.add_table(table_in_canvas(t, width, layout, pictures, styles, field,scale));
+                after_table = true;
                 any = true;
             }
             Item::Image(asset) => {
                 if let Some(p) = pictures.paragraph(asset, width, 500.) {
                     cell = cell.add_paragraph(p);
+                    after_table = false;
                     any = true;
                 }
             }
         }
+    }
+    if after_table {
+        cell = cell.add_paragraph(Paragraph::new());
     }
     if !any {
         cell = cell.add_paragraph(Paragraph::new());
@@ -834,6 +850,36 @@ mod tests {
         for item in ["セトメラノチド酢酸塩製剤", "ベピロビルセンナトリウム製剤"] {
             let paragraph = doc.split("</w:p>").find(|p| p.contains(item)).unwrap();
             assert!(paragraph.contains("<w:u "), "native underline preserved");
+        }
+    }
+
+    /// An empty paragraph beside a nested table is a blank line in Word. The
+    /// cell needs one only between two tables or at its end.
+    #[test]
+    fn nested_tables_have_no_blank_line_before_or_after_their_prose() {
+        for pdf in [
+            include_bytes!("../../kanpo-parser/tests/data/workbook/case-04.pdf").as_slice(),
+            include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf").as_slice(),
+        ] {
+            let doc = xml(&crate::convert(pdf, &[]).unwrap());
+            let mut doc = doc.as_str().to_owned();
+            while let Some(at) = doc.find(" w14:paraId=\"") {
+                let end = doc[at + 13..].find('"').unwrap() + at + 14;
+                doc.replace_range(at..end, "");
+            }
+            let empty = "<w:p><w:pPr><w:rPr /></w:pPr></w:p>";
+            for (at, _) in doc.match_indices(&format!("</w:tbl>{empty}")) {
+                let next = &doc[at + "</w:tbl>".len() + empty.len()..];
+                assert!(
+                    next.starts_with("</w:tc>") || next.starts_with("<w:tbl>"),
+                    "blank line between a nested table and its prose: {}",
+                    &next[..next.len().min(300)]
+                );
+            }
+            assert!(
+                !doc.contains(&format!("</w:tcPr>{empty}<w:tbl>")),
+                "a side without prose starts with a blank line above its table"
+            );
         }
     }
 
