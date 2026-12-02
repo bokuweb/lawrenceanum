@@ -1789,6 +1789,27 @@ mod tests {
     }
 
     #[test]
+    fn a_side_by_side_statement_form_keeps_its_two_account_columns_apart() {
+        // 別表の貸借対照表の様式: 科目｜金額｜科目｜金額。資産と負債の科目が 1 行ずつ交互につながらず、同じ行の別のセルに入る。
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let text = |s: &str| {
+            s.split("<w:t xml:space=\"preserve\">")
+                .skip(1)
+                .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                .collect::<String>()
+        };
+        assert!(!text(&doc).contains("現金預け金　コールマネー"));
+        let row = doc
+            .split("<w:tr>")
+            .map(|r| r.split_once("</w:tr>").map_or(r, |(r, _)| r))
+            .find(|r| text(r).contains("現金預け金"))
+            .expect("the asset account is in a table row");
+        let cells: Vec<String> = row.split("<w:tc>").skip(1).map(text).collect();
+        assert_eq!(cells, ["現金預け金", "", "コールマネー", ""]);
+    }
+
+    #[test]
     fn source_exponents_and_enclosed_text_remain_formatting_in_word() {
         let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-09.pdf");
         let source = kanpo_parser::media::analyze_pdf(pdf).unwrap();
