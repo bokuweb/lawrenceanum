@@ -665,13 +665,13 @@ impl Borders {
                         .filter_map(|m| {
                             let lo = m.row.max(start);
                             let hi = (m.row + m.rowspan).min(start + count);
-                            (lo < hi && (hi - lo > 1 || m.colspan > 1)).then_some(
+                            (lo < hi && (hi - lo > 1 || m.colspan > 1)).then(|| {
                                 kanpo_parser::model::CellMerge {
                                     row: lo - start,
                                     rowspan: hi - lo,
                                     ..*m
-                                },
-                            )
+                                }
+                            })
                         })
                         .collect::<Vec<_>>();
                     merges.sort_by_key(|m| (m.row, m.col));
