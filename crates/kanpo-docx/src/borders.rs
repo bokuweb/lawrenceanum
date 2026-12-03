@@ -78,8 +78,7 @@ fn canonical(t: &NestedTable) -> NestedTable {
             .collect(),
     }
 }
-fn direction(t: &Table) -> Option<bool> {
-    fn edges(t: &Table, columns: bool, axis: usize, reverse: bool) -> Option<Vec<f32>> {
+fn edges(t: &Table, columns: bool, axis: usize, reverse: bool) -> Option<Vec<f32>> {
         let n = if columns { t.cols } else { t.rows };
         let mut slots = vec![None; n + 1];
         for c in &t.cells {
@@ -112,7 +111,8 @@ fn direction(t: &Table) -> Option<bool> {
             .windows(2)
             .all(|w| if reverse { w[0] > w[1] } else { w[0] < w[1] })
             .then_some(values)
-    }
+}
+fn direction(t: &Table) -> Option<bool> {
     if edges(t, true, 0, false).is_some() && edges(t, false, 1, false).is_some() {
         Some(true)
     } else if edges(t, true, 1, false).is_some() && edges(t, false, 0, true).is_some() {
@@ -485,8 +485,40 @@ fn covers(s: Segment, edge: Edge, b: [f64; 4], tol: f64) -> bool {
         && s.a[flow].min(s.b[flow]) <= lo + slack
         && s.a[flow].max(s.b[flow]) >= hi - slack
 }
+/// Rows the parser cut inside one ruled source row (to keep an amount on its
+/// account's line) share that row's frame. The source draws no rule between
+/// them, so neither may Word: every cell of both rows, empty ones included,
+/// gets no border at that boundary. Only horizontal tables without row spans.
+fn unruled_rows(t: &Table) -> CellPlan {
+    let mut plan = CellPlan::default();
+    if edges(t, true, 0, false).is_none() || t.cells.iter().any(|c| c.rowspan != 1) {
+        return plan;
+    }
+    let frame = |r: usize| {
+        let cells: Vec<_> = t.cells.iter().filter(|c| c.row == r).collect();
+        let first = cells.first()?;
+        cells
+            .iter()
+            .all(|c| c.y0 == first.y0 && c.y1 == first.y1)
+            .then_some((first.y0, first.y1))
+    };
+    for r in 1..t.rows {
+        if frame(r - 1).is_none() || frame(r - 1) != frame(r) {
+            continue;
+        }
+        for col in 0..t.cols {
+            plan.0.entry((r - 1, col)).or_default().insert(Edge::Bottom, 0);
+            plan.0.entry((r, col)).or_default().insert(Edge::Top, 0);
+        }
+    }
+    plan
+}
 fn plans(t: &Table, words: &[Word], segments: &[Segment]) -> Option<(CellPlan, CellPlan)> {
-    let normal = direction(t)?;
+    // A table with rows cut inside a ruled row has no consistent row edges.
+    let Some(normal) = direction(t) else {
+        let unruled = unruled_rows(t);
+        return (!unruled.0.is_empty()).then_some((unruled, CellPlan::default()));
+    };
     let tol = tolerance(t, words)?;
     let segments = segments
         .iter()

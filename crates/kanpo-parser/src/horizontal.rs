@@ -2881,6 +2881,7 @@ fn group_line_words(words: Vec<&Col>) -> Vec<Line> {
         unshift_upright_latin(&mut l.words);
         l.words.sort_by(|a, b| a.x.total_cmp(&b.x));
         order_stacked_period(&mut l.words);
+        order_stacked_lanes(&mut l.words);
     }
     attach_small_script_lines(&mut lines);
     lines
@@ -2905,6 +2906,51 @@ fn order_stacked_period(words: &mut Vec<Col>) {
     words.extend(head);
     words.extend(upper);
     words.extend(lower);
+}
+
+/// 行の中に 2 段に重ねて組んだ分行（様式の標題「第　期（年　月　日から／年　月　日まで）損益計算書」の期間）を、左の語、
+/// 上の段、下の段、右の語の順に並べる（左から並べると 2 つの段の字が交互に混ざり「年年　月月　日から日まで」になった）。
+/// 段は、行の高さの中ほどの語（親の行）の上と下に半行ずつずれて置かれ、上の段の 2 語以上の真下に、頭のそろう下の段の語が
+/// ある。親の行の語が段の範囲の中にあるもの、段の範囲を一部だけ覆う語があるものは並べ替えない。
+fn order_stacked_lanes(words: &mut Vec<Col>) {
+    let em = words.iter().map(|w| w.y1 - w.y).fold(f32::INFINITY, f32::min).max(1.0);
+    let pairs: Vec<(usize, usize)> = (0..words.len())
+        .flat_map(|i| (0..words.len()).map(move |j| (i, j)))
+        .filter(|&(i, j)| {
+            let (a, b) = (&words[i], &words[j]);
+            let d = y_center(b) - y_center(a);
+            (a.x - b.x).abs() <= 0.5 && d > em * 0.6 && d < em * 1.6
+        })
+        .collect();
+    // 段はちょうど 2 つ: どの組も同じ高さの上の段と下の段の語で、上の段の語が別の組の下の段の語でもあることはない
+    // （3 段に重ねた連名「金融庁／財務省／経済産業省」は並べ替えない）。
+    let level = |k: usize| y_center(&words[k]);
+    if pairs.len() < 2
+        || pairs.iter().any(|&(i, j)| {
+            (level(i) - level(pairs[0].0)).abs() > 0.5 || (level(j) - level(pairs[0].1)).abs() > 0.5 || pairs.iter().any(|&(_, b)| b == i)
+        })
+    {
+        return;
+    }
+    let mid = (level(pairs[0].0) + level(pairs[0].1)) / 2.0;
+    let x0 = pairs.iter().map(|&(i, _)| words[i].x).fold(f32::INFINITY, f32::min);
+    let lane = |w: &Col| (y_center(w) - mid).abs() > em * 0.3 && (y_center(w) - mid).abs() < em * 0.8;
+    let x1 = words.iter().filter(|w| w.x >= x0 - 0.5 && lane(w)).map(|w| w.x1).fold(f32::NEG_INFINITY, f32::max);
+    let parent = |w: &Col| (y_center(w) - mid).abs() <= em * 0.3;
+    let head = |w: &Col| w.x1 <= x0 + 0.5;
+    let tail = |w: &Col| w.x >= x1 - 0.5;
+    let inside = |w: &Col| w.x >= x0 - 0.5 && w.x1 <= x1 + 0.5 && lane(w);
+    if !words.iter().all(|w| (parent(w) && (head(w) || tail(w))) || inside(w)) || !words.iter().any(parent) {
+        return;
+    }
+    let mut ordered: Vec<Col> = words.iter().filter(|w| parent(w) && head(w)).cloned().collect();
+    for upper in [true, false] {
+        let mut l: Vec<Col> = words.iter().filter(|w| inside(w) && (y_center(w) < mid) == upper).cloned().collect();
+        l.sort_by(|a, b| a.x.total_cmp(&b.x));
+        ordered.extend(l);
+    }
+    ordered.extend(words.iter().filter(|w| parent(w) && tail(w) && !head(w)).cloned());
+    *words = ordered;
 }
 
 /// 領域の語を読み順に並べ、行文字列として `out` へ積む（再帰的な XY-cut）。
@@ -4890,7 +4936,22 @@ fn is_column_split(left: &[Col], right: &[Col], boxed: bool) -> bool {
         || amount_column;
     // 本文の段なら、段の幅いっぱいの行がある。見出しだけの側（「官　庁　事　項」と
     // 「人事院公示第26号」が離れて並ぶ等）は、全体の幅が広くても 1 行ずつは短い。
-    let longest_line = |ls: &[Line]| ls.iter().map(|l| width(&l.words)).fold(0.0, f32::max);
+    // 溝をまたいで高さの揃う行がただ 1 組で、その間が 1〜3.5 字分なら、1 行の中の記入欄の空き（様式の標題「第　期末（
+    // 年　月　日現在）連結貸借対照表」の「期末（」と「年」の間）なので、その行は段の幅の行に数えない（上の行「第　期勘定別情報」と
+    // 標題の後半が段に見え、標題が 2 つに割れていた）。段の溝なら、揃う行が何組もある。
+    let crossing: Vec<(&Line, &Line)> = ll
+        .iter()
+        .flat_map(|a| rl.iter().map(move |b| (a, b)))
+        .filter(|(a, b)| (a.center() - b.center()).abs() <= ALIGN_TOL)
+        .collect();
+    let blank = |a: &Line, b: &Line| {
+        let end = a.words.iter().map(|w| w.x1).fold(f32::NEG_INFINITY, f32::max);
+        let start = b.words.iter().map(|w| w.x).fold(f32::INFINITY, f32::min);
+        let em = (a.y1 - a.y0).min(b.y1 - b.y0).max(1.0);
+        start - end >= em && start - end <= em * 3.5
+    };
+    let continued = |l: &Line| matches!(crossing[..], [(a, b)] if blank(a, b) && (std::ptr::eq(a, l) || std::ptr::eq(b, l)));
+    let longest_line = |ls: &[Line]| ls.iter().filter(|l| !continued(l)).map(|l| width(&l.words)).fold(0.0, f32::max);
     !table_like && longest_line(&ll).max(longest_line(&rl)) >= MIN_TEXT_COLUMN_WIDTH
 }
 
@@ -5489,6 +5550,57 @@ mod tests {
         // 欄の右端まで組まれて次の行へ折り返す長い欄は文（囲み記事）なので、表にしない。
         let lines = statement_form(|_, y, x| vec![w(x, x + 88.0, y, "本文の文章を欄の右端まで組")]);
         assert!(lines.iter().all(|l| l.table.is_none()));
+    }
+
+    fn ided(words: Vec<Col>) -> Vec<Col> {
+        words.into_iter().enumerate().map(|(id, mut c)| {
+            c.id = id;
+            c
+        }).collect()
+    }
+
+    #[test]
+    fn two_stacked_lanes_inside_a_title_read_lane_by_lane() {
+        // 様式の標題「第　期（年　月　日から／年　月　日まで）損益計算書」: 期間の 2 段は親の行の半行上と半行下に組まれる。
+        // 原本の字の高さ（8.184pt）。
+        let w = |x: f32, x1: f32, y: f32, t: &str| Col { y1: y + 8.184, ..w(x, x1, y, t) };
+        let lines = horizontal_lines(ided(vec![
+            w(509.0, 517.0, 298.36, "第"),
+            w(541.0, 549.0, 298.36, "期"),
+            w(589.0, 597.0, 294.36, "年"),
+            w(613.0, 621.0, 294.36, "月"),
+            w(637.0, 669.0, 294.36, "日から"),
+            w(669.0, 709.0, 298.36, "損益計算書"),
+            w(589.0, 597.0, 302.36, "年"),
+            w(613.0, 621.0, 302.36, "月"),
+            w(637.0, 669.0, 302.36, "日まで"),
+        ]));
+        let text: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains("年年") && !text.contains("月月"), "{text}");
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(compact, "第期年月日から年月日まで損益計算書");
+    }
+
+    #[test]
+    fn a_fill_in_blank_inside_a_title_is_not_a_column_gutter() {
+        // 「第　期勘定別情報」（中央）、「（１）　連結貸借対照表」、「第　期末（　年　月　日現在）連結貸借対照表」。標題の
+        // 記入欄の空き（「期末（」と「年」の間）の上下に字が無いので、溝に見えて標題が 2 つの段に割れていた。
+        let lines = horizontal_lines(ided(vec![
+            w(201.0, 209.0, 58.68, "第"),
+            w(233.0, 281.0, 58.68, "期勘定別情報"),
+            w(69.0, 77.0, 70.5, "（１）"),
+            w(85.0, 141.0, 70.5, "連結貸借対照表"),
+            w(125.0, 133.0, 82.32, "第"),
+            w(157.0, 181.0, 82.32, "期末（"),
+            w(205.0, 213.0, 82.32, "年"),
+            w(237.0, 245.0, 82.32, "月"),
+            w(269.0, 357.0, 82.32, "日現在）連結貸借対照表"),
+        ]));
+        let text: Vec<String> = lines
+            .iter()
+            .flat_map(|l| l.text.lines().map(|t| t.chars().filter(|c| !c.is_whitespace()).collect::<String>()).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(text, ["第期勘定別情報", "（１）連結貸借対照表", "第期末（年月日現在）連結貸借対照表"]);
     }
 
     #[test]
