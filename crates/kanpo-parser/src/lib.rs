@@ -2110,6 +2110,8 @@ mod ruled_plain_dash_tests;
 
 mod quoted_inline_tables;
 
+mod inline_frame_flow;
+
 mod source_aj1;
 
 #[cfg(test)]

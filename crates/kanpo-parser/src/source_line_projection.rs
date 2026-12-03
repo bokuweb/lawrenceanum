@@ -837,6 +837,10 @@ pub(crate) fn ordered_cell(page: &PageTrace, cell: &crate::trace::TableCell) -> 
     } else {
         displaced_marks_order(&cols)
             .filter(|order| spelled(order) == own)
+            .or_else(|| {
+                (spelled(&cell.words) == own && crate::inline_frame_flow::continued_cell_order(&cols, &cell.words))
+                    .then(|| cell.words.clone())
+            })
             .unwrap_or(ordered)
     };
     (ordered.len() == cell.words.len()
