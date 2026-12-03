@@ -581,7 +581,14 @@ fn supports_prefix(source: &Table, t: &NestedTable) -> bool {
         return false;
     }
     let nested = source.to_nested();
-    if !nested.merges.iter().all(|m| t.merges.contains(m)) {
+    // A merge reaching the fragment's last row may continue on the next page.
+    if !nested.merges.iter().all(|m| {
+        t.merges.contains(m)
+            || (m.row + m.rowspan == source.rows
+                && t.merges.iter().any(|n| {
+                    (n.row, n.col, n.colspan) == (m.row, m.col, m.colspan) && n.rowspan > m.rowspan
+                }))
+    }) {
         return false;
     }
     // A joined continuation may extend the final row's text. All

@@ -656,22 +656,28 @@ impl Borders {
                     if t.rows[start..start + count] != source.table.rows {
                         return false;
                     }
-                    if t.merges.iter().any(|m| {
-                        m.row < start && m.row + m.rowspan > start
-                            || m.row < start + count && m.row + m.rowspan > start + count
-                    }) {
-                        return false;
-                    }
-                    let merges = t
+                    // A cell continued over a page break spans the
+                    // boundary of its page's fragment; inside the fragment
+                    // it is the part the fragment holds.
+                    let mut merges = t
                         .merges
                         .iter()
-                        .filter(|m| m.row >= start && m.row < start + count)
-                        .map(|m| kanpo_parser::model::CellMerge {
-                            row: m.row - start,
-                            ..*m
+                        .filter_map(|m| {
+                            let lo = m.row.max(start);
+                            let hi = (m.row + m.rowspan).min(start + count);
+                            (lo < hi && (hi - lo > 1 || m.colspan > 1)).then_some(
+                                kanpo_parser::model::CellMerge {
+                                    row: lo - start,
+                                    rowspan: hi - lo,
+                                    ..*m
+                                },
+                            )
                         })
                         .collect::<Vec<_>>();
-                    merges == source.table.merges
+                    merges.sort_by_key(|m| (m.row, m.col));
+                    let mut own = source.table.merges.clone();
+                    own.sort_by_key(|m| (m.row, m.col));
+                    merges == own
                 })
                 .collect::<Vec<_>>();
             if starts.len() != 1 {

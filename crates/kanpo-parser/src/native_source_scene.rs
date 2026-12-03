@@ -242,6 +242,11 @@ impl Scene {
         }
         valid(out.map(f64::from)).then_some(out)
     }
+    /// Whether any fill, image, rectangle or opaque glyph box touches `b`.
+    pub(crate) fn opaque(&self, b: [f32; 4]) -> bool {
+        let b = b.map(f64::from);
+        self.obstacles.iter().any(|a| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3])
+    }
     pub(crate) fn unobstructed(&self, b: [f32; 4]) -> bool {
         let b = b.map(f64::from);
         let overlaps = |a: Rect| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
@@ -293,6 +298,15 @@ impl Scene {
                             .any(|&y| paint[1] <= y as f64 && y as f64 <= paint[3])
                     }
             })
+    }
+    #[cfg(test)]
+    /// Adds solid strokes of width 0.36 along `lines` (centers) and opaque
+    /// `fills`.
+    pub(crate) fn with_paint(mut self, lines: &[[f64; 4]], fills: &[[f64; 4]]) -> Self {
+        let r = 0.18;
+        self.lines.extend(lines.iter().map(|&c| (c, [c[0] - r, c[1] - r, c[2] + r, c[3] + r], true)));
+        self.obstacles.extend_from_slice(fills);
+        self
     }
     #[cfg(test)]
     pub(crate) fn for_test(words: &[Word]) -> Self {

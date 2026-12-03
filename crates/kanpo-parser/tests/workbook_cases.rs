@@ -368,3 +368,77 @@ fn every_original_glyph_and_word_survives_the_complete_attachment_trace() {
     }
     assert_eq!(pages,185);
 }
+
+fn nested_tables(runs: &[kanpo_parser::model::Run], out: &mut Vec<kanpo_parser::model::NestedTable>) {
+    for t in runs.iter().filter_map(|r| r.table.as_ref()) {
+        out.push(t.clone());
+        for cell in t.rows.iter().flatten() {
+            nested_tables(cell, out);
+        }
+    }
+}
+
+/// Where a table continues over a page break and the source draws no rule
+/// at the page edge in a column, that column's cell spans the break; where a
+/// rule is drawn, the next page starts a new row.
+#[test]
+fn table_cells_open_at_a_page_break_continue_on_the_next_page() {
+    use kanpo_parser::model::{Block, NestedTable};
+    let result = analyze_item(&page_inputs(include_bytes!("data/workbook/case-11.pdf")).unwrap());
+    let mut tables = vec![];
+    for a in &result.articles {
+        for b in &a.document.blocks {
+            match b {
+                Block::Paragraph { runs } => nested_tables(runs, &mut tables),
+                Block::Shinkyu { rows, .. } => {
+                    for r in rows {
+                        nested_tables(&r.after, &mut tables);
+                        nested_tables(&r.before, &mut tables);
+                    }
+                }
+            }
+        }
+    }
+    let text = |t: &NestedTable, r: usize, c: usize| t.rows[r][c].iter().map(|x| x.text.as_str()).collect::<String>();
+    let find = |cell: &str| {
+        let hits = tables
+            .iter()
+            .filter(|t| (0..t.rows.len()).any(|r| (0..t.rows[r].len()).any(|c| text(t, r, c).contains(cell))))
+            .collect::<Vec<_>>();
+        assert_eq!(hits.len(), 1, "{cell}");
+        hits[0]
+    };
+    let position = |t: &NestedTable, cell: &str| {
+        (0..t.rows.len())
+            .flat_map(|r| (0..t.rows[r].len()).map(move |c| (r, c)))
+            .find(|&(r, c)| text(t, r, c).starts_with(cell))
+            .unwrap()
+    };
+    let rowspan = |t: &NestedTable, (r, c): (usize, usize)| {
+        t.merges.iter().find(|m| (m.row, m.col) == (r, c)).map_or(1, |m| m.rowspan)
+    };
+    // p2 -> p3, table (2): the 五MHz group spans its row on p2 and both rows on p3.
+    let t = find("（−）三六・二デシベル");
+    let at = position(t, "一〇MHz");
+    assert_eq!(text(t, at.0 - 2, 0), "五MHz");
+    assert_eq!(rowspan(t, (at.0 - 2, 0)), 3);
+    // p3 -> p4, table 3: the 一八〇kHz group spans four rows on p3 and two on p4.
+    let t = find("五〇〇kHz以上");
+    let at = position(t, "一八〇kHz");
+    assert_eq!(rowspan(t, at), 6);
+    assert_eq!(position(t, "三MHz"), (at.0 + 6, 0));
+    // p5 -> p6 and p6 -> p7: the open row's right cell spans the break. Its
+    // left cell's text stays in its page's row, as joining it would reorder
+    // the field's text.
+    for cell in ["二、三三〇MHz以上二、三七〇MHz以下", "二、一一〇MHz以上二、一七〇MHz以下を除く"] {
+        let t = find(cell);
+        let (r, _) = position(t, "一、〇〇〇MHz以上一二・七五GHz未満");
+        assert!(text(t, r + 1, 0).starts_with("〇MHz以上二、〇二五MHz以下"));
+        assert_eq!(rowspan(t, (r, 1)), 2);
+    }
+    // p5 -> p6, table 4: a rule ends the page's last row; no cell spans it.
+    let t = find("七七〇MHz以上七七三MHz未満");
+    let (r, _) = position(t, "七七〇MHz以上七七三MHz未満");
+    assert!(text(t, r - 1, 0).starts_with("四七〇MHz以上七一〇MHz以下"));
+    assert!(t.merges.iter().all(|m| !(m.row < r && r < m.row + m.rowspan)));
+}
