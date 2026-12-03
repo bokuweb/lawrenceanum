@@ -1982,6 +1982,32 @@ mod tests {
     }
 
     #[test]
+    fn rows_cut_inside_one_ruled_row_draw_no_rule_between_them() {
+        // 貸借対照表の様式の科目は罫線の 1 行に並ぶ（科目の間に線は無い）。科目ごとの行の間に Word が罫線を引かず、
+        // 原本の線（科目の並びの下、合計の行の上）だけが残る。
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let row = |name: &str| {
+            doc.split("<w:tr>")
+                .map(|r| r.split_once("</w:tr>").map_or(r, |(r, _)| r))
+                .find(|r| r.contains(&format!(">{name}</w:t>")))
+                .unwrap_or_else(|| panic!("{name} is in a table row"))
+                .to_owned()
+        };
+        let cells = |r: &str| r.split("<w:tc>").skip(1).map(str::to_owned).collect::<Vec<_>>();
+        for cell in cells(&row("現金")) {
+            assert!(cell.contains(r#"<w:top w:val="nil""#) && cell.contains(r#"<w:bottom w:val="nil""#), "{cell}");
+        }
+        // 最後の科目の行と合計の行の間には原本の線がある。
+        for cell in cells(&row("投資損失引当金")) {
+            assert!(cell.contains(r#"<w:top w:val="nil""#) && !cell.contains(r#"<w:bottom w:val="nil""#), "{cell}");
+        }
+        for cell in cells(&row("資産の部合計")) {
+            assert!(!cell.contains(r#"w:val="nil""#), "{cell}");
+        }
+    }
+
+    #[test]
     fn source_exponents_and_enclosed_text_remain_formatting_in_word() {
         let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-09.pdf");
         let source = kanpo_parser::media::analyze_pdf(pdf).unwrap();
