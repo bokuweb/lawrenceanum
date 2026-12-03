@@ -1,0 +1,155 @@
+{
+  "schema_version": 2,
+  "corpus": "shingikai",
+  "id": "mhlw_0000167071_450973_20261030_38",
+  "date": "2026-10-30",
+  "title": "アルコール健康障害対策関係者会議 第38回",
+  "organization": "厚生労働省",
+  "committee": "アルコール健康障害対策関係者会議",
+  "url": "https://www.mhlw.go.jp/stf/newpage_77031.html",
+  "laws": [
+    {
+      "law_id": "335AC0000000105",
+      "title": "道路交通法"
+    },
+    {
+      "law_id": "413AC0100000031",
+      "title": "配偶者からの暴力の防止及び被害者の保護等に関する法律"
+    },
+    {
+      "law_id": "421AC0000000071",
+      "title": "子ども・若者育成支援推進法"
+    },
+    {
+      "law_id": "425AC1000000109",
+      "title": "アルコール健康障害対策基本法"
+    },
+    {
+      "law_id": "504AC1000000077",
+      "title": "こども基本法"
+    },
+    {
+      "law_id": "323AC0000000205",
+      "title": "医療法"
+    },
+    {
+      "law_id": "328AC0000000006",
+      "title": "酒税法"
+    }
+  ],
+  "speakers": [
+    {
+      "name": "上村（敬）委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "勝嶋委員",
+      "role": "member",
+      "laws": [
+        "335AC0000000105"
+      ],
+      "excerpt": "…歳未満の者の飲酒の禁止に関する法律がある。アルコールの健康障害対策基本法がある。道路交通法で飲酒運転の取締り、ハンドルキーパー運動、日中酒類のCMを流さない、20歳未満の者をモデルに採用しない。大半の高校生はこういった知識をこの授業の中で持っております。 他国の取組も発表した生徒がおりまして、アメリカでは飲酒運転の基準が緩いとい…",
+      "excerpt_url": "https://www.mhlw.go.jp/stf/newpage_77031.html"
+    },
+    {
+      "name": "古賀参考人",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "吉本参考人",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "国税庁酒税課",
+      "role": "member",
+      "laws": [
+        "328AC0000000006"
+      ],
+      "excerpt": "…ます髙松と申します。どうぞよろしくお願いいたします。 交通広告の件につきまして、酒税法の改正、税率の改正等を踏まえたタイミングの際の広告でございます。駅のコンコースで空間全体がビール広告に覆われたような状況が生まれていたという点とか、様々な駅で駅空間全体を覆うような広告がされていた。地下鉄等の車内での広告等について御指摘をい…",
+      "excerpt_url": "https://www.mhlw.go.jp/stf/newpage_77031.html"
+    },
+    {
+      "name": "塚本委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "宮腰室長",
+      "role": "official",
+      "laws": []
+    },
+    {
+      "name": "小松委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "松下会長",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "柴山参考人",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "水谷部長",
+      "role": "official",
+      "laws": []
+    },
+    {
+      "name": "江澤委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "法務省矯正局",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "白石委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "石井委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "稗田委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "米山委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "米田推進官",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "警察庁運転免許課",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "長嶺委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "門馬室長補佐",
+      "role": "member",
+      "laws": []
+    }
+  ]
+}
