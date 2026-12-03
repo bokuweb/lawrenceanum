@@ -26,18 +26,21 @@ pub(crate) struct CellPlan(BTreeMap<(usize, usize), Edges>);
 struct SourceTable {
     table: NestedTable,
     field: Field,
-    logical: CellPlan,
-    physical: CellPlan,
+    /// Indexed by whether the table is written inside a block frame's own
+    /// box: there the sides of block frames no longer dash its cells.
+    logical: [CellPlan; 2],
+    physical: [CellPlan; 2],
 }
 #[derive(Clone, Default)]
 pub(crate) struct Borders {
     tables: Vec<SourceTable>,
+    frames: Vec<crate::block_frames::BlockFrame>,
 }
 #[derive(Clone, Copy)]
-struct Segment {
-    a: [f64; 2],
-    b: [f64; 2],
-    size: u8,
+pub(crate) struct Segment {
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    pub size: u8,
     /// Bounds of the closed dashed rectangle this side belongs to, if any.
     frame: Option<[f64; 4]>,
 }
@@ -193,6 +196,12 @@ fn opaque(draw: &kanpo_pdf::PathDraw) -> bool {
     true
 }
 fn segments(source: &kanpo_pdf::XObjectPageSources) -> Vec<Segment> {
+    dashed_lines(source, false)
+}
+/// The page's opaque black dashed lines, joined where drawn in pieces. With
+/// `lone`, a path of a single dashed line counts too: a frame around a block
+/// of text is often drawn one side per path.
+pub(crate) fn dashed_lines(source: &kanpo_pdf::XObjectPageSources, lone: bool) -> Vec<Segment> {
     if !source.capture_gaps().is_empty() {
         return vec![];
     }
@@ -278,7 +287,7 @@ fn segments(source: &kanpo_pdf::XObjectPageSources) -> Vec<Segment> {
             }
         }
         // A lone dashed text underline supplies no table enclosure evidence.
-        if valid && own.len() >= 2 {
+        if valid && (lone && !own.is_empty() || own.len() >= 2) {
             out.extend(own.into_iter().map(|s| (s, off)));
         }
     }
@@ -386,6 +395,15 @@ fn clipped(a: [f64; 2], b: [f64; 2], clip: [f64; 4]) -> Option<([f64; 2], [f64; 
         (a[axis], b[axis]) = (hi, lo);
     }
     Some((a, b))
+}
+/// Whether `s` lies on a side of the rectangle `r`.
+fn on_side(s: &Segment, r: [f64; 4]) -> bool {
+    let k = usize::from((s.a[0] - s.b[0]).abs() <= 0.01);
+    let at = s.a[1 - k];
+    let (lo, hi) = (s.a[k].min(s.b[k]), s.a[k].max(s.b[k]));
+    [r[1 - k], r[3 - k]].iter().any(|p| (p - at).abs() <= 0.5)
+        && lo >= r[k] - 0.5
+        && hi <= r[k + 2] + 0.5
 }
 /// A closed subpath of exactly four axis-aligned sides that trace one rectangle.
 fn rectangle(sides: &[Segment]) -> Option<[f64; 4]> {
@@ -537,8 +555,9 @@ impl Borders {
             else {
                 continue;
             };
-            let mut logical = CellPlan::default();
-            for (target, parts) in by_target {
+            let mut logical = [CellPlan::default(), CellPlan::default()];
+            for (framed, logical) in logical.iter_mut().enumerate() {
+            for (target, parts) in &by_target {
                 for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
                     // A vertical side must have original dashed support in
                     // every physical fragment of this logical owner. A short
@@ -553,7 +572,7 @@ impl Borders {
                         .map(|(id, r, c)| {
                             out.tables
                                 .get(*id)?
-                                .logical
+                                .logical[framed]
                                 .0
                                 .get(&(*r, *c))?
                                 .get(&edge)
@@ -563,16 +582,17 @@ impl Borders {
                     if let Some(sizes) = sizes {
                         if let Some(&size) = sizes.first().filter(|s| sizes.iter().all(|v| v == *s))
                         {
-                            logical.0.entry(target).or_default().insert(edge, size);
+                            logical.0.entry(*target).or_default().insert(edge, size);
                         }
                     }
                 }
+            }
             }
             out.tables.push(SourceTable {
                 table: canonical(&group.table),
                 field,
                 logical,
-                physical: CellPlan::default(),
+                physical: Default::default(),
             });
         }
         Ok(out)
@@ -583,8 +603,16 @@ impl Borders {
         if sources.len() != analysis.pages.len() {
             return Ok(out);
         }
-        for (source, page) in sources.iter().zip(&analysis.pages) {
+        let lines = sources.iter().map(|s| dashed_lines(s, true)).collect::<Vec<_>>();
+        let (frames, sides) = crate::block_frames::find(analysis, &lines);
+        out.frames = frames;
+        for ((source, page), frames) in sources.iter().zip(&analysis.pages).zip(&sides) {
             let segments = segments(source);
+            let unframed = segments
+                .iter()
+                .copied()
+                .filter(|s| !frames.iter().any(|&f| on_side(s, f)))
+                .collect::<Vec<_>>();
             for region in &page.regions {
                 let field = match region.role {
                     Role::After => Field::After,
@@ -592,8 +620,9 @@ impl Borders {
                     _ => Field::Paragraph,
                 };
                 for table in region.lines.iter().filter_map(|l| l.table.as_ref()) {
-                    let (logical, physical) =
-                        plans(table, &page.words, &segments).unwrap_or_default();
+                    let [open, framed] = [&segments, &unframed]
+                        .map(|segments| plans(table, &page.words, segments).unwrap_or_default());
+                    let (logical, physical) = ([open.0, framed.0], [open.1, framed.1]);
                     out.tables.push(SourceTable {
                         table: canonical(&table.to_nested()),
                         field,
@@ -605,7 +634,12 @@ impl Borders {
         }
         Ok(out)
     }
-    pub fn table(&self, t: &NestedTable, field: Field, physical: bool) -> CellPlan {
+    /// The block frames of the 新旧 fields.
+    pub fn frames(&self) -> &[crate::block_frames::BlockFrame] {
+        &self.frames
+    }
+    pub fn table(&self, t: &NestedTable, field: Field, physical: bool, framed: bool) -> CellPlan {
+        let framed = usize::from(framed);
         let t = canonical(t);
         let mut scopes = BTreeMap::<(usize, usize), Vec<CellPlan>>::new();
         for source in self
@@ -646,12 +680,12 @@ impl Borders {
             let start = starts[0];
             let mut plan = CellPlan::default();
             if physical {
-                for (&(r, c), sides) in &source.physical.0 {
+                for (&(r, c), sides) in &source.physical[framed].0 {
                     plan.0
                         .insert((r, c + t.rows.len() - count - start), sides.clone());
                 }
             } else {
-                for (&(r, c), sides) in &source.logical.0 {
+                for (&(r, c), sides) in &source.logical[framed].0 {
                     plan.0.insert((r + start, c), sides.clone());
                 }
             }
@@ -840,7 +874,7 @@ mod tests {
                     for run in target.rows.iter_mut().flatten().flatten() {
                         run.underline = true;
                     }
-                    let plan = borders.table(&target, field, false);
+                    let plan = borders.table(&target, field, false, false);
                     assert!(!plan.0.is_empty());
                     found += 1;
                     let original = plan.clone();
@@ -857,11 +891,11 @@ mod tests {
                         ..source
                     });
                     assert!(
-                        ambiguous.table(&target, field, false).0.is_empty(),
+                        ambiguous.table(&target, field, false, false).0.is_empty(),
                         "conflicting equal source tables cannot choose a border style"
                     );
                     target.rows[2][0].push(Run::plain("changed source cell"));
-                    assert!(borders.table(&target, field, false).0.is_empty());
+                    assert!(borders.table(&target, field, false, false).0.is_empty());
                     assert!(!original.0.is_empty());
                 }
             }
@@ -893,6 +927,7 @@ mod tests {
                                                 .table(
                                                     &crate::docx::plain_table(&table),
                                                     field,
+                                                    false,
                                                     false,
                                                 )
                                                 .0

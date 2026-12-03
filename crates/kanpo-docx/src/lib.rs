@@ -10,6 +10,7 @@
 //! I/O を持たないので WASM でも使える（`kanpo-docx-wasm`）。
 
 mod annotations;
+mod block_frames;
 mod borders;
 mod continuations;
 mod decorations;

@@ -195,8 +195,12 @@ pub(crate) fn write_documents(
                     let mut trs = vec![labels()];
                     for row in rows {
                         let side = |runs: &[Inline], t: Option<&MediaTable>, field: Field| {
-                            let mut c = cell_runs(
-                                runs,
+                            let mut runs = runs.to_vec();
+                            if let Some(t) = t {
+                                runs.push(Inline::Table { table: t.clone() });
+                            }
+                            cell_runs(
+                                &runs,
                                 field_width.saturating_sub(SHINKYU_CELL_MARGINS),
                                 false,
                                 true,
@@ -205,26 +209,7 @@ pub(crate) fn write_documents(
                                 &styles,
                                 field,
                             )
-                            .width(field_width, WidthType::Dxa);
-                            if let Some(t) = t {
-                                // A side with no prose starts with its table, not
-                                // with the placeholder paragraph of an empty cell.
-                                if matches!(c.children.as_slice(), [TableCellContent::Paragraph(p)] if p.children.is_empty())
-                                {
-                                    c.children.clear();
-                                }
-                                c = c
-                                    .add_table(table(
-                                        t,
-                                        field_width.saturating_sub(SHINKYU_CELL_MARGINS),
-                                        &layout,
-                                        pictures,
-                                        &styles,
-                                        field,
-                                    ))
-                                    .add_paragraph(Paragraph::new());
-                            }
-                            c
+                            .width(field_width, WidthType::Dxa)
                         };
                         let after = comparison_parts(&row.after, row.after_table.as_ref());
                         let before = comparison_parts(&row.before, row.before_table.as_ref());
@@ -534,54 +519,9 @@ fn cell_runs(
     cell_runs_in_canvas(runs,width,header,prose,layout,pictures,styles,field,1.)
 }
 fn cell_runs_in_canvas(runs:&[Inline],width:usize,header:bool,prose:bool,layout:&Layout<'_>,pictures:&Pictures,styles:&Styles,field:Field,scale:f32)->TableCell{
-    let mut cell = TableCell::new();
-    let mut any = false;
-    // Word needs a paragraph between two tables and at the end of a cell, but
-    // not between a nested table and the text that follows it.
-    let mut after_table = false;
-    for item in paragraph_items(runs) {
-        match item {
-            Item::Line(line) => {
-                after_table = false;
-                let line = source_label_spaces(line, layout, prose);
-                let mut p = Paragraph::new();
-                let size=styles.paragraph_font(field,&line.iter().map(|r|r.0.as_str()).collect::<String>()).unwrap_or_else(||styles.default_font());p=p.size((size as f32*scale).round().max(1.) as usize);
-                if !header {
-                    let text=line.iter().map(|r|r.0.as_str()).collect::<String>();
-                    p=styles.indent_paragraph(p,field,&text,(size as f32*scale).round().max(1.) as usize);
-                }
-                if header {
-                    p = p
-                        .align(AlignmentType::Center)
-                        .keep_lines(true)
-                        .keep_next(true);
-                }
-                for (text, underline) in line {
-                    p = styles.add_word_runs(p, field, &text, underline, false, scale);
-                }
-                cell = cell.add_paragraph(p);
-                any = true;
-            }
-            Item::Table(t) => {
-                if after_table {
-                    cell = cell.add_paragraph(Paragraph::new());
-                }
-                cell = cell.add_table(table_in_canvas(t, width, layout, pictures, styles, field,scale));
-                after_table = true;
-                any = true;
-            }
-            Item::Image(asset) => {
-                if let Some(p) = pictures.paragraph(asset, width, 500.) {
-                    cell = cell.add_paragraph(p);
-                    after_table = false;
-                    any = true;
-                }
-            }
-        }
-    }
-    if after_table {
-        cell = cell.add_paragraph(Paragraph::new());
-    }
+    let items = paragraph_items(runs);
+    let frames = framed_items(&items, styles, field);
+    let (mut cell, any) = cell_items(items, &frames, width, header, prose, layout, pictures, styles, field, scale);
     if !any {
         cell = cell.add_paragraph(Paragraph::new());
     }
@@ -589,6 +529,134 @@ fn cell_runs_in_canvas(runs:&[Inline],width:usize,header:bool,prose:bool,layout:
         cell = cell.vertical_align(VAlignType::Center);
     }
     cell
+}
+
+/// A cell holding `items`, the runs `frames` names boxed in their block
+/// frames, and whether it holds anything.
+fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], width: usize, header: bool, prose: bool, layout: &Layout<'_>, pictures: &Pictures, styles: &Styles, field: Field, scale: f32) -> (TableCell, bool) {
+    let mut cell = TableCell::new();
+    let mut any = false;
+    // Word needs a paragraph between two tables and at the end of a cell, but
+    // not between a nested table and the text that follows it.
+    let mut after_table = false;
+    let mut items = items.into_iter().enumerate().peekable();
+    while let Some((i, item)) = items.next() {
+        let table = if let Some((span, size)) = frames.iter().find(|(span, _)| span.start == i) {
+            let mut inner = vec![item];
+            while items.peek().is_some_and(|(j, _)| span.contains(j)) {
+                inner.push(items.next().unwrap().1);
+            }
+            styles.in_frame(|| block_frame(inner, width, *size, header, prose, layout, pictures, styles, field, scale))
+        } else {
+            match item {
+                Item::Line(line) => {
+                    after_table = false;
+                    cell = cell.add_paragraph(cell_line(line, header, prose, layout, styles, field, scale));
+                    any = true;
+                    continue;
+                }
+                Item::Table(t) => table_in_canvas(t, width, layout, pictures, styles, field, scale),
+                Item::Image(asset) => {
+                    if let Some(p) = pictures.paragraph(asset, width, 500.) {
+                        cell = cell.add_paragraph(p);
+                        after_table = false;
+                        any = true;
+                    }
+                    continue;
+                }
+            }
+        };
+        if after_table {
+            cell = cell.add_paragraph(Paragraph::new());
+        }
+        cell = cell.add_table(table);
+        after_table = true;
+        any = true;
+    }
+    if after_table {
+        cell = cell.add_paragraph(Paragraph::new());
+    }
+    (cell, any)
+}
+
+fn cell_line(line: Vec<(String, bool)>, header: bool, prose: bool, layout: &Layout<'_>, styles: &Styles, field: Field, scale: f32) -> Paragraph {
+    let line = source_label_spaces(line, layout, prose);
+    let mut p = Paragraph::new();
+    let size=styles.paragraph_font(field,&line.iter().map(|r|r.0.as_str()).collect::<String>()).unwrap_or_else(||styles.default_font());p=p.size((size as f32*scale).round().max(1.) as usize);
+    if !header {
+        let text=line.iter().map(|r|r.0.as_str()).collect::<String>();
+        p=styles.indent_paragraph(p,field,&text,(size as f32*scale).round().max(1.) as usize);
+    }
+    if header {
+        p = p
+            .align(AlignmentType::Center)
+            .keep_lines(true)
+            .keep_next(true);
+    }
+    for (text, underline) in line {
+        p = styles.add_word_runs(p, field, &text, underline, false, scale);
+    }
+    p
+}
+
+/// The items of a cell that a source block frame encloses, as runs of item
+/// indices with the frame's stroke size. A frame applies only when it begins
+/// and ends at item boundaries, and when it holds more than tables alone: a
+/// dashed frame around a table is drawn on the table's own edges.
+fn framed_items(items: &[Item<'_>], styles: &Styles, field: Field) -> Vec<(std::ops::Range<usize>, u8)> {
+    let Some(mut at) = styles.position(field) else {
+        return vec![];
+    };
+    let ranges = items
+        .iter()
+        .map(|item| {
+            let n = match item {
+                Item::Line(line) => line
+                    .iter()
+                    .flat_map(|(s, _)| s.chars())
+                    .filter(|c| !c.is_whitespace())
+                    .count(),
+                Item::Table(t) => table_scalar_count(t),
+                Item::Image(_) => 0,
+            };
+            at += n;
+            at - n..at
+        })
+        .collect::<Vec<_>>();
+    styles
+        .block_frames(field)
+        .into_iter()
+        .filter_map(|(frame, size)| {
+            let first = ranges.iter().position(|r| !r.is_empty() && r.start == frame.start)?;
+            let last = ranges.iter().rposition(|r| !r.is_empty() && r.end == frame.end)?;
+            (first <= last && items[first..=last].iter().any(|i| !matches!(i, Item::Table(_))))
+                .then_some((first..last + 1, size))
+        })
+        .collect()
+}
+
+/// A one-cell table with dashed sides around `items`: Word splits it at a
+/// page break as the source frame continues on the next page.
+fn block_frame(items: Vec<Item<'_>>, width: usize, size: u8, header: bool, prose: bool, layout: &Layout<'_>, pictures: &Pictures, styles: &Styles, field: Field, scale: f32) -> Table {
+    let inner = width.saturating_sub(SHINKYU_CELL_MARGINS);
+    let (cell, _) = cell_items(items, &[], inner, header, prose, layout, pictures, styles, field, scale);
+    let dashed = |side| {
+        docx_rs::TableCellBorder::new(side)
+            .border_type(docx_rs::BorderType::Dashed)
+            .size(size as usize)
+    };
+    use docx_rs::TableCellBorderPosition as Side;
+    let cell = cell.width(width, WidthType::Dxa).set_borders(
+        docx_rs::TableCellBorders::with_empty()
+            .set(dashed(Side::Top))
+            .set(dashed(Side::Left))
+            .set(dashed(Side::Bottom))
+            .set(dashed(Side::Right)),
+    );
+    Table::new(vec![TableRow::new(vec![cell])])
+        .set_grid(vec![width])
+        .width(width, WidthType::Dxa)
+        .layout(TableLayoutType::Fixed)
 }
 
 /// 罫線の表（結合セル付き）を DOCX の表にする。
@@ -875,6 +943,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// No.11: dashed frames around a table and its notes inside 新旧 cells,
+    /// the heading above them left out; one frame runs over two source pages
+    /// and one over three. Each is a dashed box around exactly that content,
+    /// and the frame's sides no longer dash the edges of the table inside.
+    #[test]
+    fn a_dashed_frame_around_a_block_of_a_cell_is_a_dashed_box() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let sides = ["top", "left", "bottom", "right"]
+            .map(|side| format!("<w:{side} w:val=\"dashed\" w:sz=\"2\" w:space=\"0\" w:color=\"000000\" />"))
+            .concat();
+        let own = format!("<w:tcBorders>{sides}</w:tcBorders>");
+        let boxes = doc
+            .match_indices(&own)
+            .map(|(at, _)| {
+                // The content of the box's cell, to its own closing tag.
+                let rest = &doc[at + own.len()..];
+                let mut depth = 1;
+                let mut end = 0;
+                let tags = rest
+                    .match_indices("<w:tc>")
+                    .map(|(i, _)| (i, 1))
+                    .chain(rest.match_indices("</w:tc>").map(|(i, _)| (i, -1)))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                for (i, d) in tags {
+                    depth += d;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                &rest[..end]
+            })
+            .collect::<Vec<_>>();
+        let text = |xml: &str| {
+            xml.split("<w:t")
+                .skip(1)
+                .filter_map(|t| t.split_once('>'))
+                .filter(|(attrs, _)| attrs.is_empty() || attrs.starts_with(' '))
+                .filter_map(|(_, rest)| rest.split_once("</w:t>").map(|(t, _)| t))
+                .collect::<String>()
+        };
+        let got = boxes
+            .iter()
+            .map(|b| {
+                let t = text(b).replace('　', "");
+                (t.chars().take(6).collect::<String>(), t.ends_with("差の周波数とする。"), b.matches("w:val=\"dashed\"").count())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            got,
+            [
+                ("一チャネル間隔".chars().take(6).collect(), true, 0),
+                ("離調周波数（".into(), true, 0),
+                ("一チャネル間隔".chars().take(6).collect(), true, 0),
+                ("離調周波数（".into(), true, 0),
+                ("チャネル間隔".into(), true, 0),
+                ("離調周波数（".into(), true, 0),
+            ]
+        );
     }
 
     /// An empty paragraph beside a nested table is a blank line in Word. The
