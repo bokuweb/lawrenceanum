@@ -8,7 +8,7 @@ fn original_forward_projections_have_complete_source_styles_in_all_reordered_cel
         let page=&native.pages[pi];let html=scraper::Html::parse_document(&inputs[pi].xhtml);let node=html.select(&scraper::Selector::parse("page").unwrap()).next().unwrap();
         let projection=crate::source_line_projection::Page::new(node,sources[pi].page().width as f32,sources[pi].page().height as f32,&inputs[pi],&sources[pi]);
         let aux=projection.auxiliary_locations(page);let scene:Scene=serde_json::from_str(node.value().attr("data-native-scene").unwrap()).unwrap();
-        let styles=word_styles(page,sources[pi].page(),&sources[pi],&scene,pi,&BTreeSet::new(),&aux,&mut vec![],&mut vec![],&mut BTreeMap::new());
+        let styles=word_styles(page,sources[pi].page(),&sources[pi],&scene,pi,&BTreeSet::new(),&aux,&mut vec![],&mut vec![],&mut BTreeMap::new(),&|_|None);
         for (ri,r) in page.regions.iter().enumerate(){for (li,l) in r.lines.iter().enumerate(){
             let mut check=|text:&str,ids:&[usize],cell:Option<usize>,tokens:Option<Vec<crate::source_line_projection::Token>>|{
                 let record=tokens.map(|tokens|crate::source_line_projection::Record{page:pi,region:ri,line:li,cell,field:Field::Paragraph,offset:0,text:compact(text),tokens,splits:vec![]});
@@ -444,6 +444,68 @@ fn mixed_origins_need_an_overlapping_anchor_in_each_original_word() {
             assert!(decorations(&detached, &page, &scene).is_empty());
         }
     }
+}
+
+#[test]
+fn a_rule_running_on_past_the_text_beside_it_marks_none_of_it() {
+    // A column rule beside a short line reaches far past its last glyph.
+    let (used, page, mut scene) = example(3);
+    scene.rulings = vec![[15., 20., 15.5, 200.]];
+    assert!(decorations(&used, &page, &scene).is_empty());
+    // It may also begin well before the first glyph beside it.
+    let (used, page, mut scene) = example(3);
+    scene.rulings = vec![[15., -100., 15.5, 40.]];
+    assert!(decorations(&used, &page, &scene).is_empty());
+    // A side line ending within one character of the text still marks it.
+    let (used, page, mut scene) = example(3);
+    scene.rulings = vec![[15., 14., 15.5, 42.]];
+    assert_eq!(decorations(&used, &page, &scene).len(), 3);
+}
+
+#[test]
+fn a_kerned_glyph_is_marked_by_where_its_own_outline_lies() {
+    let basis = Basis { side: [1, 0], flow: [0, 1] };
+    let (mut used, page, mut scene) = example(1);
+    // The second glyph is set back into the first one's box; the side line
+    // ends with the first box, at the second one's box centre.
+    used.push(Placed { id: 5, word: 0, center: 28., bounds: [6., 24., 14., 32.], ..used[0].clone() });
+    scene.rectangles = vec![[15., 20., 15.5, 28.5]];
+    scene.rulings = scene.rectangles.clone();
+    // An opening bracket inks the part it holds alone: the line stops short.
+    let mut opening = used.clone();
+    kerned_ink_centers(basis, &mut opening, &|id| (id == 5).then_some([7., 28.5, 13., 31.]));
+    assert_eq!(decorations(&opening, &page, &scene).keys().copied().collect::<Vec<_>>(), vec![0]);
+    // A closing bracket inks the shared part: the line covers it.
+    let mut closing = used.clone();
+    kerned_ink_centers(basis, &mut closing, &|id| (id == 5).then_some([7., 24.5, 13., 27.]));
+    assert_eq!(decorations(&closing, &page, &scene).keys().copied().collect::<Vec<_>>(), vec![0, 5]);
+}
+
+#[test]
+fn workbook_column_rule_and_kerned_brackets_keep_their_source_side_lines() {
+    fn underlined(runs: &serde_json::Value, out: &mut Vec<String>) {
+        match runs {
+            serde_json::Value::Object(o) => {
+                if o.get("underline").and_then(|v| v.as_bool()) == Some(true) {
+                    out.push(o["text"].as_str().unwrap_or_default().to_string());
+                }
+                o.values().for_each(|v| underlined(v, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| underlined(v, out)),
+            _ => {}
+        }
+    }
+    // The vertical rule beside the promulgation line runs on past its end.
+    let styled = analyze_pdf(include_bytes!("../tests/data/workbook/case-18.pdf")).unwrap();
+    let mut runs = vec![];
+    underlined(&serde_json::to_value(&styled.styled.articles).unwrap(), &mut runs);
+    assert!(runs.is_empty(), "{runs:?}");
+    // Side lines end at 「法」; the kerned 「（」 after it is not marked.
+    let styled = analyze_pdf(include_bytes!("../tests/data/workbook/case-15.pdf")).unwrap();
+    let mut runs = vec![];
+    underlined(&serde_json::to_value(&styled.styled.articles).unwrap(), &mut runs);
+    assert!(runs.iter().any(|r| r.ends_with("社会保険診療報酬支払基金法")), "{runs:?}");
+    assert!(!runs.iter().any(|r| r.ends_with('（')), "{:?}", runs.iter().filter(|r| r.ends_with('（')).collect::<Vec<_>>());
 }
 
 #[test]

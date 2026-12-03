@@ -151,22 +151,39 @@ pub(crate) fn write_documents(
                             }
                             Item::Table(t) => {
                                 paragraph_cursor += table_scalar_count(t);
-                                if contains_images(t)
-                                    && layout
-                                        .physical_image_table(&plain_table(t), width, 596.)
-                                        .is_some()
-                                {
-                                    docx = docx
-                                        .add_paragraph(Paragraph::new().page_break_before(true));
-                                }
-                                docx = docx.add_table(table(
+                                let mut docx_table = table(
                                     t,
                                     width,
                                     &layout,
                                     pictures,
                                     &styles,
                                     Field::Paragraph,
-                                ));
+                                );
+                                if contains_images(t)
+                                    && layout
+                                        .physical_image_table(&plain_table(t), width, 596.)
+                                        .is_some()
+                                {
+                                    // Word starts a table on a new page from its
+                                    // first paragraph. A separate empty paragraph
+                                    // is needed only to part it from a table
+                                    // just before, which Word would otherwise join.
+                                    let after_table = matches!(
+                                        docx.document.children.last(),
+                                        Some(docx_rs::DocumentChild::Table(_))
+                                    );
+                                    match first_paragraph(&mut docx_table) {
+                                        Some(p) if !after_table => {
+                                            p.property.page_break_before = Some(true)
+                                        }
+                                        _ => {
+                                            docx = docx.add_paragraph(
+                                                Paragraph::new().page_break_before(true),
+                                            )
+                                        }
+                                    }
+                                }
+                                docx = docx.add_table(docx_table);
                                 first = false;
                             }
                             Item::Image(asset) => {
@@ -492,6 +509,15 @@ fn keep_opening_cell_with_next(mut cell: TableCell) -> TableCell {
         p.property.keep_next = Some(true);
     }
     cell
+}
+
+fn first_paragraph(table: &mut Table) -> Option<&mut Paragraph> {
+    let docx_rs::TableChild::TableRow(row) = table.rows.first_mut()?;
+    let docx_rs::TableRowChild::TableCell(cell) = row.cells.first_mut()?;
+    match cell.children.first_mut()? {
+        TableCellContent::Paragraph(p) => Some(p),
+        _ => None,
+    }
 }
 
 fn align_source_cell(mut cell: TableCell, alignment: Option<crate::layout::Alignment>) -> TableCell {
@@ -1761,6 +1787,18 @@ mod tests {
             actual, expected,
             "only the original certified marked characters are underlined"
         );
+    }
+
+    #[test]
+    fn a_physical_image_table_starts_its_page_without_an_empty_paragraph() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-18.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let (before, table) = doc.split_once("<w:tbl>").unwrap();
+        let last = before.rsplit("<w:p ").next().unwrap();
+        assert!(last.contains("<w:t "), "the paragraph before the table has text");
+        let first_row = table.split("</w:tr>").next().unwrap();
+        assert!(first_row.contains("<w:pageBreakBefore"), "the table still starts a page");
+        assert_eq!(doc.matches("<w:pageBreakBefore").count(), 1);
     }
 
     #[test]

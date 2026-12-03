@@ -673,7 +673,7 @@ fn analyze(pdf: &[u8], report: Option<serde_json::Value>) -> Result<MediaAnalysi
     let (framed,enclosures,frame_unresolved)=frames::apply(&styled.styled,&sources,painted_text.as_ref())?;
     if !enclosures.is_empty() {
         let source_pages=sources.iter().map(|s|s.native_sources().clone()).collect::<Vec<_>>();
-        styled=crate::source_underlines::analyze_observed(&source_pages,framed,&frames::nontext(&enclosures))?;
+        styled=crate::source_underlines::analyze_observed(pdf,&source_pages,framed,&frames::nontext(&enclosures))?;
     }
     let continuation_inputs=crate::page_inputs_from_sources(&sources.iter().map(|s|s.native_sources().clone()).collect::<Vec<_>>());
     let continuation_xhtml=crate::combine_pages(continuation_inputs.iter().map(|p|p.xhtml.as_str()));
