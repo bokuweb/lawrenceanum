@@ -31,6 +31,12 @@ pub(crate) struct Indents {
     /// too), or `None` when the line is off the em grid or not made of
     /// measured glyphs.
     lines: [BTreeMap<usize, Option<i32>>; 3],
+    /// Per field: start position of every bound original line → how many em
+    /// before the end of its column it ends, when that is on the em grid.
+    ends: [BTreeMap<usize, (i32, usize)>; 3],
+    /// Per field: start positions of the lines of one square glyph, measured
+    /// only along their region's axis.
+    squares: [std::collections::BTreeSet<usize>; 3],
 }
 
 /// The original lines after the first line of a Word paragraph.
@@ -70,8 +76,10 @@ fn field_of(role: Role) -> Option<Field> {
 type Extent = (f32, f32, f32, [f32; 2]);
 
 /// The [`Extent`] and axis of a line made of bound original glyphs: axis 1
-/// for vertical lines, 0 for horizontal ones.
-fn start(page: &PageTrace, line: &Line) -> Option<(Extent, usize)> {
+/// for vertical lines, 0 for horizontal ones. A line of one square glyph
+/// (the 「等」 a provision wraps onto) shows no axis of its own; it is
+/// measured along `axis`, its region's, when that is given.
+fn start(page: &PageTrace, line: &Line, axis: Option<usize>) -> Option<(Extent, usize)> {
     if line.table.is_some() || line.words.is_empty() {
         return None;
     }
@@ -88,10 +96,11 @@ fn start(page: &PageTrace, line: &Line) -> Option<(Extent, usize)> {
     }
     let u = u?;
     let (w, h) = (u[2] - u[0], u[3] - u[1]);
-    if h > 1.5 * w {
+    let square = (w / h - 1.).abs() <= 0.1 && sizes.len() == 1;
+    if h > 1.5 * w || (square && axis == Some(1)) {
         let em = sizes.iter().map(|s| s.0).reduce(f32::min)?;
         (em > 0.).then_some(((u[1], u[3], em, [u[0], u[2]]), 1))
-    } else if w > 1.5 * h {
+    } else if w > 1.5 * h || (square && axis == Some(0)) {
         let em = sizes.iter().map(|s| s.1).reduce(f32::min)?;
         (em > 0.).then_some(((u[0], u[2], em, [u[1], u[3]]), 0))
     } else {
@@ -147,6 +156,37 @@ fn columns(lines: &[Option<Extent>]) -> Vec<Option<usize>> {
     out
 }
 
+/// The end of every column of `lines`, by column number: the end most
+/// provision lines (starting at most [`MAX_LEVEL`] em below `tops`) reach,
+/// when at least two do. A line ending in hanging punctuation (ぶら下げ)
+/// runs past the end and is no evidence of it. Without that evidence a
+/// column has no known end.
+fn column_ends(
+    lines: &[(Option<Extent>, bool)],
+    columns: &[Option<usize>],
+    tops: &BTreeMap<usize, f32>,
+) -> BTreeMap<usize, f32> {
+    let mut ends = BTreeMap::<usize, Vec<(f32, f32)>>::new();
+    for ((l, hangs), c) in lines.iter().zip(columns) {
+        if let (Some((s, end, e, _)), Some(c), false) = (l, c, hangs) {
+            if (s - tops[c]) / e <= MAX_LEVEL as f32 + 0.2 {
+                ends.entry(*c).or_default().push((*end, *e));
+            }
+        }
+    }
+    ends.into_iter()
+        .filter_map(|(c, ends)| {
+            let em = ends.iter().map(|e| e.1).reduce(f32::min)?;
+            let count = |x: f32| ends.iter().filter(|e| (e.0 - x).abs() <= 0.1 * em).count();
+            let end = ends
+                .iter()
+                .map(|e| e.0)
+                .max_by(|a, b| count(*a).cmp(&count(*b)).then(a.total_cmp(b)))?;
+            (count(end) >= 2).then_some((c, end))
+        })
+        .collect()
+}
+
 /// (top, em) of every column of `lines`, by column number.
 fn column_tops(lines: &[Option<Extent>], columns: &[Option<usize>]) -> BTreeMap<usize, (f32, f32)> {
     let mut out = BTreeMap::<usize, (f32, f32)>::new();
@@ -170,14 +210,15 @@ impl Indents {
         struct R {
             field: Option<usize>,
             axis: usize,
-            lines: Vec<(String, Option<Extent>)>,
+            /// (text, extent, whether only its region's axis measures it)
+            lines: Vec<(String, Option<Extent>, bool)>,
         }
         let mut regions = vec![];
         let mut tops: BTreeMap<(usize, usize), Vec<f32>> = BTreeMap::new();
         for page in &analysis.pages {
             for region in &page.regions {
                 let field = field_of(region.role).map(index);
-                let starts = region.lines.iter().map(|l| start(page, l)).collect::<Vec<_>>();
+                let starts = region.lines.iter().map(|l| start(page, l, None)).collect::<Vec<_>>();
                 let mut axes = [0, 0];
                 for s in starts.iter().flatten() {
                     axes[s.1] += 1;
@@ -187,10 +228,16 @@ impl Indents {
                     .lines
                     .iter()
                     .zip(&starts)
-                    .map(|(line, s)| (compact(&line.text), s.filter(|s| s.1 == axis).map(|s| s.0)))
+                    .map(|(line, s)| match s {
+                        Some(s) => (compact(&line.text), (s.1 == axis).then_some(s.0), false),
+                        None => {
+                            let square = (axes[axis] > 0).then(|| start(page, line, Some(axis))).flatten();
+                            (compact(&line.text), square.map(|s| s.0), square.is_some())
+                        }
+                    })
                     .collect::<Vec<_>>();
                 if let Some(field) = field {
-                    let measured = lines.iter().map(|l| l.1).collect::<Vec<_>>();
+                    let measured = lines.iter().map(|l| l.1.filter(|_| !l.2)).collect::<Vec<_>>();
                     for (top, _) in column_tops(&measured, &columns(&measured)).into_values() {
                         tops.entry((field, axis)).or_default().push(top);
                     }
@@ -207,10 +254,27 @@ impl Indents {
         // table, a closing 附則); when that reading displaces any line of the
         // field, the field's own lines are bound alone. Any other difference
         // still indents nothing in that field.
+        struct BoundLine {
+            position: usize,
+            extent: Option<Extent>,
+            /// Scalars of the line.
+            len: usize,
+            /// It ends in punctuation that may hang past the column end.
+            hangs: bool,
+            /// One square glyph, measured along its region's axis.
+            square: bool,
+        }
+        let bind = |at: usize, text: &str, extent: Option<Extent>, square: bool| BoundLine {
+            position: at,
+            extent,
+            len: text.chars().count(),
+            hangs: text.ends_with(['、', '。', '，', '．']),
+            square,
+        };
         struct Bound {
             field: usize,
             axis: usize,
-            lines: Vec<(usize, Option<Extent>)>,
+            lines: Vec<BoundLine>,
         }
         let mut bound: Vec<Bound> = vec![];
         for (i, &f) in fields.iter().enumerate() {
@@ -238,11 +302,11 @@ impl Indents {
                     if r.field == Some(i) {
                         own = true;
                         let mut lines = vec![];
-                        for (text, s) in &r.lines {
+                        for (text, s, square) in &r.lines {
                             if !spells(at, text) {
                                 return false;
                             }
-                            lines.push((at, *s));
+                            lines.push(bind(at, text, *s, *square));
                             at += text.chars().count();
                         }
                         out_regions.push(Bound {
@@ -252,9 +316,9 @@ impl Indents {
                         });
                     } else if r.field.is_none() && with_outside && own {
                         let mut lines = vec![];
-                        for (text, s) in &r.lines {
+                        for (text, s, square) in &r.lines {
                             if !text.is_empty() && spells(at, text) {
-                                lines.push((at, *s));
+                                lines.push(bind(at, text, *s, *square));
                                 at += text.chars().count();
                             } else if !lines.is_empty() {
                                 break;
@@ -279,24 +343,72 @@ impl Indents {
         // Pass 2: levels from the column top. A region holding no line at the
         // top (a page of 号 only) takes the highest top of the same field
         // within four em above its own first line.
-        for r in &bound {
-            let measured = r.lines.iter().map(|l| l.1).collect::<Vec<_>>();
-            let columns = columns(&measured);
-            let column_tops = column_tops(&measured, &columns)
-                .into_iter()
-                .map(|(c, (min, em))| {
-                    let top = tops
-                        .get(&(r.field, r.axis))
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                        .filter(|t| *t <= min + 0.25 * em && min - *t <= 4. * em)
-                        .reduce(f32::min)
-                        .unwrap_or(min);
-                    (c, top)
-                })
-                .collect::<BTreeMap<_, _>>();
-            for (&(position, s), c) in r.lines.iter().zip(&columns) {
+        let plans = bound
+            .iter()
+            .map(|r| {
+                // A one-glyph line takes a level but no part in the columns,
+                // their tops or ends (a lone page number 「三」 is no top).
+                let measured = r.lines.iter().map(|l| l.extent.filter(|_| !l.square)).collect::<Vec<_>>();
+                let mut columns = columns(&measured);
+                for k in 0..columns.len() {
+                    if r.lines[k].square {
+                        columns[k] = columns[..k].iter().rev().chain(&columns[k + 1..]).find_map(|c| *c);
+                    }
+                }
+                let column_tops = column_tops(&measured, &columns)
+                    .into_iter()
+                    .map(|(c, (min, em))| {
+                        let top = tops
+                            .get(&(r.field, r.axis))
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(|t| *t <= min + 0.25 * em && min - *t <= 4. * em)
+                            .reduce(f32::min)
+                            .unwrap_or(min);
+                        (c, top)
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                let ends = column_ends(
+                    &measured.iter().zip(&r.lines).map(|(m, l)| (*m, l.hangs)).collect::<Vec<_>>(),
+                    &columns,
+                    &column_tops,
+                );
+                (columns, column_tops, ends)
+            })
+            .collect::<Vec<_>>();
+        // Column ends certified anywhere in the field and axis: a column
+        // without its own evidence (a signature set alone at the foot) ends
+        // at the nearest of them at most four em past its line.
+        let mut certified = BTreeMap::<(usize, usize), Vec<f32>>::new();
+        for (r, (_, _, ends)) in bound.iter().zip(&plans) {
+            certified.entry((r.field, r.axis)).or_default().extend(ends.values());
+        }
+        for (r, (columns, column_tops, column_ends)) in bound.iter().zip(&plans) {
+            for (k, (BoundLine { position, extent: s, len, .. }, c)) in r.lines.iter().zip(columns).enumerate() {
+                let (position, s, len) = (*position, *s, *len);
+                // A line set like its neighbor, from the same start to the
+                // same end, belongs to a block (a framed passage), not to
+                // lines pushed toward the foot.
+                let block = [k.wrapping_sub(1), k + 1].iter().any(|&j| {
+                    let other = r.lines.get(j).and_then(|l| l.extent);
+                    matches!((s, other), (Some(a), Some(b)) if (a.0 - b.0).abs() <= 0.2 * a.2 && (a.1 - b.1).abs() <= 0.2 * a.2)
+                });
+                if let (Some((_, end, e, _)), Some(c), false) = (s, c, block) {
+                    let bottom = column_ends.get(c).copied().or_else(|| {
+                        certified
+                            .get(&(r.field, r.axis))
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(|b| *b >= end - 0.25 * e && *b - end <= 4.25 * e)
+                            .reduce(f32::min)
+                    });
+                    let gap = bottom.map(|b| (b - end) / e);
+                    if let Some(gap) = gap.filter(|g| (g - g.round()).abs() <= 0.2 && *g > -0.5) {
+                        out.ends[r.field].insert(position, (gap.round() as i32, len));
+                    }
+                }
                 let level = match (s, c) {
                     (Some((s, _, e, _)), Some(c)) => Some((s - column_tops[c]) / e),
                     _ => None,
@@ -306,6 +418,9 @@ impl Indents {
                 // An empty line shares its position with the next line, which
                 // is inserted after it.
                 out.lines[r.field].insert(position, level);
+                if r.lines.iter().any(|l| l.position == position && l.square) {
+                    out.squares[r.field].insert(position);
+                }
             }
         }
         out
@@ -344,13 +459,54 @@ impl Indents {
         Some((rest * em, special))
     }
 
+    /// A paragraph whose original lines all start deeper than any provision
+    /// (past [`MAX_LEVEL`]) and end the same whole number of em before the
+    /// end of their column: a signature or a note set toward the foot. It is
+    /// aligned to the end, that many em short of it (in `size` half-points).
+    pub(crate) fn end_indent(&self, field: Field, position: usize, text: &str, size: usize) -> Option<i32> {
+        let fi = index(field);
+        let n = compact(text).chars().count();
+        let starts = self.lines[fi].range(position..position + n).collect::<Vec<_>>();
+        if starts.first().map(|(p, _)| **p) != Some(position)
+            || starts.iter().any(|(p, l)| self.squares[fi].contains(p) || !l.is_some_and(|l| l > MAX_LEVEL))
+        {
+            return None;
+        }
+        // Several lines starting at one depth are a block set at that depth
+        // (a framed passage), not lines pushed to the end.
+        if starts.len() > 1 && starts.iter().all(|(_, l)| *l == starts[0].1) {
+            return None;
+        }
+        // The paragraph is exactly those lines: none joined from elsewhere.
+        let ends = starts.iter().map(|(p, _)| self.ends[fi].get(p).copied()).collect::<Option<Vec<_>>>()?;
+        let first = ends.first()?.0;
+        (ends.iter().all(|e| e.0 == first)
+            && ends.iter().map(|e| e.1).sum::<usize>() == n
+            && (0..=4).contains(&first))
+        .then_some(first * size as i32 * 10)
+    }
+
     /// Levels of the paragraph of `n` scalars at `position`: its first
     /// original line, and the original lines after it inside the paragraph.
     fn paragraph_levels(&self, field: usize, position: usize, n: usize) -> Option<(i32, Rest)> {
         let lines = &self.lines[field];
+        // A paragraph of one square glyph (「注」, a letter of a spaced
+        // heading) is measured only as another paragraph's continuation.
+        if self.squares[field].contains(&position) {
+            return None;
+        }
         let first = (*lines.get(&position)?).filter(|l| *l <= MAX_LEVEL)?;
-        let later = lines.range(position + 1..position + n).map(|(_, l)| *l).collect::<Vec<_>>();
-        let mut measured = later.iter().flatten();
+        let later = lines.range(position + 1..position + n).collect::<Vec<_>>();
+        // A line of one square glyph (the 「等」 a provision wraps onto)
+        // counts only when no longer line gives the continuation.
+        let square = |p: &usize| self.squares[field].contains(p);
+        let longer = later.iter().filter(|(p, _)| !square(p)).filter_map(|(_, l)| **l).collect::<Vec<_>>();
+        let measured = if longer.is_empty() {
+            later.iter().filter_map(|(_, l)| **l).collect::<Vec<_>>()
+        } else {
+            longer
+        };
+        let mut measured = measured.iter();
         let rest = match measured.next() {
             None if later.is_empty() => Rest::None,
             Some(&rest) if measured.all(|l| *l == rest) && (-1..=3).contains(&(rest - first)) && rest <= MAX_LEVEL => {

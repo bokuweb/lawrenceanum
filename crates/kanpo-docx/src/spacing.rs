@@ -489,6 +489,104 @@ pub(crate) fn measured(a: &Word, b: &Word) -> Option<usize> {
     })
 }
 
+/// A blank printed between two Words of one original line: `spaces` U+3000
+/// before the scalar at `position` of the field, which must still sit between
+/// `before` and `after` where it is written.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LineGap {
+    pub field: kanpo_parser::media::Field,
+    pub position: usize,
+    pub spaces: usize,
+    pub before: char,
+    pub after: char,
+}
+
+/// The blanks inside original lines, at any place in the line. Each is bound
+/// by the source line/cell stream (`ruby::offsets`), never by spelling: the two
+/// Words must be consecutive in their line and in the field stream, and their
+/// rectangles must share a writing axis (`measured`). The returned streams are
+/// the complete fields those positions index.
+pub(crate) fn line_gaps(analysis: &Analysis) -> ([String; 3], Vec<LineGap>) {
+    let (streams, offsets) = kanpo_parser::media::ruby::offsets(analysis);
+    let mut out = Vec::new();
+    for (pi, page) in analysis.pages.iter().enumerate() {
+        let mut runs = |ids: &[usize]| {
+            let mut found = Vec::new();
+            for (k, pair) in ids.windows(2).enumerate() {
+                let (Some(a), Some(b)) = (page.words.get(pair[0]), page.words.get(pair[1])) else {
+                    continue;
+                };
+                let (Some(&(field, start)), Some(&(next_field, next))) =
+                    (offsets.get(&(pi, a.id)), offsets.get(&(pi, b.id)))
+                else {
+                    continue;
+                };
+                let own = compact(&a.text);
+                let (Some(before), Some(after)) = (own.chars().last(), compact(&b.text).chars().next()) else {
+                    continue;
+                };
+                if a.id != pair[0]
+                    || b.id != pair[1]
+                    || a.status != WordStatus::Used
+                    || b.status != WordStatus::Used
+                    || field != next_field
+                    || start + own.chars().count() != next
+                {
+                    continue;
+                }
+                // As for labels (`Spacing::observe`), only a line's first
+                // two Words may both be one square cell (「注　九kHz…」),
+                // measured along the line the parser built, and only when
+                // more follows: two letters alone (a table heading 「合　計」
+                // spread across its cell) are not a label and its text.
+                let spaces = measured(a, b).or_else(|| {
+                    (k == 0 && ids.len() > 2 && square(a) && square(b)).then(|| line_gap(a, b)).flatten()
+                });
+                match spaces {
+                    Some(0) => {}
+                    // A blank must be empty on the page: a Word set inside
+                    // it (an inline framed pair, a sideways run) is content
+                    // the stream carries elsewhere, not a printed space.
+                    Some(spaces) if !occupied(&page.words, a, b) => {
+                        found.push(LineGap { field, position: next, spaces, before, after })
+                    }
+                    Some(_) => return,
+                    // Letters spread one per Word (「（資　産　の　部）」): a
+                    // blank between two square Words has no measurable axis,
+                    // so the line's blanks are not all known. Keep none.
+                    None if line_gap(a, b).is_some_and(|n| n > 0) => return,
+                    None => {}
+                }
+            }
+            out.extend(found);
+        };
+        for line in page.regions.iter().flat_map(|r| &r.lines) {
+            match &line.table {
+                Some(table) => table.cells.iter().for_each(|c| runs(&c.words)),
+                None => runs(&line.words),
+            }
+        }
+    }
+    (streams, out)
+}
+
+/// Whether another used Word overlaps the space between `a` and `b`.
+fn occupied(words: &[Word], a: &Word, b: &Word) -> bool {
+    let [ax, ay, ar, ab] = glyph_frame(a);
+    let [bx, by, br, bb] = glyph_frame(b);
+    let (x0, y0, x1, y1) = (ax.min(bx), ay.min(by), ar.max(br), ab.max(bb));
+    // The space strictly between the two Words, trimmed by a quarter em so
+    // touching neighbors in other lines do not count.
+    let em = (ar - ax).min(ab - ay).min((br - bx).min(bb - by)) / 4.;
+    let gap = if by >= ab { [x0, ab, x1, by] } else { [ar, y0, bx, y1] };
+    let gap = [gap[0] + em, gap[1] + em, gap[2] - em, gap[3] - em];
+    words.iter().any(|w| {
+        let [x, y, r, d] = glyph_frame(w);
+        w.id != a.id && w.id != b.id && w.status == WordStatus::Used && !w.text.trim().is_empty()
+            && x < gap[2] && r > gap[0] && y < gap[3] && d > gap[1]
+    })
+}
+
 impl Spacing {
     pub fn new(analysis: &Analysis) -> Self {
         let mut s = Self::default();

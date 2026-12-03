@@ -103,6 +103,8 @@ pub(crate) fn write_documents(
     }
     let styles = source_styles.bind(&documents);
     styles.set_insertions(painted);
+    let (streams, gaps) = crate::spacing::line_gaps(analysis);
+    styles.set_gaps(&streams, gaps);
     styles.set_indents(crate::indents::Indents::new(analysis, &documents));
     for (k, (article, document)) in analysis.articles.iter().zip(&documents).enumerate() {
         if k > 0 {
@@ -133,6 +135,7 @@ pub(crate) fn write_documents(
                                 .into_iter()
                                 {
                                     let line = source_label_spaces(line, &layout, true);
+                                    let line = styles.place_gaps(Field::Paragraph, line);
                                     let mut p = Paragraph::new();
                                     if let Some(&twips) = signature_leading[k].get(&paragraph_cursor) {
                                         p = p.line_spacing(docx_rs::LineSpacing::new().line_rule(docx_rs::LineSpacingType::Exact).line(twips as i32));
@@ -607,6 +610,7 @@ fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], wid
 
 fn cell_line(line: Vec<(String, bool)>, header: bool, prose: bool, layout: &Layout<'_>, styles: &Styles, field: Field, scale: f32) -> Paragraph {
     let line = source_label_spaces(line, layout, prose);
+    let line = styles.place_gaps(field, line);
     let mut p = Paragraph::new();
     let size=styles.paragraph_font(field,&line.iter().map(|r|r.0.as_str()).collect::<String>()).unwrap_or_else(||styles.default_font());p=p.size((size as f32*scale).round().max(1.) as usize);
     if !header {
@@ -2135,5 +2139,87 @@ mod tests {
             assert!(doc.contains("w:textDirection w:val=\"tbRl\""));
             assert!(!doc.contains("原本2ページの画像"));
         }
+    }
+
+    /// Every paragraph of the document, tables included: (properties, text).
+    fn all_paragraphs(doc: &str) -> Vec<(String, String)> {
+        doc.split("</w:p>")
+            .filter_map(|p| {
+                let p = &p[p.rfind("<w:p>").or_else(|| p.rfind("<w:p "))?..];
+                let props = p
+                    .split_once("<w:pPr>")
+                    .and_then(|(_, r)| r.split_once("</w:pPr>"))
+                    .map_or(String::new(), |(r, _)| r.to_string());
+                let text = p
+                    .split("<w:t xml:space=\"preserve\">")
+                    .skip(1)
+                    .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                    .collect::<String>();
+                Some((props, text))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn blanks_printed_inside_a_line_are_kept() {
+        let text = |pdf: &[u8]| {
+            all_paragraphs(&xml(&crate::convert(pdf, &[]).unwrap()))
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>()
+        };
+        let has = |ps: &[String], s: &str| ps.iter().any(|p| p.contains(s));
+        // case-03 p2: 「…十人未満の場合」 and 「十人」 one em apart in a 新旧 cell.
+        let ps = text(include_bytes!("../../kanpo-parser/tests/data/workbook/case-03.pdf"));
+        assert!(has(&ps, "十人未満の場合　十人"), "{ps:?}");
+        assert!(has(&ps, "五百人以上の場合　五百人"));
+        // case-01 p3: a range of items and its 「（略）」.
+        let ps = text(include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf"));
+        assert!(has(&ps, "二〜十四　（略）"));
+        assert!(!has(&ps, "二〜十四（略）"));
+        // case-11 p6: a one-letter note label and a one-letter word, then the
+        // sideways 「kHz」: the label's blank is measured along the line.
+        let ps = text(include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf"));
+        assert!(has(&ps, "注　九kHz以上"));
+        // case-17 p2: 「（資　産　の　部）」 spread one letter per Word. The
+        // blanks between the square letters are not measurable, so none of
+        // the line's blanks is written.
+        let ps = text(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"));
+        assert!(has(&ps, "（資産の部）"));
+        assert!(!has(&ps, "（資　産"));
+    }
+
+    #[test]
+    fn a_line_set_toward_the_foot_is_aligned_to_the_end() {
+        // case-12 p3: two ministers end two em above the foot of the column,
+        // where the full lines of the same page end.
+        let ps = all_paragraphs(&xml(&crate::convert(
+            include_bytes!("../../kanpo-parser/tests/data/workbook/case-12.pdf"),
+            &[],
+        )
+        .unwrap()));
+        for name in ["総務大臣　林　芳正", "内閣総理大臣　高市　早苗"] {
+            let (props, _) = ps.iter().rev().find(|(_, t)| t == name).unwrap();
+            assert!(props.contains("<w:jc w:val=\"right\" />"), "{name}: {props}");
+            assert!(props.contains("w:right=\"320\""), "{name}: {props}");
+        }
+        // No provision is pushed to the end.
+        assert!(ps
+            .iter()
+            .filter(|(p, _)| p.contains("<w:jc w:val=\"right\" />") && p.contains("<w:ind "))
+            .all(|(_, t)| t.contains("大臣")));
+    }
+
+    #[test]
+    fn a_one_glyph_wrap_line_gives_the_continuation_indent() {
+        // case-08 p4: 「六　恩給法…公的年金」 wraps onto 「等」 alone, one em
+        // below the label like the other items.
+        let ps = all_paragraphs(&xml(&crate::convert(
+            include_bytes!("../../kanpo-parser/tests/data/workbook/case-08.pdf"),
+            &[],
+        )
+        .unwrap()));
+        let (props, _) = ps.iter().find(|(_, t)| t.starts_with("六　恩給法")).unwrap();
+        assert!(props.contains("w:left=\"320\"") && props.contains("w:hanging=\"160\""), "{props}");
     }
 }

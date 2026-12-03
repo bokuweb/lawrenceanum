@@ -50,6 +50,9 @@ pub(crate) struct Styles {
     /// Unverified readings of painted characters, keyed by (field, scalar
     /// position of the source character they precede).
     insertions: RefCell<std::collections::BTreeMap<(usize, usize), String>>,
+    /// Blanks inside original lines (`spacing::line_gaps`), keyed by (field,
+    /// scalar position of the character they precede).
+    gaps: RefCell<BTreeMap<(usize, usize), crate::spacing::LineGap>>,
     indents: RefCell<crate::indents::Indents>,
     comments: std::cell::Cell<usize>,
     /// Whether the writer is inside a block frame's own box.
@@ -165,6 +168,7 @@ impl SourceStyles {
         Styles {
             base_font: self.base_font,
             insertions: RefCell::default(),
+            gaps: RefCell::default(),
             indents: RefCell::default(),
             comments: std::cell::Cell::new(0),
             framed: std::cell::Cell::new(false),
@@ -348,7 +352,11 @@ impl Styles {
         let Some(position) = self.fields[index(field)].as_ref().map(|s| s.borrow().position) else {
             return p;
         };
-        match self.indents.borrow().indent(field, position, text, size) {
+        let indents = self.indents.borrow();
+        if let Some(end) = indents.end_indent(field, position, text, size) {
+            return p.align(docx_rs::AlignmentType::Right).indent(None, None, Some(end), None);
+        }
+        match indents.indent(field, position, text, size) {
             Some((left, special)) => p.indent(Some(left), special, None, None),
             None => p,
         }
@@ -356,6 +364,75 @@ impl Styles {
     /// Readings to insert, keyed by field and source scalar position.
     pub fn set_insertions(&self, insertions: &[(Field, usize, String)]) {
         *self.insertions.borrow_mut() = insertions.iter().map(|(f, p, t)| ((index(*f), *p), t.clone())).collect();
+    }
+    /// Blanks inside original lines, for the fields whose written text is
+    /// still exactly the source stream the positions index.
+    pub fn set_gaps(&self, streams: &[String; 3], gaps: Vec<crate::spacing::LineGap>) {
+        let valid = std::array::from_fn::<bool, 3, _>(|i| {
+            self.fields[i]
+                .as_ref()
+                .is_some_and(|s| s.borrow().expected == streams[i])
+        });
+        *self.gaps.borrow_mut() = gaps
+            .into_iter()
+            .filter(|g| valid[index(g.field)])
+            .map(|g| ((index(g.field), g.position), g))
+            .collect();
+    }
+    /// Put the original in-line blanks into `line` of `field`, about to be
+    /// written at the field's current position. A blank goes only between two
+    /// characters of the line that are still the two source characters it was
+    /// measured between, and where no whitespace is written already: a blank
+    /// the text shows narrower than the source (「法律第　号」 for three em) is
+    /// not widened.
+    pub fn place_gaps(&self, field: Field, line: Vec<(String, bool)>) -> Vec<(String, bool)> {
+        let Some(state) = self.fields[index(field)].as_ref() else {
+            return line;
+        };
+        let (start, expected) = {
+            let s = state.borrow();
+            (s.position, s.expected.chars().collect::<Vec<_>>())
+        };
+        let gaps = self.gaps.borrow();
+        if gaps.range((index(field), start)..(index(field), usize::MAX)).next().is_none() {
+            return line;
+        }
+        // The line's own chunks are kept as they are; a blank goes into the
+        // chunk of the character it precedes, or alone between two chunks of
+        // different styles (underlined only when both neighbors are).
+        let mut out: Vec<(String, bool)> = Vec::new();
+        let mut position = start;
+        // The previous character and its style.
+        let mut previous: Option<(char, bool)> = None;
+        for (text, style) in line {
+            let mut own = String::new();
+            for c in text.chars() {
+                if !c.is_whitespace() {
+                    if let (Some(gap), Some((before, before_style))) =
+                        (gaps.get(&(index(field), position)), previous)
+                    {
+                        if before == gap.before
+                            && c == gap.after
+                            && position > 0
+                            && expected.get(position - 1) == Some(&gap.before)
+                            && expected.get(position) == Some(&gap.after)
+                        {
+                            let blank = "\u{3000}".repeat(gap.spaces);
+                            if !own.is_empty() || before_style == style {
+                                own.push_str(&blank);
+                            } else {
+                                out.push((blank, before_style && style));
+                            }
+                        }
+                    }
+                    position += 1;
+                }
+                own.push(c);
+                previous = Some((c, style));
+            }
+            out.push((own, style));
+        }
+        out
     }
     /// Add the runs for `text` to `p`, placing any pending painted-character
     /// reading right before its source character: highlighted, inside a
