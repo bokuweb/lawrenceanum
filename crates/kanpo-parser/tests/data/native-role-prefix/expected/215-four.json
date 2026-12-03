@@ -9844,9 +9844,15 @@
                           "colspan": 1
                         },
                         {
-                          "row": 7,
+                          "row": 6,
                           "col": 0,
-                          "rowspan": 3,
+                          "rowspan": 4,
+                          "colspan": 1
+                        },
+                        {
+                          "row": 6,
+                          "col": 2,
+                          "rowspan": 2,
                           "colspan": 1
                         },
                         {
@@ -10018,11 +10024,6 @@
                         ],
                         [
                           [],
-                          [],
-                          []
-                        ],
-                        [
-                          [],
                           [
                             {
                               "text": "（新設）"
@@ -10098,13 +10099,13 @@
                           "colspan": 1
                         },
                         {
-                          "row": 7,
+                          "row": 6,
                           "col": 0,
                           "rowspan": 3,
                           "colspan": 1
                         },
                         {
-                          "row": 10,
+                          "row": 9,
                           "col": 0,
                           "rowspan": 2,
                           "colspan": 1

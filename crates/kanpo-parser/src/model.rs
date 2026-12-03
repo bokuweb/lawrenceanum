@@ -877,22 +877,62 @@ pub(crate) fn join_open_table_row(a: &mut NestedTable, b: &NestedTable) -> bool 
     *a=joined;
     true
 }
+/// The single-column cell covering (`row`, `col`), merged or not.
+fn cell_owner(t: &NestedTable, row: usize, col: usize) -> Option<CellMerge> {
+    let covering = t.merges.iter().filter(|m| m.row <= row && row < m.row + m.rowspan && m.col <= col && col < m.col + m.colspan).copied().collect::<Vec<_>>();
+    match covering.as_slice() {
+        [] => Some(CellMerge {row,col,rowspan:1,colspan:1}),
+        [m] if m.colspan == 1 => Some(*m),
+        _ => None,
+    }
+}
+/// Joins `b` below `a` across a page break. In each `open` column the source
+/// draws no rule between the two pages, so that cell continues. With every
+/// column open, `b`'s first row is the rest of `a`'s last row when that keeps
+/// the field's text in source order (see [`join_open_table_row`]). Otherwise
+/// `b`'s rows stay rows of their own, and each open column whose continuing
+/// cell is empty spans the break as one merged cell; a continuing cell with
+/// text keeps its row, since moving its text up would reorder the field.
+pub(crate) fn join_page_seam(a: &mut NestedTable, b: &NestedTable, open: &[bool]) -> bool {
+    if open.iter().all(|o| *o) && join_open_table_row(a, b) {
+        return true;
+    }
+    let na = a.rows.len();
+    if na == 0 || b.rows.is_empty() || a.rows.iter().chain(&b.rows).any(|row| row.len() != open.len()) {
+        return false;
+    }
+    let empty = |cell: &Vec<Run>| cell.iter().all(|r| r.table.is_none() && r.text.trim().is_empty());
+    let spans = (0..open.len()).filter(|&c| open[c] && empty(&b.rows[0][c])).collect::<Vec<_>>();
+    if spans.is_empty() {
+        return false;
+    }
+    let mut joined = a.clone();
+    joined.rows.extend(b.rows.iter().cloned());
+    let mut shifted = b.merges.iter().map(|m| CellMerge { row: m.row + na, ..*m }).collect::<Vec<_>>();
+    for col in spans {
+        let (Some(left), Some(right)) = (cell_owner(a, na - 1, col), cell_owner(b, 0, col)) else {
+            return false;
+        };
+        if left.row + left.rowspan != na || right.row != 0 {
+            return false;
+        }
+        joined.merges.retain(|m| !(m.row == left.row && m.col == col));
+        shifted.retain(|m| !(m.row == na && m.col == col));
+        joined.merges.push(CellMerge { rowspan: left.rowspan + right.rowspan, ..left });
+    }
+    joined.merges.extend(shifted);
+    joined.merges.sort_by_key(|m| (m.row, m.col));
+    *a = joined;
+    true
+}
 fn join_open_table_row_inner(a: &mut NestedTable, b: &NestedTable) -> bool {
     let na = a.rows.len();
     let nb = b.rows.len();
     let Some(cols) = a.rows.first().map(Vec::len).filter(|n| *n > 0) else {return false};
     if nb == 0 || a.rows.iter().chain(&b.rows).any(|row| row.len() != cols) {return false;}
-    let owner = |t: &NestedTable, row: usize, col: usize| -> Option<CellMerge> {
-        let covering = t.merges.iter().filter(|m| m.row <= row && row < m.row + m.rowspan && m.col <= col && col < m.col + m.colspan).copied().collect::<Vec<_>>();
-        match covering.as_slice() {
-            [] => Some(CellMerge {row,col,rowspan:1,colspan:1}),
-            [m] if m.colspan == 1 => Some(*m),
-            _ => None,
-        }
-    };
     let Some(owners) = (0..cols).map(|col| {
-        let left = owner(a,na-1,col)?;
-        let right = owner(b,0,col)?;
+        let left = cell_owner(a,na-1,col)?;
+        let right = cell_owner(b,0,col)?;
         (left.row + left.rowspan == na && right.row == 0).then_some((left,right))
     }).collect::<Option<Vec<_>>>() else {return false};
     for (left,right) in owners {
@@ -928,8 +968,17 @@ fn join_adjacent_tables(
             });
             if permitted {
                 if let (Some(a), Some(b)) = (last.run.table.as_mut(), next.run.table.as_ref()) {
-                    let open = scopes.is_some_and(|s| last.sources.last().zip(next.sources.first()).is_some_and(|(x,y)|s.continues_open_row(*x,*y)));
-                    if if open {join_open_table_row(a,b)} else {join_tables(a, b)} {
+                    let ids = last.sources.last().zip(next.sources.first());
+                    let open = scopes.is_some_and(|s| ids.is_some_and(|(x,y)|s.continues_open_row(*x,*y)));
+                    let seam = scopes.zip(ids).and_then(|(s,(x,y))| s.page_seam(*x,*y));
+                    let joined = if open {
+                        join_open_table_row(a,b)
+                    } else if let Some(seam) = seam {
+                        join_page_seam(a, b, seam) || join_tables(a, b)
+                    } else {
+                        join_tables(a, b)
+                    };
+                    if joined {
                         last.sources.extend(next.sources);
                         continue;
                     }

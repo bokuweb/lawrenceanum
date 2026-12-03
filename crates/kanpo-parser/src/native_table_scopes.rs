@@ -4,11 +4,12 @@ use crate::{
     lines::PageRules,
     trace::{PageTrace, Table},
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 pub(crate) struct Scopes {
     tables: Vec<Table>,
     separate: HashSet<(usize, usize)>,
     open_rows: HashSet<(usize, usize)>,
+    seams: HashMap<(usize, usize), Vec<bool>>,
 }
 impl Scopes {
     pub(crate) fn for_pages(pages: &[PageTrace], rules: &[Option<PageRules>]) -> Self {
@@ -16,6 +17,7 @@ impl Scopes {
             tables: vec![],
             separate: HashSet::new(),
             open_rows: HashSet::new(),
+            seams: HashMap::new(),
         };
         for (pi, p) in pages.iter().enumerate() {
             let offset = out.tables.len();
@@ -45,6 +47,13 @@ impl Scopes {
     }
     pub(crate) fn continues_open_row(&self, a: usize, b: usize) -> bool {
         self.may_join(a,b) && self.open_rows.contains(&(a,b))
+    }
+    pub(crate) fn page_seams(&mut self, seams: HashMap<(usize, usize), Vec<bool>>) {
+        self.seams = seams;
+    }
+    /// Per column, whether the source cell continues from table `a` into `b`.
+    pub(crate) fn page_seam(&self, a: usize, b: usize) -> Option<&[bool]> {
+        self.seams.get(&(a, b)).filter(|_| self.may_join(a, b)).map(Vec::as_slice)
     }
     pub(crate) fn may_join(&self, a: usize, b: usize) -> bool {
         a != b && a < self.tables.len() && b < self.tables.len() && !self.separate.contains(&(a, b))

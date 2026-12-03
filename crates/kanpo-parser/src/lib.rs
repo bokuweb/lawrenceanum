@@ -168,6 +168,7 @@ fn analysis_from_pages(mut pages: Vec<trace::PageTrace>, xhtml: &str, rules: &[O
     let doc_text = join(&|p| p.doc_text.as_str());
     let mut table_scopes=native_table_scopes::Scopes::for_pages(&pages,rules);
     table_scopes.open_rows(open_rows);
+    table_scopes.page_seams(table_page_seams::seams(&pages, xhtml, rules));
     let tables=table_scopes.tables();
     let mut segments = segment_articles(&doc_text);
     wrapped_notice_titles::repair_wrapped_notice_titles(&mut segments, &pages);
@@ -2264,6 +2265,7 @@ mod native_terminal_glyph;
 mod source_font_alias;
 
 mod native_table_scopes;
+mod table_page_seams;
 mod native_sparse_table_continuations;
 
 mod native_cell_lineage;
