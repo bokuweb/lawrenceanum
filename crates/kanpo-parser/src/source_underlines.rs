@@ -229,6 +229,37 @@ fn same_source_row(own: &[&Placed], placed: &[Placed]) -> bool {
         }))
 }
 
+/// A kerned glyph shares part of its box with a neighbour on the same source
+/// row, so its box centre does not say which of the two a side line ending
+/// there marks (an opening bracket inks the part it holds alone, a closing
+/// one the shared part). Its own painted outline does. Without an outline the
+/// box centre stays.
+fn kerned_ink_centers(basis: Basis, placed: &mut [Placed], ink: &dyn Fn(usize) -> Option<Rect>) {
+    let mut rows = BTreeMap::<(Location, u64), Vec<usize>>::new();
+    for (i, p) in placed.iter().enumerate() {
+        rows.entry((p.location, p.baseline.to_bits())).or_default().push(i);
+    }
+    let kerned = rows
+        .values()
+        .flat_map(|row| {
+            row.iter().copied().filter(|&i| {
+                let p = &placed[i];
+                // Rounding leaves proportional boxes touching by a hair; a set
+                // back glyph shares a real part of its box.
+                row.iter().map(|&j| &placed[j]).any(|q| {
+                    let shared = p.bounds[3].min(q.bounds[3]) - p.bounds[1].max(q.bounds[1]);
+                    q.id != p.id && shared * 4. >= p.bounds[3] - p.bounds[1]
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    for i in kerned {
+        if let Some(b) = ink(placed[i].id).map(|b| basis.rect(b)) {
+            placed[i].center = (b[1] + b[3]) / 2.;
+        }
+    }
+}
+
 fn decoration_paints(
     placed: &[Placed],
     native: &kanpo_pdf::Page,
@@ -276,6 +307,34 @@ fn decoration_paints(
                 && b[1] <= support[3]
                 && support[1] <= b[3]
         }) {
+            continue;
+        }
+        // A side line marks the characters beside it. A rule that runs on for
+        // more than a character past all paint on either side of it (a column
+        // rule beside a short line) marks none of them. Paint on the far side
+        // counts too: a rotated glyph's box need not sit on its text's side.
+        let pitch = placed
+            .iter()
+            .filter(|p| {
+                p.bounds[2] <= support[0]
+                    && support[0] - p.bounds[2] < p.bounds[2] - p.bounds[0]
+                    && p.bounds[1] < support[3]
+                    && support[1] < p.bounds[3]
+            })
+            .map(|p| (p.bounds[3] - p.bounds[1]).max(p.bounds[2] - p.bounds[0]))
+            .fold(0f64, f64::max);
+        let near = |b: &&Rect| {
+            b[1] < support[3]
+                && support[1] < b[3]
+                && (b[0] - support[2]).max(support[0] - b[2]).max(0.) < pitch
+        };
+        let (lo, hi) = placed
+            .iter()
+            .map(|p| &p.bounds)
+            .chain(&scene.fills)
+            .filter(near)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), b| (lo.min(b[1]), hi.max(b[3])));
+        if pitch > 0. && (lo - support[1] > pitch || support[3] - hi > pitch) {
             continue;
         }
         let candidates = placed
@@ -565,6 +624,7 @@ fn word_styles(
     bindings: &mut Vec<GlyphBinding>,
     issues: &mut Vec<SourceIssue>,
     parallel_styles: &mut BTreeMap<usize, Option<Vec<Option<usize>>>>,
+    ink: &dyn Fn(usize) -> Option<Rect>,
 ) -> BTreeMap<usize, Option<Vec<bool>>> {
     let mut locations = locations(page);
     for (&id,&location) in auxiliary {
@@ -675,6 +735,14 @@ fn word_styles(
                 scene.rectangle_ids.push(id);
                 scene.rectangles.push(rect);
             }
+        }
+    }
+    if !scene.rectangles.is_empty() {
+        // Only vertical text is proved so far; in horizontal text the shifted
+        // decision exposes a separate Latin offset in style mapping.
+        let vertical_ink = |id: usize| native.glyphs[id].vertical.then(|| ink(id)).flatten();
+        for (basis, placed) in groups.iter_mut() {
+            kerned_ink_centers(*basis, placed, &vertical_ink);
         }
     }
     let mut marked = BTreeMap::<usize, Vec<PaintHit>>::new();
@@ -1102,23 +1170,51 @@ pub fn analyze_pdf(pdf: &[u8]) -> Result<UnderlinedAnalysis> {
     let sources = kanpo_pdf::extract_pages_with_aj1_sources(pdf)?;
     let inputs = crate::page_inputs_from_sources(&sources);
     let native = crate::analyze_item(&inputs);
-    recover(&sources, &inputs, native, &BTreeSet::new())
+    recover(pdf, &sources, &inputs, native, &BTreeSet::new())
 }
 
 pub(crate) fn analyze_observed(
+    pdf: &[u8],
     sources: &[kanpo_pdf::Aj1PageSources],
     native: Analysis,
     nontext: &BTreeSet<(usize, usize)>,
 ) -> Result<UnderlinedAnalysis> {
     let inputs = crate::page_inputs_from_sources(sources);
-    recover(sources, &inputs, native, nontext)
+    recover(pdf, sources, &inputs, native, nontext)
 }
+
+type GlyphOutlines = Vec<(kanpo_pdf::Page, Vec<Option<Vec<Vec<[f64; 2]>>>>)>;
+
+/// Painted outline bounds of a source glyph, read from the font's own program
+/// on first use. A glyph whose place differs between the two readings has none.
+fn ink_bounds(
+    outlines: &std::cell::OnceCell<Option<GlyphOutlines>>,
+    pdf: &[u8],
+    pi: usize,
+    source: &kanpo_pdf::Page,
+    id: usize,
+) -> Option<Rect> {
+    let pages = outlines
+        .get_or_init(|| kanpo_pdf::extract_pages_with_outlines(pdf).ok())
+        .as_ref()?;
+    let (page, glyphs) = pages.get(pi)?;
+    let (a, b) = (page.glyphs.get(id)?, source.glyphs.get(id)?);
+    if (a.cid, a.font, a.x, a.y, a.end_x, a.end_y) != (b.cid, b.font, b.x, b.y, b.end_x, b.end_y) {
+        return None;
+    }
+    glyphs.get(id)?.as_ref()?.iter().flatten().fold(None, |acc: Option<Rect>, &[x, y]| {
+        Some(acc.map_or([x, y, x, y], |r| [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)]))
+    }).filter(|&r| positive(r))
+}
+
 fn recover(
+    pdf: &[u8],
     sources: &[kanpo_pdf::Aj1PageSources],
     inputs: &[crate::PageInput],
     native: Analysis,
     nontext: &BTreeSet<(usize, usize)>,
 ) -> Result<UnderlinedAnalysis> {
+    let outlines = std::cell::OnceCell::new();
     ensure!(
         inputs.len() == sources.len() && sources.len() == native.pages.len(),
         "native page inventories differ"
@@ -1164,6 +1260,7 @@ fn recover(
                 &mut glyph_bindings,
                 &mut source_issues,
                 &mut page_counts,
+                &|id| ink_bounds(&outlines, pdf, pi, source.page(), id),
             )
         } else {
             source_issues.push(SourceIssue {
