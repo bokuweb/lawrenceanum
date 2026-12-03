@@ -14,7 +14,10 @@ fn original_parallel_columns_and_horizontal_item_order_have_forward_scalar_prove
         (
             include_bytes!("data/workbook/case-17.pdf").as_slice(),
             // The printed ⑫ on page 6 is read and gets its own projection, as ⑪ does.
-            27,
+            // The four statement forms (balance sheet, two cash-flow and one
+            // consolidated income statement) are ruled tables, so their spaced
+            // header cells (「科　目」「金　額」「（資産の部）」「（負債の部）」) add 12 cells.
+            39,
             1,
         ),
     ] {
@@ -70,7 +73,7 @@ fn original_parallel_columns_and_horizontal_item_order_have_forward_scalar_prove
             }
         }
         assert_eq!(actual_generated, generated);
-        assert_eq!(relocated, if count == 27 { 8 } else { 0 });
+        assert_eq!(relocated, if count == 39 { 8 } else { 0 });
         let native = kanpo_parser::analyze_item(&kanpo_parser::page_inputs(pdf).unwrap());
         assert_eq!(
             serde_json::to_value(&native).unwrap(),

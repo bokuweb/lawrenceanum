@@ -190,7 +190,9 @@ fn original_late_word_normalization_and_row_order_require_complete_source_identi
     let sources = kanpo_pdf::extract_pages_with_aj1_sources(pdf).unwrap();
     let inputs = crate::page_inputs_from_sources(&sources);
     let native = crate::analyze_item(&inputs);
-    for (pi, ri, li) in [(0, 0, 0), (1, 0, 73), (5, 0, 43)] {
+    // Page 1 line 33 is「⑪　その他採用した重要な会計方針」: the 40 rows of the balance
+    // sheet form before it are one ruled table line.
+    for (pi, ri, li) in [(0, 0, 0), (1, 0, 33), (5, 0, 43)] {
         let doc = scraper::Html::parse_document(&inputs[pi].xhtml);
         let node = doc
             .select(&scraper::Selector::parse("page").unwrap())

@@ -595,6 +595,7 @@ fn lines_with_tables_inner(cols: Vec<Col>, grids: &[Grid], vrules: &[(f32, f32, 
     }
     let mut rest = cols;
     let mut tables: Vec<trace::Table> = Vec::new();
+    let mut deferred: Vec<(&Grid, std::collections::HashSet<usize>)> = Vec::new();
     for g in grids.iter().filter(|g| g.xs.len() >= 3 && g.ys.len() >= 3 && !grids.iter().any(|o| g.encloses(o))) {
         // 枠の左右の線にまたがる語（字間を空けた科目「現　金　及　び…」の頭の字が枠の線の左に出たもの）も表の語。
         let (left, right) = (g.xs[0], *g.xs.last().unwrap());
@@ -625,18 +626,34 @@ fn lines_with_tables_inner(cols: Vec<Col>, grids: &[Grid], vrules: &[(f32, f32, 
         rest = others;
         match grid_table(g, &mine, 0) {
             Some(t) => tables.push(t),
-            None => rest.extend(mine),
+            None => {
+                deferred.push((g, mine.iter().map(|c| c.id).collect::<std::collections::HashSet<usize>>()));
+                rest.extend(mine);
+            }
+        }
+    }
+    let (ruled, others) = rule_column_tables(rest, vrules, hrules);
+    rest = others;
+    let (keyed, others) = keyed_tables(rest, vrules);
+    rest = others;
+    // 長い項目の並びの欄（1 行 1 項目で句点も折り返しも無い 200 字を超える欄）のために表にしなかった格子は、ほかの
+    // 組み方（縦の罫線だけの表・行の見出しの表）でも語を 1 つも取られていなければ、項目の並びの欄を認めて表にする
+    // （別表の財務諸表の様式「科目｜金額｜科目｜金額」の科目の欄。表にしないと左右の科目が 1 行ずつ交互につながった）。
+    for (g, ids) in deferred {
+        if ids.is_empty() || ids.iter().any(|id| !rest.iter().any(|c| c.id == *id)) {
+            continue;
+        }
+        let mine: Vec<Col> = rest.iter().filter(|c| ids.contains(&c.id)).cloned().collect();
+        if let Some(t) = grid_table_with(g, &mine, 0, true) {
+            rest.retain(|c| !ids.contains(&c.id));
+            tables.push(t);
         }
     }
     merge_side_by_side(&mut tables);
     // 縦の罫線だけの表は、決算公告の囲みの中の表と同じく本文の段の溝をふさがない（上の記事の段が 1 段につながる）。
     let framed = tables.len();
-    let (ruled, others) = rule_column_tables(rest, vrules, hrules);
-    rest = others;
     let ruled_n = ruled.len();
     tables.extend(ruled);
-    let (keyed, others) = keyed_tables(rest, vrules);
-    rest = others;
     tables.extend(keyed);
     // 縦組みの欄（号外の決算公告のページの囲みの中の合併公告・資本金の額の減少公告）は、表と同じく先に取り出して
     // 右の列から縦に読む。横の行に組むと、列が左から順に 1 行につながっていた。
@@ -2004,6 +2021,12 @@ fn ruled_header_rows(g: &Grid) -> usize {
 }
 
 fn grid_table(g: &Grid, words: &[Col], item_cols: usize) -> Option<trace::Table> {
+    grid_table_with(g, words, item_cols, false)
+}
+
+/// `item_lists`: 句点も、ほかの行と同じ位置で終わって折り返す行も無い数の少ない欄（1 行 1 項目の並び）を、長くても
+/// 文の欄とみなさない。
+fn grid_table_with(g: &Grid, words: &[Col], item_cols: usize, item_lists: bool) -> Option<trace::Table> {
     // 2 字以上の語の字数で、横長の語が縦長の語より多いこと。
     // 欄の多い（7 欄以上の）率の表（桁区切りの無い表）の数だけの語（小数の率「1.47」が「1」「.」「47」に割れたもの）は
     // 向きを見ない（2 桁の語は縦長）。
@@ -2067,8 +2090,24 @@ fn grid_table(g: &Grid, words: &[Col], item_cols: usize) -> Option<trace::Table>
         let items: Vec<&str> = t.split('、').collect();
         !t.contains('。') && items.len() >= 8 && items.iter().filter(|s| s.chars().count() <= 12).count() * 10 >= items.len() * 8
     };
+    // セル i の k 行目が、前の行の折り返しの続きか。前の行が文で、セルの右端まで組まれている
+    // （右揃えの金額の行は右端に届くが、折り返しではない）。
+    let wraps = |i: usize, k: usize| {
+        k > 0
+            && (wrapped(&cell_lines[i][k - 1], &cell_lines[i][k], g.xs[g.cells[i].x1])
+                || narrow_wrapped(&cell_lines[i][k - 1], g.xs[g.cells[i].x0], g.xs[g.cells[i].x1]))
+    };
     let prose_cell = |i: usize| {
         let t = text_of(i);
+        // 数の少ない欄を長さで文とみなすのは、折り返す行（欄の右端の近くまで組まれて次の行へ続く行）が、ほかの行と同じ
+        // 位置で終わる（文を欄の幅いっぱいにそろえて組んだ右の端。句読点のぶら下がりで 1 字出る行は数えない）欄だけ。
+        // 行ごとに長さの違う欄は 1 行 1 項目の並び（財務諸表の様式の科目の欄「現金預け金」「コールローン」…。句点も
+        // 折り返しも無い）で、文として表を捨てると、隣の欄の項目と 1 行ずつ交互につながっていた。
+        let end = |l: &Line| l.words.iter().map(|w| w.x1).fold(f32::NEG_INFINITY, f32::max);
+        let aligned = |l: &Line| cell_lines[i].iter().filter(|m| (end(m) - end(l)).abs() <= 0.5).count() >= 2;
+        // 数の多い欄（率を並べた「普通態容補正」の欄）は従来どおり長さで見る。
+        let figures = t.chars().filter(|c| c.is_ascii_digit()).count() * 20 > t.chars().count();
+        let wrapping = !item_lists || figures || (1..cell_lines[i].len()).any(|k| aligned(&cell_lines[i][k - 1]) && wraps(i, k));
         // 見出し付きの表で長くてもよいのは、読点で区切った一覧の欄（間接法のキャッシュ・フロー計算書の様式の科目を並べた
         // 欄は行ごとに読む）。
         let list = (headed && t.matches('、').count() >= 5) || name_list(&t);
@@ -2077,7 +2116,7 @@ fn grid_table(g: &Grid, words: &[Col], item_cols: usize) -> Option<trace::Table>
         let names = g.xs.len() >= 6 && !t.contains('。') && t.chars().filter(|c| c.is_ascii_digit()).count() * 20 <= t.chars().count();
         // 番号を振った項目の並び（「１　ポック形成単位測定法を用いるとき。」「２　プラーク…とき。」）は文の欄ではない。
         let items = cell_lines[i].iter().filter(|l| crate::vertical::starts_item(&render_line(&l.words))).count() >= 2;
-        item_cols == 0 && ((!list && !names && t.chars().count() > 200) || (t.matches('。').count() >= 2 && !items))
+        item_cols == 0 && ((!list && !names && wrapping && t.chars().count() > 200) || (t.matches('。').count() >= 2 && !items))
     };
     // 文は最後の欄にだけあり、その行の前の欄に短い項目名（40 字以内）があれば、項目名｜内容の表（遺伝子組換え生物等の
     // 承認の告示の「遺伝子組換え生物等の第一種使用等の方法」｜「…」）。
@@ -2100,13 +2139,6 @@ fn grid_table(g: &Grid, words: &[Col], item_cols: usize) -> Option<trace::Table>
     if prose {
         return None;
     }
-    // セル i の k 行目が、前の行の折り返しの続きか。前の行が文で、セルの右端まで組まれている
-    // （右揃えの金額の行は右端に届くが、折り返しではない）。
-    let wraps = |i: usize, k: usize| {
-        k > 0
-            && (wrapped(&cell_lines[i][k - 1], &cell_lines[i][k], g.xs[g.cells[i].x1])
-                || narrow_wrapped(&cell_lines[i][k - 1], g.xs[g.cells[i].x0], g.xs[g.cells[i].x1]))
-    };
     // 行の頭の高さ（格子の行ごと）。
     let ny = g.ys.len() - 1;
     // 表の頭の欄見出しの行（数を含まない罫線の行が 3 行まで続き、その下に数のある行がある）。欄見出しのセルの
@@ -2764,6 +2796,11 @@ fn unshift_upright_latin(words: &mut [Col]) {
             w.x1 -= width + 1.0;
         }
     }
+}
+
+/// 罫線の表の欄の語を、欄の文字列を組んだときと同じまとめ方で行に束ねた語（行ごとに左から）。
+pub(crate) fn cell_line_words(words: &[Col]) -> Vec<Vec<Col>> {
+    group_cell_lines(words).into_iter().map(|l| l.words).collect()
 }
 
 /// 表のセルの語を行に束ねる。[`group_lines`] より厳しく、語の中心 y が行の最初の語の中心から行の
@@ -5405,6 +5442,53 @@ mod tests {
         let lines = horizontal_lines_with_tables(words, &[grid], &[], &[]);
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["資産の部\u{3000}流動資産\u{3000}47,934\n\u{3000}固定資産\u{3000}3,865\n\u{3000}合計\u{3000}51,800", "表の下の文"]);
+    }
+
+    /// 科目｜金額｜科目｜金額の様式の表（見出し・本文・合計の 3 行）。本文の科目の欄は罫線で行を区切らず、1 行 1 科目を
+    /// 30 行並べる（句点の無い 200 字を超える欄）。`line` は本文の科目の欄の k 行目の語（左の欄・右の欄）。
+    fn statement_form(line: impl Fn(usize, f32, f32) -> Vec<Col>) -> Vec<trace::Line> {
+        use crate::grid::{Grid, GridCell};
+        let cell = |x0, x1, y0, y1| GridCell { x0, x1, y0, y1 };
+        let cells = (0..3).flat_map(|r| (0..4).map(move |c| cell(c, c + 1, r, r + 1))).collect();
+        let grid = Grid { xs: vec![60.0, 160.0, 200.0, 300.0, 340.0], ys: vec![100.0, 112.0, 412.0, 424.0], cells };
+        let mut words = vec![w(98.0, 114.0, 102.0, "科目"), w(172.0, 188.0, 102.0, "金額"), w(238.0, 254.0, 102.0, "科目"), w(312.0, 328.0, 102.0, "金額")];
+        for k in 0..30 {
+            let y = 114.0 + 10.0 * k as f32;
+            words.extend(line(k, y, 64.0));
+            words.extend(line(k, y, 204.0));
+        }
+        words.extend([w(90.0, 130.0, 414.0, "資産合計"), w(230.0, 270.0, 414.0, "負債合計")]);
+        let words: Vec<Col> = words.into_iter().enumerate().map(|(id, mut c)| {
+            c.id = id;
+            c
+        }).collect();
+        horizontal_lines_with_tables(words, &[grid], &[], &[])
+    }
+
+    #[test]
+    fn a_long_cell_of_one_item_per_line_keeps_a_side_by_side_form_a_table() {
+        // 財務諸表の様式の科目の欄は句点も折り返しも無い項目の並び。文の欄とみなして表を捨てると、左右の科目が
+        // 1 行ずつ交互につながっていた（「現金預け金　コールマネー現金　売現先勘定…」）。
+        // 科目の名前（数字を含まない。「勘定科目イロ」）。
+        let name = |k: usize| format!("勘定科目{}{}", ['イ', 'ロ', 'ハ', 'ニ', 'ホ', 'ヘ'][k / 6], ['イ', 'ロ', 'ハ', 'ニ', 'ホ', 'ヘ'][k % 6]);
+        let lines = statement_form(|k, y, x| vec![w(x, x + 48.0, y, &name(k))]);
+        let tables: Vec<&trace::Table> = lines.iter().filter_map(|l| l.table.as_ref()).collect();
+        assert_eq!(tables.len(), 1, "{:?}", lines.iter().map(|l| &l.text).collect::<Vec<_>>());
+        let t = tables[0];
+        for k in [0usize, 17, 29] {
+            let item = name(k);
+            let at: Vec<(usize, usize)> = t.cells.iter().filter(|c| c.text.contains(&item)).map(|c| (c.row, c.col)).collect();
+            assert_eq!(at.len(), 2, "{item}: {at:?}");
+            assert_eq!(at[0].0, at[1].0, "{item} is one row on both sides");
+            assert_ne!(at[0].1, at[1].1);
+        }
+    }
+
+    #[test]
+    fn a_long_wrapped_cell_is_still_prose() {
+        // 欄の右端まで組まれて次の行へ折り返す長い欄は文（囲み記事）なので、表にしない。
+        let lines = statement_form(|_, y, x| vec![w(x, x + 88.0, y, "本文の文章を欄の右端まで組")]);
+        assert!(lines.iter().all(|l| l.table.is_none()));
     }
 
     #[test]

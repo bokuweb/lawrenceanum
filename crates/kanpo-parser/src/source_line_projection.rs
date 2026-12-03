@@ -657,7 +657,34 @@ impl Page {
             .iter()
             .any(|p| cell.words.contains(&p.target))
         {
-            return self.physical(&Line::text(cell.text.clone(), cell.words.clone()), trace);
+            let line = Line::text(cell.text.clone(), cell.words.clone());
+            // 複数の行の欄（罫線の表の科目の欄）は 1 つの元の行に収まらないので、欄の語の順で全体を確かめる。元の行の
+            // 基線（欄の最初の語と同じ軸の語の基線）が字の高さ以上離れた欄だけ（1 行の欄は元の 1 行の基線と送りで確かめる）。
+            return self.physical(&line, trace).or_else(|| {
+                let mut basis = None;
+                let mut baselines = Vec::new();
+                let mut height = f32::INFINITY;
+                for &id in &cell.words {
+                    let g = self.geometry.get(&id)?;
+                    // 別の書体の軸で組まれた字（「△」）の基線は比べない。
+                    if *basis.get_or_insert(g.0) == g.0 {
+                        baselines.push(g.1);
+                    }
+                    let w = trace.words.get(id).filter(|w| w.id == id)?;
+                    height = height.min(w.y1 - w.y0);
+                }
+                let spread = baselines.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                    - baselines.iter().copied().fold(f64::INFINITY, f64::min);
+                if !(height.is_finite() && spread >= height as f64) {
+                    return None;
+                }
+                let tokens = ordered_cell(trace, cell)?
+                    .into_iter()
+                    .map(|id| self.words.get(id).filter(|w| w.id == id).map(word_tokens))
+                    .collect::<Option<Vec<_>>>()?
+                    .concat();
+                self.validate(tokens, &line, trace, &BTreeMap::new())
+            });
         }
         let ordered = ordered_cell(trace, cell)?;
         let mut tokens = Vec::new();
@@ -665,7 +692,15 @@ impl Page {
         for id in ordered {
             tokens.extend(word_tokens(self.words.get(id).filter(|w| w.id == id)?));
         }
-        let minus = self.capture.prefixes.iter().map(|p| p.target).collect();
+        // 欄の語として組まれた符号（罫線の表の欄で、行の中の「（△）」として読んだもの）は欄の語の順に既にあるので、
+        // 前の語へ移さない。
+        let minus = self
+            .capture
+            .prefixes
+            .iter()
+            .filter(|p| !cell.words.contains(&p.word))
+            .map(|p| p.target)
+            .collect();
         let texts = self.cols.iter().map(|c| (c.id, c.text.clone())).collect();
         let mut rendered = value(&tokens);
         let mut edits = Vec::new();
@@ -783,10 +818,64 @@ pub(crate) fn ordered_cell(page: &PageTrace, cell: &crate::trace::TableCell) -> 
             })
         })
         .collect::<Option<Vec<_>>>()?;
-    let ordered = crate::shinkyu::cell_source_word_order(cols);
+    let ordered = crate::shinkyu::cell_source_word_order(cols.clone());
+    // 横組みの欄の行を高さの区切りで分けると、行からずれて置かれた字（括弧の中の「△」。行より半字ほど上に置かれる）が
+    // 上の行の頭に入る。その順では欄の字が並ばないときだけ、表を組んだときと同じまとめ方の行で、1 語だけの行の語が
+    // 高さの 3 割以上重なる行がほかに 1 つだけあればその行に入れて左から並べた順を使う（その順で欄の字がそのまま
+    // 並ぶときに限る）。
+    let spelled = |order: &[usize]| {
+        order
+            .iter()
+            .filter_map(|id| cols.iter().find(|c| c.id == *id))
+            .flat_map(|c| c.text.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    let own: String = cell.text.chars().filter(|c| !c.is_whitespace()).collect();
+    let ordered = if spelled(&ordered) == own {
+        ordered
+    } else {
+        displaced_marks_order(&cols)
+            .filter(|order| spelled(order) == own)
+            .unwrap_or(ordered)
+    };
     (ordered.len() == cell.words.len()
         && ordered.iter().collect::<BTreeSet<_>>() == cell.words.iter().collect::<BTreeSet<_>>())
     .then_some(ordered)
+}
+
+/// [`ordered_cell`] の代わりの順: 欄の行に束ね、1 語だけの行の語を、高さの 3 割以上重なるただ 1 つのほかの行へ入れる。
+/// 2 行以上の欄だけ（1 行の欄は元の 1 行の基線と送りで確かめる）。
+fn displaced_marks_order(cols: &[Col]) -> Option<Vec<usize>> {
+    let mut lines = crate::horizontal::cell_line_words(cols);
+    let span = |l: &[Col]| {
+        (
+            l.iter().map(|c| c.y).fold(f32::INFINITY, f32::min),
+            l.iter().map(|c| c.y1).fold(f32::NEG_INFINITY, f32::max),
+        )
+    };
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].len() == 1 {
+            let w = lines[i][0].clone();
+            let h = (w.y1 - w.y).max(1.0);
+            let hosts: Vec<usize> = (0..lines.len())
+                .filter(|&j| j != i && {
+                    let (y0, y1) = span(&lines[j]);
+                    y1.min(w.y1) - y0.max(w.y) >= h * 0.3
+                })
+                .collect();
+            if let [j] = hosts[..] {
+                lines.remove(i);
+                let j = if j > i { j - 1 } else { j };
+                lines[j].push(w);
+                lines[j].sort_by(|a, b| a.x.total_cmp(&b.x));
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (lines.len() >= 2).then(|| lines.into_iter().flatten().map(|c| c.id).collect())
 }
 
 #[cfg(test)]
