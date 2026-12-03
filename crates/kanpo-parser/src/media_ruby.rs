@@ -66,7 +66,7 @@ fn role(r: crate::trace::Role) -> Field {
 pub(super) use crate::source_baseline_shifts::occurrences;
 // This map is built from source line/cell order, never by locating parent text
 // in the result. An interleaved or synthesized line is deliberately unavailable.
-pub(super) fn offsets(analysis: &crate::Analysis) -> ([String; 3], BTreeMap<(usize, usize), (Field, usize)>) {
+pub fn offsets(analysis: &crate::Analysis) -> ([String; 3], BTreeMap<(usize, usize), (Field, usize)>) {
     let mut streams: [String; 3] = Default::default();
     let mut out = BTreeMap::new();
     let mut duplicates = BTreeSet::new();
