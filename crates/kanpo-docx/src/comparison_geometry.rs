@@ -1561,13 +1561,13 @@ mod tests {
 
     #[test]
     fn deleted_article_marks_stand_beside_the_articles_they_delete() {
-        // No.2: two 〔条を削る。〕 opposite old 第十一条の二 and old 第十二条（送達）.
+        // No.2: two ［条を削る。］ opposite old 第十一条の二 and old 第十二条（送達）.
         let rows = workbook_rows(include_bytes!(
             "../../kanpo-parser/tests/data/workbook/case-02.pdf"
         ));
         let deleted = rows
             .iter()
-            .filter(|(a, _)| a.trim() == "〔条を削る。〕")
+            .filter(|(a, _)| a.trim() == "［条を削る。］")
             .map(|(_, b)| b.trim_start().chars().take(6).collect::<String>())
             .collect::<Vec<_>>();
         assert_eq!(deleted, ["（送達場所等", "（送達）\n第"]);
@@ -1577,7 +1577,7 @@ mod tests {
         // Two omission marks side by side need no row of their own.
         assert!(!rows
             .iter()
-            .any(|(a, _)| a.trim() == "〔第三節・第四節　略〕"));
+            .any(|(a, _)| a.trim() == "［第三節・第四節　略］"));
     }
 
     #[test]

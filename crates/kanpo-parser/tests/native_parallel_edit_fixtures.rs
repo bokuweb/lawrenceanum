@@ -42,7 +42,7 @@ fn fields(a: &Analysis, page: usize) {
     };
     assert!(field(Role::After).starts_with("二十五株式の分割"));
     assert!(field(Role::Before).starts_with("二十一株式の分割"));
-    assert_eq!(field(Role::Before).matches("〔号を加える。〕").count(), 3);
+    assert_eq!(field(Role::Before).matches("［号を加える。］").count(), 3);
     assert!(field(Role::After).contains("三十二令第二条"));
 }
 const P52: &[u8] = include_bytes!("data/native-parallel-edits/20260916g002060052.pdf");
@@ -109,7 +109,7 @@ fn original_other_item_declarations_stay_separate_across_pages() {
     let head = |r: &ShinkyuRow| r.after.iter().map(|r| r.text.as_str()).collect::<String>();
     let seven = rows
         .iter()
-        .find(|r| compact(&head(r)) == "七〔略〕")
+        .find(|r| compact(&head(r)) == "七［略］")
         .unwrap();
     assert_eq!(
         compact(
@@ -119,7 +119,7 @@ fn original_other_item_declarations_stay_separate_across_pages() {
                 .map(|r| r.text.as_str())
                 .collect::<String>()
         ),
-        "五〔同上〕"
+        "五［同上］"
     );
     assert!(rows
         .iter()

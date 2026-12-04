@@ -12,7 +12,7 @@ fn explicit_leading_frame_finishes_before_next_article() {
     }
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let old_before = compact.find("第一号基礎的電気通信役務収支表").unwrap();
-    let note = compact.find("備考表中の〔〕の記載は注記である").unwrap();
+    let note = compact.find("備考表中の［］の記載は注記である").unwrap();
     let next = compact.find("〇国家公安委員会規則第十七号").unwrap();
     assert!(old_before < note && note < next, "旧表の改正前・備考の後に次の記事を読む: {text}");
     let next_article = analysis.articles.iter().find(|a| a.text.contains("〇国家公安委員会規則第十七号")).unwrap();

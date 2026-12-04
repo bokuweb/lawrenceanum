@@ -14,8 +14,8 @@ fn source_shared_row_is_not_the_before_column() {
     let role=|id|page.regions.iter().find(|r|r.lines.iter().any(|l|l.words.contains(&id))).unwrap().role;
     assert_eq!(role(prefix.id),kanpo_parser::trace::Role::Outside);
     assert_eq!(role(close.id),role(prefix.id),"source shared-row continuation must have the same owner as its prefix");
-    let note="備考　表中の〔";
+    let note="備考　表中の［";
     let start=a.text.find(note).unwrap();
-    let end=a.text.find("〕の記載").unwrap();
+    let end=a.text.find("］の記載").unwrap();
     assert!(start<end,"shared annotation must follow source reading order");
 }

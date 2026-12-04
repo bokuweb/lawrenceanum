@@ -2027,7 +2027,7 @@ fn same_article_alike(a: &str, b: &str) -> bool {
     let marker_only = |s: &str| {
         let lines: Vec<&str> = s.trim().lines().collect();
         let body = lines.iter().find(|l| article_number(l).is_some()).and_then(|l| l.split_once('\u{3000}')).map(|(_, r)| r.trim());
-        lines.len() <= 3 && body.is_some_and(|r| matches!(r, "〔同上〕" | "〔略〕" | "（略）" | "［同左］" | "［略］" | "削除"))
+        lines.len() <= 3 && body.is_some_and(|r| matches!(r, "〔同上〕" | "〔略〕" | "（略）" | "［同上］" | "［同左］" | "［略］" | "削除"))
     };
     matches!((number(a), number(b)), (Some(x), Some(y)) if x == y)
         && (crate::shinkyu::bigram_jaccard(a, b) >= 0.3 || marker_only(a) || marker_only(b))
@@ -2092,11 +2092,12 @@ fn leading_mark(text: &str) -> Option<&str> {
         return Some(&text[..m.len()]);
     }
     // 「〔号を加える。〕」「〔項を削る。〕」「〔条を加える。〕」など（〔 の後 8 字以内で「を加える。」「を削る。」）。
-    let body = text.strip_prefix('〔')?;
-    let end = body.find('〕')?;
+    let close = if text.starts_with('［') { '］' } else { '〕' };
+    let body = text.strip_prefix(['〔', '［'])?;
+    let end = body.find(close)?;
     let inner = &body[..end];
     let ok = (inner.ends_with("を加える。") || inner.ends_with("を削る。")) && inner.chars().count() <= 12;
-    ok.then(|| &text[..'〔'.len_utf8() + end + '〕'.len_utf8()])
+    ok.then(|| &text[..'〔'.len_utf8() + end + close.len_utf8()])
 }
 
 /// セルの末尾の、印だけの行（「（新設）」「〔新設〕〔新設〕」など）の印を分ける。`(残り, 印)`。
@@ -2867,6 +2868,10 @@ mod tests {
         assert_eq!(leading_mark("〔同上〕"), None);
         assert_eq!(leading_mark("〔第三条の規定により読み替えて適用する場合を含む。〕"), None);
         assert_eq!(only_marks("〔号を削る。〕\n〔号を削る。〕"), vec!["〔号を削る。〕", "〔号を削る。〕"]);
+        // 縦組みの角括弧（U+FE47・U+FE48）は「［号を加える。］」と読むので、同じ印。
+        assert_eq!(leading_mark("［号を加える。］"), Some("［号を加える。］"));
+        assert_eq!(leading_mark("［項を削る。］［項を削る。］"), Some("［項を削る。］"));
+        assert_eq!(leading_mark("［同上］"), None);
     }
 
     #[test]
