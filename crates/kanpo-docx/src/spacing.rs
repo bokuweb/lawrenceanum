@@ -281,6 +281,23 @@ mod tests {
         assert!(tight.gaps("（２）（１）に規定する", true).is_empty());
     }
     #[test]
+    fn a_blank_counts_whole_characters_of_the_line_pitch() {
+        // 「総務大臣　林　　芳正」 in an 8 pt column: two em between the names.
+        let w = column(&[("総務大臣", 0., 32.), ("林", 40., 48.), ("芳正", 64., 80.)]);
+        assert_eq!(blank_width(&w, &[0, 1, 2], &w[1], &w[2]), 2);
+        assert_eq!(blank_width(&w, &[0, 1, 2], &w[0], &w[1]), 1);
+        // A gap a quarter short of three characters is three; half way
+        // between one and two (a framed quotation's edge) stays one.
+        let w = column(&[("法律第", 0., 24.), ("号）", 46., 62.)]);
+        assert_eq!(blank_width(&w, &[0, 1], &w[0], &w[1]), 3);
+        let w = column(&[("法律第", 0., 24.), ("号）", 36., 52.)]);
+        assert_eq!(blank_width(&w, &[0, 1], &w[0], &w[1]), 1);
+        // The same two em on a line spread to a 12 pt pitch is one step
+        // of its own pitch, one character.
+        let w = column(&[("均等に割る", 0., 56.), ("語", 72., 80.)]);
+        assert_eq!(blank_width(&w, &[0, 1], &w[0], &w[1]), 1);
+    }
+    #[test]
     fn letter_spaced_headings_apply_only_to_the_whole_paragraph() {
         let mut s = Spacing::default();
         s.observe(&column(&[("附", 0., 8.), ("則", 16., 24.)]), &[0, 1], true);
@@ -539,9 +556,11 @@ pub(crate) fn line_gaps(analysis: &Analysis) -> ([String; 3], Vec<LineGap>) {
                 // measured along the line the parser built, and only when
                 // more follows: two letters alone (a table heading 「合　計」
                 // spread across its cell) are not a label and its text.
-                let spaces = measured(a, b).or_else(|| {
-                    (k == 0 && ids.len() > 2 && square(a) && square(b)).then(|| line_gap(a, b)).flatten()
-                });
+                let spaces = measured(a, b)
+                    .or_else(|| {
+                        (k == 0 && ids.len() > 2 && square(a) && square(b)).then(|| line_gap(a, b)).flatten()
+                    })
+                    .map(|n| if n == 0 { 0 } else { blank_width(&page.words, ids, a, b) });
                 match spaces {
                     Some(0) => {}
                     // A blank must be empty on the page: a Word set inside
@@ -568,6 +587,61 @@ pub(crate) fn line_gaps(analysis: &Analysis) -> ([String; 3], Vec<LineGap>) {
         }
     }
     (streams, out)
+}
+
+/// How many full-width characters wide the blank between `a` and `b` is,
+/// given that `measured` already found one: the step from the start of `a`'s
+/// last glyph to the start of `b`, in the line's own glyph pitch, less the
+/// glyph itself. A line spread to fill its column (均等割り) has a pitch wider
+/// than its glyphs, so its ordinary steps never count as blanks. A gap is
+/// as many characters as it reaches to within a quarter of one: the measured
+/// blanks of the 18 workbook cases sit within 0.1 of a whole pitch, and a
+/// gap half way between (1.5 at a framed quotation's edge) stays at the
+/// lower count. The first blank keeps the half-em threshold of `measured`.
+fn blank_width(words: &[Word], ids: &[usize], a: &Word, b: &Word) -> usize {
+    let ([ax, ay, ar, ab], [bx, by, br, bb]) = (glyph_frame(a), glyph_frame(b));
+    let vertical = ((ax + ar) - (bx + br)).abs() < ((ay + ab) - (by + bb)).abs();
+    // (start, end, cross center, glyph width) along the line's axis.
+    let along = |[x0, y0, x1, y1]: [f32; 4]| {
+        if vertical {
+            (y0, y1, (x0 + x1) / 2., x1 - x0)
+        } else {
+            (x0, x1, (y0 + y1) / 2., y1 - y0)
+        }
+    };
+    let (_, a_end, _, a_em) = along([ax, ay, ar, ab]);
+    let (b_start, _, _, em) = along([bx, by, br, bb]);
+    // The line's pitch: the narrowest mean advance inside its Words of two
+    // or more glyphs, which Poppler groups only when they are set together
+    // (a Word stretched by a gap inside it, 「日から」 of a stacked date in a
+    // form heading, must not widen it). A line spread one glyph per Word
+    // (「御　名　　御　璽」) has none; its pitch is then the narrowest step
+    // from one Word to the next along the line.
+    let line = ids
+        .iter()
+        .filter_map(|&id| words.get(id).filter(|w| w.id == id && w.status == WordStatus::Used))
+        .map(|w| (along(glyph_frame(w)), compact(&w.text).chars().count()))
+        .collect::<Vec<_>>();
+    let mut steps = line
+        .iter()
+        .filter(|&&(_, n)| n >= 2)
+        .map(|&((start, end, _, e), n)| (end - start - e) / (n - 1) as f32)
+        .collect::<Vec<_>>();
+    if steps.is_empty() {
+        steps = line
+            .windows(2)
+            .filter_map(|pair| {
+                let (((_, end, center, e), _), ((start, _, next, _), _)) = (pair[0], pair[1]);
+                ((center - next).abs() <= e.min(em) * 0.3).then_some(start - (end - e))
+            })
+            .collect();
+    }
+    // Proportional digits and Latin letters step less than an em; the
+    // pitch of a line is never narrower than its glyphs.
+    let pitch = steps.into_iter().filter(|s| s.is_finite()).fold(f32::INFINITY, f32::min);
+    let pitch = if pitch.is_finite() { pitch.max(em) } else { em };
+    let k = (b_start - (a_end - a_em)) / pitch - 1.;
+    ((k + 0.25).floor() as usize).clamp(1, 4)
 }
 
 /// Whether another used Word overlaps the space between `a` and `b`.
