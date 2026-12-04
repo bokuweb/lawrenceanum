@@ -930,7 +930,9 @@ mod tests {
         assert_eq!(compact(&paragraphs[n-2]), "内閣総理大臣高市早苗");
         assert_eq!(compact(&paragraphs[n-1]), "総務大臣林芳正");
         assert_eq!(paragraphs[n-2], "内閣総理大臣　高市　早苗");
-        assert_eq!(paragraphs[n-1], "総務大臣　林　芳正");
+        // case-12 p1: 「林」 and 「芳正」 are printed two characters apart,
+        // so the two names end level with 「高市　早苗」.
+        assert_eq!(paragraphs[n-1], "総務大臣　林　　芳正");
         assert!(paragraphs[n-3].ends_with("から施行する。"));
     }
 
@@ -2343,6 +2345,11 @@ mod tests {
         let ps = text(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"));
         assert!(has(&ps, "（資産の部）"));
         assert!(!has(&ps, "（資　産"));
+        // A blank is as wide as printed, in whole characters of the line's
+        // pitch. case-06 p2 附則第一条五: the law number to be given later.
+        let ps = text(include_bytes!("../../kanpo-parser/tests/data/workbook/case-06.pdf"));
+        assert!(has(&ps, "（令和八年法律第　　　号）の施行の日の属する年の翌年"));
+        assert!(!has(&ps, "法律第　号"));
     }
 
     #[test]
@@ -2354,7 +2361,7 @@ mod tests {
             &[],
         )
         .unwrap()));
-        for name in ["総務大臣　林　芳正", "内閣総理大臣　高市　早苗"] {
+        for name in ["総務大臣　林　　芳正", "内閣総理大臣　高市　早苗"] {
             let (props, _) = ps.iter().rev().find(|(_, t)| t == name).unwrap();
             assert!(props.contains("<w:jc w:val=\"right\" />"), "{name}: {props}");
             assert!(props.contains("w:right=\"320\""), "{name}: {props}");

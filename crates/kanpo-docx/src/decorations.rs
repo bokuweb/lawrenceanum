@@ -382,9 +382,10 @@ impl Styles {
     /// Put the original in-line blanks into `line` of `field`, about to be
     /// written at the field's current position. A blank goes only between two
     /// characters of the line that are still the two source characters it was
-    /// measured between, and where no whitespace is written already: a blank
-    /// the text shows narrower than the source (「法律第　号」 for three em) is
-    /// not widened.
+    /// measured between. Where the text already has full-width spaces there,
+    /// they are kept and widened to the source width (「法律第　号」 printed
+    /// three characters wide becomes 「法律第　　　号」); any other whitespace
+    /// stays as written.
     pub fn place_gaps(&self, field: Field, line: Vec<(String, bool)>) -> Vec<(String, bool)> {
         let Some(state) = self.fields[index(field)].as_ref() else {
             return line;
@@ -402,22 +403,28 @@ impl Styles {
         // different styles (underlined only when both neighbors are).
         let mut out: Vec<(String, bool)> = Vec::new();
         let mut position = start;
-        // The previous character and its style.
+        // The previous non-whitespace character and its style, and the
+        // whitespace written since it: `Some(n)` for n full-width spaces,
+        // `None` once any other whitespace appears.
         let mut previous: Option<(char, bool)> = None;
+        let mut written = Some(0usize);
         for (text, style) in line {
             let mut own = String::new();
             for c in text.chars() {
-                if !c.is_whitespace() {
-                    if let (Some(gap), Some((before, before_style))) =
-                        (gaps.get(&(index(field), position)), previous)
+                if c.is_whitespace() {
+                    written = written.filter(|_| c == '\u{3000}').map(|n| n + 1);
+                } else {
+                    if let (Some(gap), Some((before, before_style)), Some(written)) =
+                        (gaps.get(&(index(field), position)), previous, written)
                     {
                         if before == gap.before
                             && c == gap.after
+                            && written < gap.spaces
                             && position > 0
                             && expected.get(position - 1) == Some(&gap.before)
                             && expected.get(position) == Some(&gap.after)
                         {
-                            let blank = "\u{3000}".repeat(gap.spaces);
+                            let blank = "\u{3000}".repeat(gap.spaces - written);
                             if !own.is_empty() || before_style == style {
                                 own.push_str(&blank);
                             } else {
@@ -426,9 +433,10 @@ impl Styles {
                         }
                     }
                     position += 1;
+                    previous = Some((c, style));
+                    written = Some(0);
                 }
                 own.push(c);
-                previous = Some((c, style));
             }
             out.push((own, style));
         }
