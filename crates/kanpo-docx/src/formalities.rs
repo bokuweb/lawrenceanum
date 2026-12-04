@@ -387,7 +387,16 @@ impl Plan {
         // Nominal source signatures after a sentence are also separate in the
         // closing area. A role must end at an original Word boundary. Open
         // amendment quotations cannot provide this evidence.
+        //
+        // A closing quotation without its opening one loses the count. The
+        // signatures that end the article are still certified then, unless a
+        // quotation is open at them.
+        let closing = lines
+            .iter()
+            .rposition(|l| office_end(&l.text).is_none())
+            .map_or(0, |i| i + 1);
         let mut quotes = 0i32;
+        let mut lost = false;
         let mut previous_signatures: Vec<Source> = vec![];
         for (i, l) in lines.iter().enumerate() {
             let signatures = if office_end(&l.text).is_some() {
@@ -395,7 +404,7 @@ impl Plan {
             } else { vec![] };
             let pitches = previous_signatures.iter().flat_map(|a| signatures.iter().filter_map(move |b| signature_pitch(a,b))).collect::<Vec<_>>();
             let follows = pitches.len() == 1;
-            if quotes == 0
+            if ((quotes == 0 && !lost) || (i >= closing && quotes <= 0))
                 && i > 0
                 && (lines[i - 1].text.ends_with('。') || follows)
                 && !signatures.is_empty() && signatures.iter().all(|s| s.role_boundary)
@@ -417,9 +426,8 @@ impl Plan {
                     _ => {}
                 }
             }
-            if quotes < 0 {
-                break;
-            }
+            // A closing quotation without its opening one: the count is lost.
+            lost |= quotes < 0;
         }
         plan.cuts.retain(|&n| n <= available);
         plan.spaces.retain(|&n, _| n < available);
