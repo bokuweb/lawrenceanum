@@ -231,7 +231,7 @@ fn cut(first: &[Line], cols: &Columns<'_>, r: Rect, tail: &Columns<'_>, next: Re
     let incomplete = first
         .last()
         .and_then(|l| l.text.chars().rev().find(|c| !c.is_whitespace()))
-        .is_some_and(|c| !matches!(c, '。' | '！' | '？' | '）' | '」' | '』' | '〕' | '】'));
+        .is_some_and(|c| !matches!(c, '。' | '！' | '？' | '）' | '」' | '』' | '〕' | '］' | '】'));
     incomplete
         && (last.l - r.l).abs() < cols.em * 0.75
         && r.b - last.b >= 0.

@@ -44,8 +44,8 @@ fn fields(a: &Analysis) {
                 .collect::<String>(),
         )
     };
-    assert!(field(Role::After).contains("第二条〔①〕対内直接投資等に関する政令"));
-    assert!(field(Role::Before).contains("第二条〔項を加える。〕"));
+    assert!(field(Role::After).contains("第二条［①］対内直接投資等に関する政令"));
+    assert!(field(Role::Before).contains("第二条［項を加える。］"));
 }
 #[test]
 fn original_caption_fields_retain_their_source_body() {

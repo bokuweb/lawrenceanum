@@ -2840,7 +2840,7 @@ pub(crate) fn prose_cells(cols: &[Col], g: &Grid) -> bool {
             e.1 += chars
                 .iter()
                 .enumerate()
-                .filter(|&(k, &ch)| matches!(ch, '。' | '︒') && !chars.get(k + 1).is_some_and(|n| matches!(n, '）' | ')' | '」' | '〕' | '︶' | '﹂' | '︼')))
+                .filter(|&(k, &ch)| matches!(ch, '。' | '︒') && !chars.get(k + 1).is_some_and(|n| matches!(n, '）' | ')' | '」' | '〕' | '］' | '︶' | '﹂' | '︼' | '﹈')))
                 .count();
         }
     }
@@ -3560,7 +3560,7 @@ fn rejoin_honoree_names(tiers: &mut [Vec<Col>]) {
         let t = t.trim_end_matches("（各通）");
         t.ends_with("に叙する") || t.ends_with("を授ける")
     };
-    let name = |t: &str| (1..=6).contains(&t.chars().count()) && t.chars().all(|c| !c.is_ascii() && !"、。，．・（）()「」〔〕〇○◎－―〃".contains(c) && !c.is_numeric());
+    let name = |t: &str| (1..=6).contains(&t.chars().count()) && t.chars().all(|c| !c.is_ascii() && !"、。，．・（）()「」〔〕［］〇○◎－―〃".contains(c) && !c.is_numeric());
     for i in 1..tiers.len() {
         let (above, below) = (&tiers[i - 1], &tiers[i]);
         if below.len() < 2 || !below.iter().all(|c| name(&c.text) && c.y1 - c.y >= (c.x1 - c.x) * 0.9) || !above.iter().any(|c| honor(&c.text)) {
@@ -5509,7 +5509,7 @@ fn cell_slot(row: &[Cell], c: &Cell, em: f32) -> Option<usize> {
 
 /// 表のセル内で新しい小項目を始める頭か。
 pub(crate) fn starts_item(text: &str) -> bool {
-    const MARKS: &[&str] = &["（略）", "（新設）", "（削る）", "〔略〕", "〔同上〕"];
+    const MARKS: &[&str] = &["（略）", "（新設）", "（削る）", "〔略〕", "〔同上〕", "［略］", "［同上］"];
     if MARKS.iter().any(|m| text.starts_with(m)) {
         return true;
     }
@@ -5664,8 +5664,8 @@ fn page_lines_with(cols: Vec<Col>, vrules: &[(f32, f32, f32)], hrules: &[(f32, f
             // 続けて組まれていた）。
             // 括弧の字の前後（罫線で描いた「　」の線）は空けない。
             let ruled = !text.is_empty()
-                && !text.ends_with(['「', '（', '『', '〔'])
-                && !c.text.starts_with(['」', '）', '』', '〕'])
+                && !text.ends_with(['「', '（', '『', '〔', '［'])
+                && !c.text.starts_with(['」', '）', '』', '〕', '］'])
                 && hrules.iter().any(|&(y, x0, x1)| y > prev_end - 0.5 && y < c.y + 0.5 && x0 <= c.x + 1.0 && x1 >= c.x1 - 1.0);
             // 数と数が 0.75 字分以上空いて続くなら別の値（縦組みの表の幅員「…二七・一三」と延長「〇・〇三四」）。
             let numeral = |ch: char| ch.is_ascii_digit() || "〇一二三四五六七八九十・．".contains(ch);
@@ -6179,6 +6179,13 @@ fn split_off_horizontal_blocks(cols: Vec<Col>, vrules: &[(f32, f32, f32)], hrule
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn square_bracket_omission_marks_start_items_like_tortoise_shells() {
+        for t in ["〔略〕", "［略］", "〔同上〕", "［同上］"] {
+            assert!(super::starts_item(t), "{t}");
+        }
+    }
 
     #[test]
     fn a_sideways_column_tail_cut_at_the_tier_bottom_returns_to_its_column() {

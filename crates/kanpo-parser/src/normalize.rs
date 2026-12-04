@@ -533,8 +533,9 @@ pub(crate) fn normalize_char(c: char) -> char {
         '\u{FE42}' => '」',
         '\u{FE43}' => '『',
         '\u{FE44}' => '』',
-        '\u{FE47}' => '〔',
-        '\u{FE48}' => '〕',
+        // 縦書きの角括弧（Adobe-Japan1 の縦組み用 CID）。原本は「［略］」と組む。亀甲は U+FE39・U+FE3A。
+        '\u{FE47}' => '［',
+        '\u{FE48}' => '］',
         other => identity_cid(other).map_or(other, cid_char),
     }
 }
@@ -592,6 +593,14 @@ pub(crate) fn is_margin_noise(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_brackets_keep_their_printed_shape() {
+        // 縦組みの角括弧は角括弧（「［略］」）、縦組みの亀甲は亀甲（「〔略〕」）のまま。
+        assert_eq!(word_text("﹇略﹈"), "［略］");
+        assert_eq!(word_text("︹略︺"), "〔略〕");
+        assert_eq!(word_text("〔略〕"), "〔略〕");
+    }
 
     #[test]
     fn maps_variant_glyphs_checked_against_the_originals() {

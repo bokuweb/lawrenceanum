@@ -283,8 +283,8 @@ fn original_new_article_marks_stay_in_their_before_field_on_continuation_pages()
             .flat_map(|r| &r.lines)
             .map(|l| l.text.as_str())
             .collect();
-        assert!(!after.contains("〔条を加える。〕"));
-        assert!(before.iter().all(|s| *s == "〔条を加える。〕"));
+        assert!(!after.contains("［条を加える。］"));
+        assert!(before.iter().all(|s| *s == "［条を加える。］"));
         assert!(!before.is_empty());
     }
 }

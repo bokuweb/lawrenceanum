@@ -158,13 +158,14 @@ fn bracket_tail(first: &[Line], tail: &[Line]) -> bool {
     fn feed(ls: &[Line], stack: &mut Vec<char>) -> bool {
         for c in ls.iter().flat_map(|l| l.text.chars()) {
             match c {
-                '（' | '「' | '『' | '【' | '〔' => stack.push(c),
-                '）' | '」' | '』' | '】' | '〕' => {
+                '（' | '「' | '『' | '【' | '〔' | '［' => stack.push(c),
+                '）' | '」' | '』' | '】' | '〕' | '］' => {
                     let want = match c {
                         '）' => '（',
                         '」' => '「',
                         '』' => '『',
                         '】' => '【',
+                        '］' => '［',
                         _ => '〔',
                     };
                     if stack.pop() != Some(want) {

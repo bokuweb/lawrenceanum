@@ -119,7 +119,7 @@ pub(crate) fn split_typeset_notice_titles(
         }) {
             Some((_, t)) if t == "官庁報告" => true,
             Some((j, t)) if crate::segment::is_report_field(&t) => {
-                label(j, &|t| matches!(t, "官庁報告" | "〔官庁報告〕")).is_none_or(|(_, t)| t == "官庁報告")
+                label(j, &|t| matches!(t, "官庁報告" | "〔官庁報告〕" | "［官庁報告］")).is_none_or(|(_, t)| t == "官庁報告")
             }
             // Without any section or field label above (an item's pages starting inside the
             // section), the next label below shows it: a field of 官庁報告, or 諸事項, the
