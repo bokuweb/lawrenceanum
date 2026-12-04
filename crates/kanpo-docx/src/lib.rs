@@ -21,6 +21,7 @@ pub mod images;
 mod layout;
 mod pictures;
 mod comparison_geometry;
+mod comparison_rules;
 pub(crate) mod painted;
 mod paragraph_gaps;
 mod spacing;

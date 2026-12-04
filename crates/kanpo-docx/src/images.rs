@@ -89,6 +89,27 @@ pub fn page_images(pdf: &[u8]) -> Result<Vec<PageImage>> {
     Ok(out)
 }
 
+/// Where the page's images with ink lie, as display boxes (pt, top-left
+/// origin); `None` when an image cannot be decoded. Inkless page backgrounds
+/// are left out, as in [`page_images`].
+pub(crate) fn inked_boxes(sources: &kanpo_pdf::XObjectPageSources) -> Option<Vec<[f64; 4]>> {
+    let device = device_matrix(sources.page().rotate, sources.crop_box());
+    let mut out = vec![];
+    for draw in sources.images() {
+        let image = decode(draw.declared_dictionary(), draw.encoded_bytes(), draw.pixel_width, draw.pixel_height).ok()?;
+        if ink(&image) < MIN_INK {
+            continue;
+        }
+        let m = concat(draw.image_to_user, device);
+        let corners = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]].map(|[u, v]| [m[0] * u + m[2] * v + m[4], m[1] * u + m[3] * v + m[5]]);
+        let (xs, ys) = (corners.map(|c| c[0]), corners.map(|c| c[1]));
+        let min = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
+        let max = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        out.push([min(xs), min(ys), max(xs), max(ys)]);
+    }
+    Some(out)
+}
+
 /// 利用者空間から表示したページ（左上原点、y は下向き）への変換。kanpo-pdf のページ座標と同じ。
 fn device_matrix(rotate: i32, crop: [f64; 4]) -> [f64; 6] {
     let [x0, y0, x1, y1] = crop;

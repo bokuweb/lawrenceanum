@@ -206,6 +206,10 @@ impl Styles {
             self.base_font as usize
         }
     }
+    /// What each source page paints, indexed by page.
+    pub fn paint(&self) -> &[Option<Vec<[f64; 4]>>] {
+        self.borders.paint()
+    }
     pub fn table_borders(
         &self,
         t: &kanpo_parser::model::NestedTable,
