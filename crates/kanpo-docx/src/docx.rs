@@ -1341,6 +1341,58 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_lines_shaped_like_labels_continue_and_short_lines_end_paragraphs() {
+        // 二次確認（添付一覧 No.1・2・3・5・11・13・15）: 前の行が列末まで組まれ、次の行が段落の
+        // 続きの字下げにあるのに、次の行が条・号の名前やカナ・括弧で始まるために段落が分かれて
+        // いた。原本は条・号の名前の後に空きを置くので、空きの無い行は折り返し。逆に、列末より
+        // 手前で終わる行（「（略）」・題名・「（新設）」）の後は、新旧の欄でも段落を分ける。
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let paragraphs = |pdf: &[u8]| {
+            xml(&crate::convert(pdf, &[]).unwrap())
+                .split("</w:p>")
+                .map(|p| {
+                    compact(
+                        &p.split("<w:t xml:space=\"preserve\">")
+                            .skip(1)
+                            .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                            .collect::<String>(),
+                    )
+                })
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let has = |ps: &[String], s: &str| ps.iter().any(|p| p.contains(s));
+        let starts = |ps: &[String], s: &str| ps.iter().any(|p| p.starts_with(s));
+        let no1 = paragraphs(include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf"));
+        // 開いた丸括弧の中で、見出しが同じ字下げに折り返す。
+        assert!(has(&no1, "の設置についての特例の対象となる一般廃棄物）"));
+        let no2 = paragraphs(include_bytes!("../../kanpo-parser/tests/data/workbook/case-02.pdf"));
+        // 新旧の欄の後段（欄の段落はどれも名前か印で始まる）。
+        assert!(has(&no2, "述べることができる。この場合において、鑑定人は"));
+        let no3 = paragraphs(include_bytes!("../../kanpo-parser/tests/data/workbook/case-03.pdf"));
+        assert!(has(&no3, "の三分の二（中小企業事業主にあつては、五分の四）の額"));
+        assert!(has(&no3, "において、第百二条の三第一項第二号イに規定する"));
+        let no5 = paragraphs(include_bytes!("../../kanpo-parser/tests/data/workbook/case-05.pdf"));
+        assert!(has(&no5, "第十八条の七、第二十三条、第三十九条第一項、"));
+        assert!(has(&no5, "震災特例法第十七条の二第三項の規定とする。"));
+        assert!(has(&no5, "（以下「旧法」という。）第十条の規定に基づく"));
+        assert!(!starts(&no5, "二第三項の規定とする。"));
+        // 末尾の連署は元の行ごとの段落（閉じ括弧だけの引用で数えが崩れた後でも）。
+        let no13 = paragraphs(include_bytes!("../../kanpo-parser/tests/data/workbook/case-13.pdf"));
+        assert!(no13.iter().any(|p| p == "財務大臣片山さつき"));
+        assert!(no13.iter().any(|p| p == "内閣総理大臣高市早苗"));
+        let no11 = paragraphs(include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf"));
+        // 語の途中（「隣接チャネ」＋「ル漏えい」）と、横組みの「MHz」で行間の広がった注の続き。
+        assert!(has(&no11, "隣接チャネル漏えい電力の許容値は"));
+        assert!(has(&no11, "人工衛星局のチャネル間隔と同じ"));
+        let no15 = paragraphs(include_bytes!("../../kanpo-parser/tests/data/workbook/case-15.pdf"));
+        assert!(no15.iter().any(|p| p == "第七条の三十九（略）"));
+        assert!(starts(&no15, "②前項の場合において、"));
+        assert!(no15.iter().any(|p| p == "第十二条（新設）"));
+        assert!(starts(&no15, "基金は、毎月の事業状況につき"));
+    }
+
+    #[test]
     fn separate_paragraphs_at_the_continuation_indent_stay_apart() {
         // 前の段落の終わりと次の段落の始まり。原本では次の段落が前の段落の続きの
         // 字下げに組まれているが、括弧の外の「。」で終わる段落の後や、列末まで

@@ -57,6 +57,107 @@ pub(crate) fn head_geometry(
     (1..=boxes.len()).rev().find_map(|n| flow(&boxes[..n]))
 }
 
+/// Where a line starts and where it ends, when its leading and trailing words
+/// share one flow (a vertical line with a sideways 「MHz」 in the middle), and
+/// how wide it is set across.
+pub(crate) fn span_geometry(
+    page: &PageTrace,
+    line: &Line,
+    counts: &BTreeMap<usize, usize>,
+) -> Option<Geometry> {
+    let boxes = line_boxes(page, line, counts)?;
+    if let Some(g) = flow(&boxes) {
+        return Some(g);
+    }
+    let head = (1..=boxes.len()).rev().find_map(|n| flow(&boxes[..n]))?;
+    let tail = (0..boxes.len()).find_map(|n| flow(&boxes[n..]))?;
+    let axis = head.axis;
+    let cross = 1 - axis;
+    let center = |g: &Geometry| (g.bounds[cross] + g.bounds[cross + 2]) / 2.;
+    let em = head.em.min(tail.em);
+    (tail.axis == axis
+        && head.em <= 1.2 * tail.em
+        && tail.em <= 1.2 * head.em
+        && (center(&head) - center(&tail)).abs() <= 0.25 * em
+        && tail.bounds[axis] >= head.bounds[axis + 2] - 0.25 * em)
+        .then(|| {
+            // Across the line, the sideways words between widen it.
+            let mut bounds = head.bounds;
+            bounds[axis + 2] = tail.bounds[axis + 2];
+            for b in &boxes {
+                bounds[cross] = bounds[cross].min(b[cross]);
+                bounds[cross + 2] = bounds[cross + 2].max(b[cross + 2]);
+            }
+            Geometry { bounds, em, axis }
+        })
+}
+
+/// How much of a line must fit on the line before it if that line had room
+/// for it: a run of half-width letters only as a whole (a line cannot end
+/// before 「Individuals#2006」), full-width text one em at a time.
+pub(crate) fn lead_extent(
+    page: &PageTrace,
+    line: &Line,
+    counts: &BTreeMap<usize, usize>,
+) -> Option<f32> {
+    let boxes = line_boxes(page, line, counts)?;
+    let head = (1..=boxes.len()).rev().find_map(|n| flow(&boxes[..n]))?;
+    let extent = boxes[0][head.axis + 2] - boxes[0][head.axis];
+    let chars = compact(&page.words[line.words[0]].text)
+        .chars()
+        .count()
+        .max(1);
+    Some(if extent / chars as f32 >= 0.75 * head.em {
+        head.em
+    } else {
+        extent
+    })
+}
+
+/// The first space in a line: the space after a provision label
+/// (「一　当該…」「第十条　…」).
+#[derive(Clone, Copy)]
+pub(crate) struct LineGap {
+    /// Scalars before it.
+    pub(crate) at: usize,
+    /// Where the label before it ends, when the original leaves the space
+    /// between two Words rather than spelling it.
+    pub(crate) label_end: Option<f32>,
+}
+
+/// The first gap of at least half an em that the original leaves between two
+/// Words in the leading flow of a line, or the first space the line spells.
+pub(crate) fn first_gap(
+    page: &PageTrace,
+    line: &Line,
+    counts: &BTreeMap<usize, usize>,
+) -> Option<LineGap> {
+    let boxes = line_boxes(page, line, counts)?;
+    let (n, head) = (1..=boxes.len())
+        .rev()
+        .find_map(|n| flow(&boxes[..n]).map(|g| (n, g)))?;
+    let axis = head.axis;
+    let spelled = {
+        let t = line.text.trim_start();
+        t.find(char::is_whitespace).map(|b| LineGap {
+            at: t[..b].chars().count(),
+            label_end: None,
+        })
+    };
+    let mut seen = 0;
+    let measured = boxes[..n].windows(2).enumerate().find_map(|(k, w)| {
+        seen += compact(&page.words[line.words[k]].text).chars().count();
+        (w[1][axis] - w[0][axis + 2] >= 0.5 * head.em).then_some(LineGap {
+            at: seen,
+            label_end: Some(w[0][axis + 2]),
+        })
+    });
+    match (spelled, measured) {
+        (Some(a), Some(b)) => Some(if a.at < b.at { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
 fn flow(boxes: &[[f32; 4]]) -> Option<Geometry> {
     let mut choices = vec![];
     for axis in [0, 1] {

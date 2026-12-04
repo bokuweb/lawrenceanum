@@ -17,7 +17,9 @@
 //! Both are corrected here from the original lines, bound to the document by
 //! complete field positions (the same contract as `paragraph_gaps`). Nothing
 //! is decided by spelling a particular law or provision.
-use crate::paragraph_gaps::{compact, geometry, head_geometry, Geometry};
+use crate::paragraph_gaps::{
+    compact, first_gap, geometry, head_geometry, lead_extent, span_geometry, Geometry, LineGap,
+};
 use kanpo_parser::{
     media::{Block, Document, Field, Inline, Row},
     trace::{Role, WordStatus},
@@ -36,6 +38,13 @@ struct Source {
     geometry: Option<Geometry>,
     /// Where the line starts, when only its leading words share one flow.
     head: Option<Geometry>,
+    /// Where the line starts and ends, when its leading and trailing words
+    /// share one flow.
+    span: Option<Geometry>,
+    /// The first space the original sets in the line.
+    gap: Option<LineGap>,
+    /// How far its first Word runs along the line.
+    lead: Option<f32>,
 }
 
 fn cross_center(g: &Geometry) -> f32 {
@@ -208,69 +217,156 @@ struct Paragraph<'a> {
     /// Its earliest continuation line in this region (the line after `first`,
     /// or the region's first line of a paragraph begun earlier).
     rest: Option<&'a Geometry>,
+    /// Whether `first` begins with a label (「一　…」「・…」).
+    labelled: bool,
+    /// Where the label of `first` ends, before its space (「注１」).
+    hang: Option<f32>,
     /// The innermost bracket still open at the end of line `a`.
     open: Option<char>,
 }
 
+/// Next line of the same flow, where a sideways run (「MHz」) widens a line
+/// and the original sets the lines around it further apart: at most one em
+/// of space between the two lines.
+fn adjacent_across(a: &Geometry, b: &Geometry) -> bool {
+    if adjacent(a, b) {
+        return true;
+    }
+    let cross = 1 - a.axis;
+    let em = a.em.min(b.em);
+    let wide = |g: &Geometry| g.bounds[cross + 2] - g.bounds[cross] > 1.2 * g.em;
+    // Vertical lines run right to left, horizontal ones top to bottom.
+    let space = if a.axis == 1 {
+        a.bounds[cross] - b.bounds[cross + 2]
+    } else {
+        b.bounds[cross] - a.bounds[cross + 2]
+    };
+    similar(a, b) && (wide(a) || wide(b)) && (-0.25 * em..=em).contains(&space)
+}
+
+/// Whether the original ends a paragraph at line `a` although the parser runs
+/// it on into the next line `b` of a comparison field: `a` stops at least two
+/// ems short of the column end, which no wrapped line does (「（略）」 before
+/// 「②　前項の場合…」, a heading before its article), and `b` is the next
+/// line, or the one after an empty line. Where cells of a table
+/// share the field's columns (two lines on one column), the column end of
+/// the field says nothing about a cell's.
+fn ends_paragraph(a: &Geometry, b: &Geometry, region: &[&Geometry]) -> bool {
+    let em = a.em.min(b.em);
+    let lanes = |g: &Geometry| {
+        region.iter().any(|o| {
+            o.axis == g.axis
+                && (cross_center(o) - cross_center(g)).abs() <= 0.25 * em
+                && (o.bounds[g.axis + 2] <= g.bounds[g.axis]
+                    || g.bounds[g.axis + 2] <= o.bounds[g.axis])
+        })
+    };
+    // The next line, or the one after an empty line.
+    let pitch = if a.axis == 1 {
+        cross_center(a) - cross_center(b)
+    } else {
+        cross_center(b) - cross_center(a)
+    };
+    similar(a, b)
+        && (adjacent_across(a, b) || (0.8 * em..=4. * em).contains(&pitch))
+        && !lanes(a)
+        && !lanes(b)
+        && column_end(a, region).is_some_and(|end| end - a.bounds[a.axis + 2] >= 2. * em)
+}
+
+/// A line that begins like a provision label or a heading.
+fn shaped(text: &str) -> bool {
+    let text = text.trim_start();
+    marker_level(text).is_some()
+        || text.chars().next().is_some_and(|c| {
+            "（(〔［【・".contains(c) || ('①'..='⒇').contains(&c) || ('⒜'..='⒵').contains(&c)
+        })
+}
+
+/// The furthest end of the lines set like `a` in its region: the column end.
+fn column_end(a: &Geometry, region: &[&Geometry]) -> Option<f32> {
+    region
+        .iter()
+        .filter(|g| similar(g, a))
+        .map(|g| g.bounds[a.axis + 2])
+        .reduce(f32::max)
+}
+
+/// Whether `g` runs to the column end. Punctuation hung below the column end
+/// reaches half an em further.
+fn full(g: &Geometry, end: f32, em: f32) -> bool {
+    end - g.bounds[g.axis + 2] <= 0.75 * em
+}
+
+/// The most scalars a provision label takes before its space
+/// (「第四十九条の二十三の七」).
+const LABEL: usize = 12;
+
 /// Whether original line `b` continues the wrapped line `a` although the
-/// parser started a paragraph at it, judged against the Word paragraph `a`
-/// is in (unlike [`continues`], which sees only the two lines).
+/// parser started a paragraph at it, judged against the paragraph `a` is in
+/// (unlike [`continues`], which sees only the two lines).
 ///
 /// `a` must run to the end of the column and `b` must sit on the next line at
 /// the continuation indent of `a`'s paragraph: the indent of a continuation
 /// line already seen, or one em off a first line (deeper after a label,
-/// shallower after an indented 改正文). The paragraph's first line must run
-/// to the column end as well: one that stops short (a title, a name or a
-/// contents entry the parser glued onto what follows) did not wrap, so the
-/// line after it says nothing about a continuation indent. A provision never
-/// starts there, except that an item or subdivision label (「イ　…」 under
-/// 「一　…次に掲げるもの」, 「②」, 「・」) is set at its parent's
-/// continuation indent; so a line that begins with
-/// something shaped like a provision label or a heading only continues inside
-/// an open bracket, which no provision starts in; after a full stop, only in
-/// an open parenthesis (「（…を除く。（２）において同じ。）」), as an
-/// amendment may quote a lone 「 and leave a quotation open. A full stop
-/// outside brackets keeps the break: a second sentence (「ただし、…」) and the
-/// next paragraph of a notice (「なお、…」, a date) sit at the same indent, and
-/// merging two paragraphs is worse than keeping a wrapped line apart.
+/// shallower after an indented 改正文). Where the first line and the
+/// continuation share one indent, a new paragraph could start there too, so
+/// only an open parenthesis, which no provision starts in, carries the line
+/// on (a wrapped caption 「（…の対象となる」「一般廃棄物）」).
+///
+/// A provision never starts at the continuation indent, except that an item
+/// or subdivision label (「イ　…」 under 「一　…次に掲げるもの」, 「②」,
+/// 「・」) is set at its parent's. The original sets a space after such a
+/// label (`b_gap`), so a line shaped like one continues only when its head
+/// has no space (「二第三項の規定とする。」「ル漏えい電力の…」), or inside an
+/// open bracket. After a full stop a line shaped like a label continues only
+/// in an open parenthesis (「（…を除く。（２）において同じ。）」), as an
+/// amendment may quote a lone 「 and leave a quotation open. Any other line
+/// after a full stop outside brackets continues only in a comparison field
+/// (`provisions`), where every paragraph begins with a label or a mark, so a
+/// second sentence (「この場合において、…」) is all that sits there. In body
+/// text the break stays: the last line of an inserted article and the next
+/// 改正文 sit at the same indent, and merging two paragraphs is worse than
+/// keeping a wrapped line apart.
 fn continues_wrap(
     a: &Geometry,
     a_text: &str,
     b: &Geometry,
     b_text: &str,
+    b_gap: Option<usize>,
+    provisions: bool,
     paragraph: &Paragraph,
     region: &[&Geometry],
 ) -> bool {
-    if !adjacent(a, b) {
+    if !adjacent_across(a, b) {
         return false;
     }
     let axis = a.axis;
     let em = a.em.min(b.em);
-    let Some(end) = region
-        .iter()
-        .filter(|g| similar(g, a))
-        .map(|g| g.bounds[axis + 2])
-        .reduce(f32::max)
-    else {
+    let Some(end) = column_end(a, region) else {
         return false;
     };
-    // Punctuation hung below the column end reaches half an em further.
-    let full = |g: &Geometry| end - g.bounds[axis + 2] <= 0.75 * em;
+    let full = |g: &Geometry| full(g, end, em);
     if !full(a) {
         return false;
     }
+    let parenthesis = paragraph.open == Some('（');
     let at = |g: &Geometry, start: f32| (g.bounds[axis] - start).abs() <= 0.25 * em;
     let indent = match (paragraph.first, paragraph.rest) {
-        // The continuation indent differs from the first line's, or a new
-        // paragraph could start at it.
         (Some(first), Some(rest)) => {
             full(first)
-                && (first.bounds[axis] - rest.bounds[axis]).abs() >= 0.75 * em
+                && ((first.bounds[axis] - rest.bounds[axis]).abs() >= 0.75 * em || parenthesis)
                 && at(b, rest.bounds[axis])
         }
         (Some(first), None) => {
-            let d = (b.bounds[axis] - first.bounds[axis]).abs();
-            (d - first.em).abs() <= 0.25 * em
+            // One em out of an indented first line, or one em in under a
+            // label; an unlabelled line one em in is the next entry of a
+            // block set in steps (an address, then 「（甲）株式会社…」).
+            let d = b.bounds[axis] - first.bounds[axis];
+            (d + first.em).abs() <= 0.25 * em
+                || paragraph.labelled && (d - first.em).abs() <= 0.25 * em
+                || parenthesis && d.abs() <= 0.25 * em
+                || paragraph.hang.is_some_and(|hang| at(b, hang))
         }
         (None, Some(rest)) => at(b, rest.bounds[axis]),
         (None, None) => false,
@@ -279,16 +375,13 @@ fn continues_wrap(
         return false;
     }
     let text = b_text.trim_start();
-    let first = text.chars().next();
-    let labelled = marker_level(text).is_some()
-        || first.is_some_and(|c| {
-            "（(〔［【・".contains(c) || ('①'..='⒇').contains(&c) || ('⒜'..='⒵').contains(&c)
-        });
+    let shaped = shaped(text);
+    let label = shaped && (b_gap.is_some_and(|n| n <= LABEL) || lone_mark(text));
     let stop = a_text.trim_end().ends_with('。');
-    if labelled && (paragraph.open.is_none() || stop && paragraph.open != Some('（')) {
-        return false;
+    match paragraph.open {
+        Some(open) => !(shaped && stop && open != '（'),
+        None => !label && !(stop && (shaped || !provisions)),
     }
-    paragraph.open.is_some() || !stop
 }
 
 /// Field positions where a paragraph starts at a block, row, table or image
@@ -366,42 +459,102 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
         by_region.entry((s.page, s.region)).or_default().push(i);
     }
     let mut joins = BTreeSet::new();
+    let mut cuts = BTreeSet::new();
     for ids in by_region.values() {
         let region = ids
             .iter()
-            .filter_map(|&i| src[i].geometry.as_ref())
+            .filter_map(|&i| src[i].span.as_ref())
             .collect::<Vec<_>>();
         for (k, w) in ids.windows(2).enumerate() {
             let (a, b) = (&src[w[0]], &src[w[1]]);
-            let (Some(ga), Some(gb)) = (&a.geometry, &b.geometry) else {
+            let (Some(ga), Some(gb)) = (&a.span, &b.span) else {
                 continue;
             };
-            if !starts.contains(&b.pos) || fixed.contains(&b.pos) {
+            if fixed.contains(&b.pos) {
+                continue;
+            }
+            if !starts.contains(&b.pos) {
+                if field != Field::Paragraph && ends_paragraph(ga, gb, &region) {
+                    let start = starts.range(..=a.pos).next_back().copied().unwrap_or(0);
+                    let next = starts.range(b.pos..).next().copied().unwrap_or(usize::MAX);
+                    let axis = ga.axis;
+                    let room = column_end(ga, &region).unwrap_or(ga.bounds[axis + 2])
+                        - ga.bounds[axis + 2];
+                    // The paragraph the parser made runs a line of its own to
+                    // the column end, and the next line's first Word would
+                    // have fitted after `a`: nothing forced `a` to stop short.
+                    let wide = ids.iter().map(|&i| &src[i]).any(|s| {
+                        s.pos != a.pos
+                            && (start..next).contains(&s.pos)
+                            && s.span.is_some_and(|g| {
+                                g.bounds[axis + 2] - ga.bounds[axis + 2] >= 2. * ga.em
+                            })
+                    });
+                    let fits = b.lead.is_some_and(|lead| lead + ga.em <= room);
+                    if wide
+                        && fits
+                        && open_bracket(&stream[start..b.pos].iter().collect::<String>()).is_none()
+                    {
+                        cuts.insert(b.pos);
+                    }
+                }
                 continue;
             }
             let Some(&start) = starts.range(..=a.pos).next_back() else {
                 continue;
             };
-            // The paragraph's lines in this region up to `a`, all bound.
-            let lines = ids[..=k]
-                .iter()
-                .map(|&i| &src[i])
-                .filter(|s| s.pos >= start)
-                .collect::<Vec<_>>();
-            let Some(geometries) = lines
-                .iter()
-                .map(|s| s.geometry.as_ref())
-                .collect::<Option<Vec<_>>>()
-            else {
+            let Some(end) = column_end(ga, &region) else {
                 continue;
             };
-            let begins = lines.first().is_some_and(|s| s.pos == start);
+            // The paragraph's lines in this region up to `a`, as the original
+            // sets them: from its first line, or from the line after one that
+            // stops short of the column end (the original ended a paragraph
+            // there, which the parser ran on into the next), or from the
+            // line after one not bound to the original.
+            let mut from = k;
+            let mut begins = a.pos == start;
+            while !begins && from > 0 {
+                let s = &src[ids[from - 1]];
+                let Some(g) = &s.span else { break };
+                if !full(g, end, g.em.min(ga.em)) {
+                    begins = true;
+                    break;
+                }
+                from -= 1;
+                begins = s.pos == start;
+            }
+            let lines = ids[from..=k]
+                .iter()
+                .filter_map(|&i| src[i].span.as_ref())
+                .collect::<Vec<_>>();
+            // The continuation lines seen agree on one indent; a block of
+            // names and addresses set in steps (「（甲）株式会社…」 under an
+            // address) has none.
+            let axis = ga.axis;
+            if lines[usize::from(begins)..]
+                .windows(2)
+                .any(|w| (w[0].bounds[axis] - w[1].bounds[axis]).abs() > 0.25 * ga.em)
+            {
+                continue;
+            }
             let paragraph = Paragraph {
-                first: begins.then(|| geometries[0]),
-                rest: geometries.get(usize::from(begins)).copied(),
+                first: begins.then(|| lines[0]),
+                rest: lines.get(usize::from(begins)).copied(),
+                labelled: begins
+                    && (src[ids[from]].gap.is_some_and(|g| g.at <= LABEL)
+                        || shaped(&src[ids[from]].text)),
+                hang: begins
+                    .then(|| src[ids[from]].gap)
+                    .flatten()
+                    .filter(|g| g.at <= LABEL)
+                    .and_then(|g| g.label_end),
                 open: open_bracket(&stream[start..b.pos].iter().collect::<String>()),
             };
-            if continues_wrap(ga, &a.text, gb, &b.text, &paragraph, &region) {
+            let provisions = field != Field::Paragraph;
+            let gap = b.gap.map(|g| g.at);
+            if continues_wrap(
+                ga, &a.text, gb, &b.text, gap, provisions, &paragraph, &region,
+            ) {
                 // The joined line no longer starts a paragraph: a later
                 // wrap measures against the paragraph's real first line.
                 joins.insert(b.pos);
@@ -409,19 +562,24 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
             }
         }
     }
-    if joins.is_empty() {
+    if joins.is_empty() && cuts.is_empty() {
         return;
     }
     let mut cursor = 0;
+    let rebreak = |runs: &mut Vec<Inline>, cursor: &mut usize| {
+        let mut at = *cursor;
+        join(runs, &joins, cursor);
+        cut(runs, &cuts, &mut at);
+    };
     for doc in documents.iter_mut() {
         for block in &mut doc.blocks {
             match block {
                 Block::Paragraph { runs } if field == Field::Paragraph => {
-                    join(runs, &joins, &mut cursor)
+                    rebreak(runs, &mut cursor)
                 }
                 Block::Shinkyu { rows, .. } if field != Field::Paragraph => {
                     for row in rows {
-                        join(side(row, field), &joins, &mut cursor);
+                        rebreak(side(row, field), &mut cursor);
                         let table = if field == Field::After {
                             &row.after_table
                         } else {
@@ -477,6 +635,9 @@ fn sources(analysis: &Analysis, field: Field) -> Option<(Vec<Source>, String)> {
                         text: line.text.clone(),
                         geometry: geometry(page, line, &counts),
                         head: head_geometry(page, line, &counts),
+                        span: span_geometry(page, line, &counts),
+                        gap: first_gap(page, line, &counts),
+                        lead: lead_extent(page, line, &counts),
                     });
                 } else {
                     // A table or an unbound line still occupies the stream;
@@ -488,6 +649,9 @@ fn sources(analysis: &Analysis, field: Field) -> Option<(Vec<Source>, String)> {
                         text: line.text.clone(),
                         geometry: None,
                         head: None,
+                        span: None,
+                        gap: None,
+                        lead: None,
                     });
                 }
                 pos += text.chars().count();
@@ -576,6 +740,40 @@ fn join(runs: &mut [Inline], joins: &BTreeSet<usize>, cursor: &mut usize) {
     for (k, b) in remove.into_iter().rev() {
         if let Inline::Text { text, .. } = &mut runs[k] {
             text.remove(b);
+        }
+    }
+}
+
+/// Start a paragraph right before each scalar position in `cuts` that does not
+/// start one.
+fn cut(runs: &mut [Inline], cuts: &BTreeSet<usize>, cursor: &mut usize) {
+    let mut at: Vec<(usize, usize)> = Vec::new();
+    let mut open = false;
+    for (k, run) in runs.iter().enumerate() {
+        match run {
+            Inline::Text { text, .. } => {
+                for (b, c) in text.char_indices() {
+                    if c == '\n' {
+                        open = false;
+                    } else if !c.is_whitespace() {
+                        if open && cuts.contains(cursor) {
+                            at.push((k, b));
+                        }
+                        open = true;
+                        *cursor += 1;
+                    }
+                }
+            }
+            Inline::Table { table } => {
+                open = false;
+                *cursor += table_len(table);
+            }
+            Inline::Image { .. } => open = false,
+        }
+    }
+    for (k, b) in at.into_iter().rev() {
+        if let Inline::Text { text, .. } = &mut runs[k] {
+            text.insert(b, '\n');
         }
     }
 }
@@ -1162,6 +1360,8 @@ mod tests {
         let para = |open: Option<char>| Paragraph {
             first: Some(&first),
             rest: Some(&rest),
+            labelled: false,
+            hang: None,
             open,
         };
         // 改正文: first line one em in, continuing at the top.
@@ -1170,6 +1370,8 @@ mod tests {
             "土砂災害特",
             &next(0.),
             "別警戒区域又は",
+            None,
+            false,
             &para(Some('（')),
             &region
         ));
@@ -1178,6 +1380,8 @@ mod tests {
             "一月とする。",
             &next(0.),
             "次項及び第三項において同じ。）",
+            None,
+            false,
             &para(Some('（')),
             &region
         ));
@@ -1188,6 +1392,8 @@ mod tests {
             "合計額とする。",
             &next(0.),
             "この場合において、",
+            None,
+            false,
             &para(None),
             &region
         ));
@@ -1197,6 +1403,8 @@ mod tests {
             "第百六十三条の",
             &next(0.),
             "二（マンション除却事業の実施）に",
+            None,
+            false,
             &para(Some('「')),
             &region
         ));
@@ -1205,6 +1413,8 @@ mod tests {
             "次に掲げるもの",
             &next(0.),
             "イ　銀行業",
+            Some(1),
+            false,
             &para(None),
             &region
         ));
@@ -1213,6 +1423,8 @@ mod tests {
             "次の一項を加える。",
             &next(0.),
             "14第九項",
+            None,
+            false,
             &para(None),
             &region
         ));
@@ -1223,6 +1435,8 @@ mod tests {
             "次の一項を加える。",
             &next(0.),
             "14第九項",
+            None,
+            false,
             &para(Some('「')),
             &region
         ));
@@ -1231,6 +1445,8 @@ mod tests {
             "貸付債権を除く。",
             &next(0.),
             "（２）において同じ。）",
+            None,
+            false,
             &para(Some('（')),
             &region
         ));
@@ -1242,6 +1458,8 @@ mod tests {
         let glued = Paragraph {
             first: Some(&title),
             rest: Some(&body),
+            labelled: false,
+            hang: None,
             open: None,
         };
         assert!(!continues_wrap(
@@ -1249,6 +1467,8 @@ mod tests {
             "（ジャマーア・アル＝ジハード））",
             &next(8.),
             "別名　⒜ジハード",
+            Some(2),
+            false,
             &glued,
             &region
         ));
@@ -1258,6 +1478,8 @@ mod tests {
             "前の列",
             &next(8.),
             "次の段落",
+            None,
+            false,
             &para(None),
             &region
         ));
@@ -1267,6 +1489,8 @@ mod tests {
             "前の列",
             &next(0.),
             "続き",
+            None,
+            false,
             &para(Some('（')),
             &region
         ));
@@ -1275,6 +1499,8 @@ mod tests {
         let flush = Paragraph {
             first: Some(&rest),
             rest: Some(&rest),
+            labelled: false,
+            hang: None,
             open: None,
         };
         assert!(!continues_wrap(
@@ -1282,13 +1508,18 @@ mod tests {
             "前の列",
             &next(0.),
             "続き",
+            None,
+            false,
             &flush,
             &region
         ));
-        // A first line: the continuation is one em off it.
-        let one = |first| Paragraph {
+        // A first line: the continuation is one em out of it, or one em in
+        // under a label.
+        let one = |first, labelled| Paragraph {
             first: Some(first),
             rest: None,
+            labelled,
+            hang: None,
             open: None,
         };
         assert!(continues_wrap(
@@ -1296,7 +1527,9 @@ mod tests {
             "前の列",
             &g(0., 200., 88.),
             "続き",
-            &one(&first),
+            None,
+            false,
+            &one(&first, false),
             &region
         ));
         assert!(continues_wrap(
@@ -1304,7 +1537,21 @@ mod tests {
             "前の列",
             &g(16., 200., 88.),
             "続き",
-            &one(&first),
+            None,
+            false,
+            &one(&first, true),
+            &region
+        ));
+        // An unlabelled line one em in is the next entry of a block set in
+        // steps (an address, then 「（甲）株式会社…」).
+        assert!(!continues_wrap(
+            &first,
+            "番地二五寿ビル二Ｆ",
+            &g(16., 200., 88.),
+            "（甲）株式会社",
+            None,
+            false,
+            &one(&first, false),
             &region
         ));
         assert!(!continues_wrap(
@@ -1312,13 +1559,17 @@ mod tests {
             "前の列",
             &g(8., 200., 88.),
             "続き",
-            &one(&first),
+            None,
+            false,
+            &one(&first, true),
             &region
         ));
         // Begun on an earlier page: a full stop outside brackets keeps the break.
         let earlier = Paragraph {
             first: None,
             rest: Some(&rest),
+            labelled: false,
+            hang: None,
             open: None,
         };
         assert!(continues_wrap(
@@ -1326,6 +1577,8 @@ mod tests {
             "前の列",
             &next(0.),
             "続き",
+            None,
+            false,
             &earlier,
             &region
         ));
@@ -1334,7 +1587,109 @@ mod tests {
             "終わる。",
             &next(0.),
             "続き",
+            None,
+            false,
             &earlier,
+            &region
+        ));
+    }
+
+    #[test]
+    fn a_label_shaped_wrap_continues_unless_the_original_spaces_it() {
+        // Column top 0, end 336: a provision whose first line is one em in.
+        let first = g(8., 336., 100.);
+        let rest = g(0., 336., 88.);
+        let region = vec![&first, &rest];
+        let a = g(0., 336., 76.);
+        let next = g(0., 200., 64.);
+        let para = |open| Paragraph {
+            first: Some(&first),
+            rest: Some(&rest),
+            labelled: false,
+            hang: None,
+            open,
+        };
+        let wraps = |a_text: &str, b_text: &str, gap: Option<usize>, open: Option<char>| {
+            continues_wrap(&a, a_text, &next, b_text, gap, false, &para(open), &region)
+        };
+        // Numerals, articles, kana and parentheses that merely begin a
+        // wrapped line: the original sets no space after them.
+        assert!(wraps(
+            "特例法第十七条の",
+            "二第三項の規定とする。",
+            None,
+            None
+        ));
+        assert!(wraps(
+            "（以下「旧法」という。）",
+            "第十条の規定に基づく",
+            None,
+            None
+        ));
+        assert!(wraps("隣接チャネ", "ル漏えい電力の許容値は", None, None));
+        assert!(wraps(
+            "の三分の二",
+            "（中小企業事業主にあつては、五分の四）の額",
+            None,
+            None
+        ));
+        assert!(wraps("除いた", "第四十四条　の規定", Some(13), None));
+        // A label the original spaces from its text starts a provision.
+        assert!(!wraps("次に掲げるもの", "一当該個人の親族", Some(1), None));
+        assert!(!wraps(
+            "次に掲げる者",
+            "第四十九条の二十三の七　シングル",
+            Some(11),
+            None
+        ));
+        // A lone mark or a caption after a sentence starts a paragraph.
+        assert!(!wraps("事項", "（新設）", None, None));
+        assert!(!wraps("ものとする。", "（定義）", None, None));
+        // A full stop still keeps a label-shaped line apart.
+        assert!(!wraps("ものとする。", "二第三項の規定", None, None));
+    }
+
+    #[test]
+    fn a_wrap_at_the_first_lines_indent_continues_only_in_an_open_parenthesis() {
+        // A caption wraps at its own indent.
+        let first = g(8., 336., 100.);
+        let region = vec![&first];
+        let next = g(8., 56., 88.);
+        let one = |open| Paragraph {
+            first: Some(&first),
+            rest: None,
+            labelled: false,
+            hang: None,
+            open,
+        };
+        assert!(continues_wrap(
+            &first,
+            "（…特例の対象となる",
+            &next,
+            "一般廃棄物）",
+            None,
+            false,
+            &one(Some('（')),
+            &region
+        ));
+        assert!(!continues_wrap(
+            &first,
+            "前の列",
+            &next,
+            "次の段落",
+            None,
+            false,
+            &one(None),
+            &region
+        ));
+        assert!(!continues_wrap(
+            &first,
+            "「前の列",
+            &next,
+            "次の段落",
+            None,
+            false,
+            &one(Some('「')),
             &region
         ));
     }
