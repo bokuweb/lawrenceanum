@@ -112,6 +112,7 @@ pub(crate) fn write_documents(
     styles.set_gaps(&streams, gaps);
     styles.set_indents(indents);
     let unruled = crate::comparison_rules::unruled(analysis, &documents, styles.paint());
+    let notes = crate::comparison_notes::find(analysis, &documents, styles.paint());
     for (k, (article, document)) in analysis.articles.iter().zip(&documents).enumerate() {
         if k > 0 {
             docx = docx.add_paragraph(Paragraph::new());
@@ -128,34 +129,40 @@ pub(crate) fn write_documents(
                     && line.ends_with('号')
                     && line.contains('第')
             });
+        // The paragraphs of one line of the article's prose.
+        let line_paragraphs = |line: Vec<(String, bool)>, first: &mut bool, paragraph_cursor: &mut usize| {
+            let mut out = vec![];
+            for line in split_source_heading(line, if *first { source_heading } else { None }) {
+                let line = source_label_spaces(line, &layout, true);
+                let line = styles.place_gaps(Field::Paragraph, line);
+                let mut p = Paragraph::new();
+                if let Some(&twips) = signature_leading[k].get(paragraph_cursor) {
+                    p = p.line_spacing(docx_rs::LineSpacing::new().line_rule(docx_rs::LineSpacingType::Exact).line(twips as i32));
+                }
+                *paragraph_cursor += line.iter().map(|(s,_)| s.chars().filter(|c| !c.is_whitespace()).count()).sum::<usize>();
+                let text=line.iter().map(|r|r.0.as_str()).collect::<String>();
+                let size=styles.paragraph_font(Field::Paragraph,&text);
+                if let Some(size)=size{p=p.size(size);}
+                p=styles.indent_paragraph(p,Field::Paragraph,&text,size.unwrap_or_else(||styles.default_font()));
+                for (text, underline) in line {
+                    p = styles.add_word_runs(p, Field::Paragraph, &text, underline, *first, 1.);
+                }
+                out.push(p);
+                *first = false;
+            }
+            out
+        };
         for (bi, block) in document.blocks.iter().enumerate() {
             match block {
                 Block::Paragraph { runs } => {
-                    for item in paragraph_items(runs) {
+                    // Leading lines already written as the note row of the
+                    // comparison table before.
+                    let skip = bi.checked_sub(1).and_then(|b| notes.get(&(k, b))).copied().unwrap_or(0);
+                    for item in paragraph_items(runs).into_iter().skip(skip) {
                         match item {
                             Item::Line(line) => {
-                                for line in split_source_heading(
-                                    line,
-                                    if first { source_heading } else { None },
-                                )
-                                .into_iter()
-                                {
-                                    let line = source_label_spaces(line, &layout, true);
-                                    let line = styles.place_gaps(Field::Paragraph, line);
-                                    let mut p = Paragraph::new();
-                                    if let Some(&twips) = signature_leading[k].get(&paragraph_cursor) {
-                                        p = p.line_spacing(docx_rs::LineSpacing::new().line_rule(docx_rs::LineSpacingType::Exact).line(twips as i32));
-                                    }
-                                    paragraph_cursor += line.iter().map(|(s,_)| s.chars().filter(|c| !c.is_whitespace()).count()).sum::<usize>();
-                                    let text=line.iter().map(|r|r.0.as_str()).collect::<String>();
-                                    let size=styles.paragraph_font(Field::Paragraph,&text);
-                                    if let Some(size)=size{p=p.size(size);}
-                                    p=styles.indent_paragraph(p,Field::Paragraph,&text,size.unwrap_or_else(||styles.default_font()));
-                                    for (text, underline) in line {
-                                        p = styles.add_word_runs(p, Field::Paragraph, &text, underline, first, 1.);
-                                    }
+                                for p in line_paragraphs(line, &mut first, &mut paragraph_cursor) {
                                     docx = docx.add_paragraph(p);
-                                    first = false;
                                 }
                             }
                             Item::Table(t) => {
@@ -304,6 +311,17 @@ pub(crate) fn write_documents(
                                 side(&row.before, row.before_table.as_ref(), Field::Before),
                             ], open));
                         }
+                    }
+                    // The original's last, full-width row inside the frame.
+                    if let (Some(&n), Some(Block::Paragraph { runs })) = (notes.get(&(k, bi)), document.blocks.get(bi + 1)) {
+                        let mut cell = TableCell::new().grid_span(2).width(width, WidthType::Dxa);
+                        for item in paragraph_items(runs).into_iter().take(n) {
+                            let Item::Line(line) = item else { unreachable!("a note row has lines only") };
+                            for p in line_paragraphs(line, &mut first, &mut paragraph_cursor) {
+                                cell = cell.add_paragraph(p);
+                            }
+                        }
+                        trs.push((vec![cell], false));
                     }
                     docx = docx.add_table(comparison_table(trs, width));
                     first = false;
@@ -493,7 +511,7 @@ fn comparison_parts<'a>(
     out
 }
 
-enum Item<'a> {
+pub(crate) enum Item<'a> {
     /// 1 行の字（`(字, 傍線)` の並び）。
     Line(Vec<(String, bool)>),
     Table(&'a MediaTable),
@@ -509,7 +527,7 @@ fn table_scalar_count(t: &MediaTable) -> usize {
 }
 
 /// 段落の字を改行で行に分け、本文の中の表を間に挟む。
-fn paragraph_items(runs: &[Inline]) -> Vec<Item<'_>> {
+pub(crate) fn paragraph_items(runs: &[Inline]) -> Vec<Item<'_>> {
     let mut items = Vec::new();
     let mut line: Vec<(String, bool)> = Vec::new();
     let flush = |line: &mut Vec<(String, bool)>, items: &mut Vec<Item>| {
@@ -2750,5 +2768,56 @@ mod tests {
         .unwrap()));
         let (props, _) = ps.iter().find(|(_, t)| t.starts_with("六　恩給法")).unwrap();
         assert!(props.contains("w:left=\"320\"") && props.contains("w:hanging=\"160\""), "{props}");
+    }
+
+    /// The original prints a note as the last, full-width row inside the
+    /// frame of a comparison table (case 02 p10, twice; case 04 p8, a rotated
+    /// page). Word keeps it there: the table's last row is one cell across
+    /// both fields, and no paragraph after the table repeats it.
+    #[test]
+    fn a_note_row_inside_the_frame_stays_the_comparison_tables_last_row() {
+        let text = |s: &str| {
+            s.split("<w:t xml:space=\"preserve\">")
+                .skip(1)
+                .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                .collect::<String>()
+        };
+        for (pdf, notes) in [
+            (&include_bytes!("../../kanpo-parser/tests/data/workbook/case-02.pdf")[..], 2),
+            (&include_bytes!("../../kanpo-parser/tests/data/workbook/case-04.pdf")[..], 1),
+        ] {
+            let doc = xml(&crate::convert(pdf, &[]).unwrap());
+            let body = doc.split_once("<w:body>").unwrap().1;
+            // Top-level tables: comparison tables whose last row spans both fields.
+            let mut found = 0;
+            let mut depth = 0;
+            let mut start = 0;
+            let mut i = 0;
+            while i < body.len() {
+                if body[i..].starts_with("<w:tbl>") {
+                    if depth == 0 {
+                        start = i;
+                    }
+                    depth += 1;
+                } else if body[i..].starts_with("</w:tbl>") {
+                    depth -= 1;
+                    if depth == 0 {
+                        let table = &body[start..i];
+                        let last = table.rsplit("<w:tr>").next().unwrap();
+                        if !last.contains("<w:tbl>") && last.contains("<w:gridSpan w:val=\"2\" />") {
+                            let note = text(last);
+                            assert!(note.starts_with("備考"), "{note}");
+                            let after = &body[i..];
+                            let next = after.split("</w:p>").find(|p| !text(p).is_empty()).map(text).unwrap_or_default();
+                            assert!(!next.contains(&note), "the note is not repeated after the table: {next}");
+                            found += 1;
+                        }
+                    }
+                }
+                i += body[i..].chars().next().unwrap().len_utf8();
+            }
+            assert_eq!(found, notes);
+            assert!(!body.split("</w:tbl>").last().unwrap().contains("備考"));
+        }
     }
 }

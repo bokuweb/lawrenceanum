@@ -51,18 +51,18 @@ pub(crate) fn paint(page: &kanpo_pdf::Page) -> Vec<[f64; 4]> {
 
 /// One original line of a comparison field: its scalar span in the field
 /// stream, and where it lies when that is known exactly.
-struct Source {
-    page: usize,
-    region: usize,
-    span: std::ops::Range<usize>,
-    bounds: Option<[f32; 4]>,
+pub(crate) struct Source {
+    pub(crate) page: usize,
+    pub(crate) region: usize,
+    pub(crate) span: std::ops::Range<usize>,
+    pub(crate) bounds: Option<[f32; 4]>,
     /// The axis the text of a line runs along; none for a table.
-    axis: Option<usize>,
+    pub(crate) axis: Option<usize>,
 }
 
 /// The lines of `field` in stream order, or `None` when they do not spell
 /// the field stream of `documents`.
-fn sources(analysis: &Analysis, documents: &[Document], field: Field) -> Option<Vec<Source>> {
+pub(crate) fn sources(analysis: &Analysis, documents: &[Document], field: Field) -> Option<Vec<Source>> {
     let role = if field == Field::After { Role::After } else { Role::Before };
     let mut out = vec![];
     let mut stream = String::new();
@@ -92,7 +92,7 @@ fn sources(analysis: &Analysis, documents: &[Document], field: Field) -> Option<
 
 /// Where each row of each comparison table starts in the two field streams
 /// (改正後, 改正前), and where the table ends, keyed by `(document, block)`.
-fn row_starts(documents: &[Document]) -> BTreeMap<(usize, usize), (Vec<[usize; 2]>, [usize; 2])> {
+pub(crate) fn row_starts(documents: &[Document]) -> BTreeMap<(usize, usize), (Vec<[usize; 2]>, [usize; 2])> {
     // Field scalars of runs and a row's table, as `Document::field_text` counts them.
     let len = |runs: &[Inline], table: &Option<kanpo_parser::media::Table>| {
         let mut runs = runs.to_vec();
@@ -165,17 +165,17 @@ pub(crate) fn unruled(analysis: &Analysis, documents: &[Document], paint: &[Opti
 
 /// The table a field line lies in, on its page: the two field columns and
 /// what the page paints. Lines stack along `s`; their text runs along `l`.
-struct Frame<'a> {
-    paint: &'a [[f64; 4]],
+pub(crate) struct Frame<'a> {
+    pub(crate) paint: &'a [[f64; 4]],
     s: usize,
     l: usize,
     /// The field columns along `l`, in field order (改正後, 改正前).
-    columns: Vec<(f64, f64)>,
+    pub(crate) columns: Vec<(f64, f64)>,
 }
 
 impl<'a> Frame<'a> {
     /// The frame of `line`'s table, for text running along `l`.
-    fn new(analysis: &Analysis, paint: &'a [Option<Vec<[f64; 4]>>], line: &Source, l: usize) -> Option<Self> {
+    pub(crate) fn new(analysis: &Analysis, paint: &'a [Option<Vec<[f64; 4]>>], line: &Source, l: usize) -> Option<Self> {
         let (page, Some(paint)) = (analysis.pages.get(line.page)?, paint.get(line.page)?) else {
             return None;
         };
