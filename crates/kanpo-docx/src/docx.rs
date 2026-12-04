@@ -109,6 +109,7 @@ pub(crate) fn write_documents(
     let (streams, gaps) = crate::spacing::line_gaps(analysis);
     styles.set_gaps(&streams, gaps);
     styles.set_indents(crate::indents::Indents::new(analysis, &documents));
+    let unruled = crate::comparison_rules::unruled(analysis, &documents, styles.paint());
     for (k, (article, document)) in analysis.articles.iter().zip(&documents).enumerate() {
         if k > 0 {
             docx = docx.add_paragraph(Paragraph::new());
@@ -125,7 +126,7 @@ pub(crate) fn write_documents(
                     && line.ends_with('号')
                     && line.contains('第')
             });
-        for block in &document.blocks {
+        for (bi, block) in document.blocks.iter().enumerate() {
             match block {
                 Block::Paragraph { runs } => {
                     for item in paragraph_items(runs) {
@@ -210,13 +211,15 @@ pub(crate) fn write_documents(
                         .map_or(("改正後", "改正前"), |l| (l.after, l.before));
                     let field_width = width / 2;
                     let labels = || {
-                        TableRow::new(vec![
+                        (vec![
                             cell_text(after, label_bold.unwrap_or(true)).width(field_width, WidthType::Dxa),
                             cell_text(before, label_bold.unwrap_or(true)).width(width - field_width, WidthType::Dxa),
-                        ])
+                        ], false)
                     };
                     let mut trs = vec![labels()];
-                    for row in rows {
+                    for (ri, row) in rows.iter().enumerate() {
+                        // Whether the original draws no rule above this row.
+                        let mut open = unruled.contains(&(k, bi, ri));
                         let side = |runs: &[Inline], t: Option<&MediaTable>, field: Field| {
                             let mut runs = runs.to_vec();
                             if let Some(t) = t {
@@ -266,16 +269,16 @@ pub(crate) fn write_documents(
                                         .add_paragraph(Paragraph::new().page_break_before(true));
                                     trs.push(labels());
                                 }
-                                trs.push(TableRow::new(vec![
+                                trs.push((vec![
                                     side(a, at, Field::After),
                                     side(b, bt, Field::Before),
-                                ]));
+                                ], std::mem::take(&mut open)));
                             }
                         } else {
-                            trs.push(TableRow::new(vec![
+                            trs.push((vec![
                                 side(&row.after, row.after_table.as_ref(), Field::After),
                                 side(&row.before, row.before_table.as_ref(), Field::Before),
-                            ]));
+                            ], open));
                         }
                     }
                     docx = docx.add_table(comparison_table(trs, width));
@@ -412,7 +415,33 @@ fn source_label_spaces(
     out
 }
 
-fn comparison_table(rows: Vec<TableRow>, width: usize) -> Table {
+/// The comparison table of `rows`, each with whether the original draws no
+/// rule between it and the row above: both rows then give up that border.
+fn comparison_table(rows: Vec<(Vec<TableCell>, bool)>, width: usize) -> Table {
+    use docx_rs::{BorderType, TableCellBorder, TableCellBorderPosition as Side, TableCellBorders};
+    let open = rows.iter().map(|(_, open)| *open).collect::<Vec<_>>();
+    let rows = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, (cells, _))| {
+            let top = i > 0 && open[i];
+            let bottom = open.get(i + 1).copied().unwrap_or(false);
+            TableRow::new(
+                cells
+                    .into_iter()
+                    .map(|cell| {
+                        let mut borders = TableCellBorders::with_empty();
+                        for (side, nil) in [(Side::Top, top), (Side::Bottom, bottom)] {
+                            if nil {
+                                borders = borders.set(TableCellBorder::new(side).border_type(BorderType::Nil));
+                            }
+                        }
+                        if top || bottom { cell.set_borders(borders) } else { cell }
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
     Table::new(rows)
         .set_grid(vec![width / 2, width - width / 2])
         .width(width, WidthType::Dxa)
@@ -954,6 +983,41 @@ mod tests {
             let paragraph = doc.split("</w:p>").find(|p| p.contains(item)).unwrap();
             assert!(paragraph.contains("<w:u "), "native underline preserved");
         }
+    }
+
+    /// No.15 p.182: the 新旧 tables of 第一条 and 第二条 draw only their
+    /// frame, the label column and the divider; no rule parts the 条 or the
+    /// rows of one 条. Word keeps the rule under the labels and drops the
+    /// rest: both rows at each boundary give up that border.
+    #[test]
+    fn comparison_rows_get_no_rule_where_the_page_draws_none() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-15.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let tables = doc
+            .split("<w:tbl>")
+            .skip(1)
+            .filter(|t| t.contains(">改正後<"))
+            .take(2)
+            .collect::<Vec<_>>();
+        let mut parted = 0;
+        for t in tables {
+            let rows = t.split("<w:tr>").skip(1).collect::<Vec<_>>();
+            let nil = |row: &str, side: &str| {
+                let cells = row.split("<w:tc>").skip(1).collect::<Vec<_>>();
+                cells.len() == 2
+                    && cells.iter().all(|c| {
+                        c.split("</w:tcPr>").next().unwrap().contains(&format!("<w:{side} w:val=\"nil\""))
+                    })
+            };
+            assert!(!nil(rows[0], "bottom") && !nil(rows[1], "top"), "the rule under the labels stays");
+            for pair in rows[1..].windows(2) {
+                assert!(nil(pair[0], "bottom") && nil(pair[1], "top"), "no rule between rows");
+                parted += 1;
+            }
+            assert!(!nil(rows[rows.len() - 1], "bottom"), "the frame closes the table");
+        }
+        // 第一条 is one row; 第二条 runs on to p.183 in 13.
+        assert_eq!(parted, 12);
     }
 
     #[test]

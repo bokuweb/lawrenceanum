@@ -39,6 +39,8 @@ struct SourceTable {
 pub(crate) struct Borders {
     tables: Vec<SourceTable>,
     frames: Vec<crate::block_frames::BlockFrame>,
+    /// What each page paints (`comparison_rules::paint`).
+    paint: Vec<Option<Vec<[f64; 4]>>>,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Segment {
@@ -762,6 +764,15 @@ impl Borders {
         if sources.len() != analysis.pages.len() {
             return Ok(out);
         }
+        // A page whose paint could not all be read has no known paint. An
+        // image with ink counts as paint over its whole box.
+        out.paint = sources
+            .iter()
+            .map(|s| {
+                let images = crate::images::inked_boxes(s).filter(|_| s.capture_gaps().is_empty())?;
+                Some(crate::comparison_rules::paint(s.page()).into_iter().chain(images).collect())
+            })
+            .collect();
         let lines = sources.iter().map(|s| dashed_lines(s, true)).collect::<Vec<_>>();
         let (frames, sides) = crate::block_frames::find(analysis, &lines);
         out.frames = frames;
@@ -796,6 +807,10 @@ impl Borders {
             }
         }
         Ok(out)
+    }
+    /// What each page paints, indexed by page.
+    pub fn paint(&self) -> &[Option<Vec<[f64; 4]>>] {
+        &self.paint
     }
     /// The block frames of the 新旧 fields.
     pub fn frames(&self) -> &[crate::block_frames::BlockFrame] {
