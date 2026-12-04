@@ -59,6 +59,7 @@ mod framed_amount_rows;
 mod inline_quotes;
 mod micro_prefixes;
 mod native_triangle_cells;
+mod native_rule_straddles;
 mod range_endpoints;
 mod reference_markers;
 

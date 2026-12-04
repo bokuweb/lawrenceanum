@@ -26,9 +26,11 @@ fn restore_lines(lines: &mut [Line], words: &mut [Word]) {
     }
 }
 
+/// A printed amount, or a form's amount placeholder 「××」.
 fn amount(text: &str) -> bool {
-    text.chars().any(|c| c.is_ascii_digit())
-        && text.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || ",.△▲－−-()（）円".contains(c))
+    let figure = |c: char| c.is_ascii_digit() || c == '×';
+    text.chars().any(figure)
+        && text.chars().all(|c| figure(c) || c.is_whitespace() || ",.△▲－−-()（）円".contains(c))
 }
 
 fn restore_table(table: &mut Table, words: &mut [Word]) {
