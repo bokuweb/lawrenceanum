@@ -2192,6 +2192,39 @@ mod tests {
     }
 
     #[test]
+    fn a_statement_continued_past_a_column_or_page_break_stays_one_unruled_table() {
+        // 損益計算書の様式は p3 の右の段の下で罫線を閉じずに切れ、p4 の左の段、右の段の上へ同じ欄で続く。
+        // 続きは表の行になり（科目が段落につながらない）、切れ目に原本に無い線を引かず、右の段の下の線だけが残る。
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let table = doc
+            .split("<w:tbl>")
+            .find(|t| t.contains(">政府交付金収入</w:t>"))
+            .expect("the continuation is a table");
+        for name in ["金額", "その他の業務収益", "（又は経常損失）", "特別利益", "（又は当期純損失）"] {
+            assert!(table.contains(&format!(">{name}</w:t>")), "{name} is in the same table");
+        }
+        let rows: Vec<&str> = table.split("<w:tr>").skip(1).collect();
+        let row = |name: &str| *rows.iter().find(|r| r.contains(&format!(">{name}</w:t>"))).unwrap();
+        let cells = |r: &str| r.split("<w:tc>").skip(1).map(str::to_owned).collect::<Vec<_>>();
+        // The p3 fragment's last row and the p4 fragments open at both page and column seams.
+        for name in ["その他の業務収益", "（又は経常損失）"] {
+            for cell in cells(row(name)) {
+                assert!(cell.contains(r#"<w:bottom w:val="nil""#), "{name}: {cell}");
+            }
+        }
+        for name in ["政府交付金収入", "特別利益"] {
+            for cell in cells(row(name)) {
+                assert!(cell.contains(r#"<w:top w:val="nil""#), "{name}: {cell}");
+            }
+        }
+        // The page closes the form under its last account.
+        for cell in cells(row("（又は当期純損失）")) {
+            assert!(!cell.contains(r#"<w:bottom w:val="nil""#), "{cell}");
+        }
+    }
+
+    #[test]
     fn source_exponents_and_enclosed_text_remain_formatting_in_word() {
         let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-09.pdf");
         let source = kanpo_parser::media::analyze_pdf(pdf).unwrap();

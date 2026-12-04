@@ -160,6 +160,7 @@ pub fn analyze_with_rules(xhtml: &str, rules: &[Option<lines::PageRules>]) -> An
 }
 
 fn analysis_from_pages(mut pages: Vec<trace::PageTrace>, xhtml: &str, rules: &[Option<lines::PageRules>]) -> Analysis {
+    statement_continuations::restore(&mut pages, rules);
     let open_rows = native_sparse_table_continuations::restore(&mut pages, xhtml, rules);
     let join = |f: &dyn Fn(&trace::PageTrace) -> &str| {
         trace::join_page_texts(&pages, f)
@@ -2268,6 +2269,7 @@ mod native_table_scopes;
 mod table_page_seams;
 mod native_sparse_table_continuations;
 mod open_table_continuations;
+mod statement_continuations;
 
 mod native_cell_lineage;
 
