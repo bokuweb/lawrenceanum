@@ -1457,6 +1457,124 @@ mod tests {
     }
 
     #[test]
+    fn contents_and_unruled_price_lists_keep_their_printed_lines() {
+        // 監査 H1–H3（2分冊の1・2）。目次の見出し（「官庁」「裁判所」…）は列末より手前で終わり、
+        // 項目の頁番号は本文の列の外に置かれる。薬価の表は罫線の無い3列で、品名・規格単位・薬価の
+        // 間に広い空きがあり、規格単位と薬価の列の終わりが行ごとにそろう。どの行も次の行へ続かない。
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let paragraphs = |pdf: &[u8]| {
+            xml(&crate::convert(pdf, &[]).unwrap())
+                .split("</w:p>")
+                .map(|p| {
+                    compact(
+                        &p.split("<w:t xml:space=\"preserve\">")
+                            .skip(1)
+                            .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                            .collect::<String>(),
+                    )
+                })
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let contents = paragraphs(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-1.pdf"));
+        let at = |s: &str| contents.iter().position(|p| p == s).unwrap_or_else(|| panic!("{s}: {contents:?}"));
+        // 横組みの題字欄、大きく縦に組んだ「目次」、その下の見出しは別々の行。
+        assert!(at("（原稿作成国立印刷局）") < at("目次"));
+        assert!(at("目次") < at("〔法規的告示〕"));
+        assert!(at("〔公告〕") < at("諸事項"));
+        let entry = |head: &str, next: &str| assert_eq!(at(head) + 2, at(next), "{contents:?}");
+        entry("官庁", "裁判所");
+        entry("裁判所", "特殊法人等");
+        entry("特殊法人等", "地方公共団体");
+        entry("地方公共団体", "会社その他");
+        assert!(contents.iter().any(|p| p == "会社決算公告六六"));
+        // 列末まで組んだ行の後は、行頭が「第…項」でも項目の続き。
+        assert!(contents.iter().any(|p| p.contains("費用の額の算定方法第一項第五号の規定に基づき")));
+        assert!(contents.iter().any(|p| p.ends_with("（同三七五）五")));
+
+        let prices = paragraphs(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-2.pdf"));
+        for line in [
+            "第11部追補（７）",
+            "内用薬",
+            "注射薬",
+            "外用薬",
+            "円",
+            "（は）",
+            "イムルリオ錠200㎎200㎎１錠27,551.80",
+            "オーゼイフル錠0.5㎎0.5㎎１錠22,773.30",
+            "リンヴォック内用液0.1％（１㎎／mL）180㎎180mL１瓶343,101.60",
+            "ステラーラ皮下注45㎎バイアル45㎎0.5mL１瓶211,919",
+            "ビレーズトリ14.4エアロスフィア120吸入120吸入１キット10,505.00",
+        ] {
+            assert!(prices.iter().any(|p| p == line), "{line}: {prices:?}");
+        }
+        assert_eq!(prices.iter().filter(|p| p.starts_with("品名規格単位薬価")).count(), 3, "{prices:?}");
+    }
+
+    #[test]
+    fn lines_set_apart_for_other_reasons_than_a_paragraph_end_run_on() {
+        // 段落の区切りの見直しで誤りとされた箇所。原本の行は、段落の終わり以外の理由で列末より手前で
+        // 止まる、または表の行に見える。
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let paragraphs = |pdf: &[u8]| {
+            xml(&crate::convert(pdf, &[]).unwrap())
+                .split("</w:p>")
+                .map(|p| {
+                    compact(
+                        &p.split("<w:t xml:space=\"preserve\">")
+                            .skip(1)
+                            .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                            .collect::<String>(),
+                    )
+                })
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+        };
+        for (pdf, text) in [
+            // 一段大きく、字下げした題名を語の切れ目で折り返している。
+            (
+                &include_bytes!("../../kanpo-parser/tests/data/horizontal-publications/20260722g001620053.pdf")[..],
+                "令和７年度林野庁共済組合の決算に関する公告",
+            ),
+            // 字間を空けた見出し「振　替　単　位」の欄の続きは、見出しの後の字の位置で次の行へ続く。
+            (
+                &include_bytes!("../../kanpo-parser/tests/archive/pages/20260909g00201/20260909g002010008.pdf")[..],
+                "最低額面金額の整数倍の金額によるものとする。",
+            ),
+            // 複数の行を一つに読んだ行は、縦組みの行ではない。
+            (
+                &include_bytes!("../../kanpo-parser/tests/data/native-court-categories/20260805h017620026.pdf")[..],
+                "清算結了までに発生し",
+            ),
+            // 本文の列が並ぶ面で、列末は同じ列の行で測る。
+            (
+                &include_bytes!("../../kanpo-parser/tests/archive/pages/20260827g00191/20260827g001910013.pdf")[..],
+                "同意を受け、その後、",
+            ),
+            // 二つの列を一つに読んだ行の右の列は、頁番号ではない。
+            (
+                &include_bytes!("../../kanpo-parser/tests/archive/pages/20260805t00036/20260805t000360004.pdf")[..],
+                "アフガニスタン・カブール",
+            ),
+        ] {
+            let paragraphs = paragraphs(pdf);
+            assert!(paragraphs.iter().any(|p| p.contains(text)), "{text}: {paragraphs:?}");
+        }
+        // 新旧の欄では、価格を空けて置いた行も欄の中の行として測り、行の組み合わせを変えない。
+        let comparison = paragraphs(include_bytes!(
+            "../../kanpo-parser/tests/archive/pages/20260831g00193/20260831g001930165.pdf"
+        ));
+        for line in ["③永久留置型（分岐部対応型）", "アカバーあり345,000円", "（２）植込型除細動器（Ⅴ型）"] {
+            assert!(comparison.iter().any(|p| p == line), "{line}: {comparison:?}");
+        }
+        let listed = paragraphs(include_bytes!(
+            "../../kanpo-parser/tests/archive/pages/20260805t00036/20260805t000360003.pdf"
+        ));
+        assert!(listed.iter().any(|p| p.ends_with("国連参照番号：TAi.082")), "{listed:?}");
+        assert!(listed.iter().any(|p| p.starts_with("称号：マウラヴィ")), "{listed:?}");
+    }
+
+    #[test]
     fn separate_paragraphs_at_the_continuation_indent_stay_apart() {
         // 前の段落の終わりと次の段落の始まり。原本では次の段落が前の段落の続きの
         // 字下げに組まれているが、括弧の外の「。」で終わる段落の後や、列末まで

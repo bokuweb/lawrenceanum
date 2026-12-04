@@ -18,7 +18,8 @@
 //! complete field positions (the same contract as `paragraph_gaps`). Nothing
 //! is decided by spelling a particular law or provision.
 use crate::paragraph_gaps::{
-    compact, first_gap, geometry, head_geometry, lead_extent, span_geometry, Geometry, LineGap,
+    compact, first_gap, geometry, head_geometry, lead_extent, line_bounds, pieces, span_geometry,
+    Geometry, LineGap, Pieces,
 };
 use kanpo_parser::{
     media::{Block, Document, Field, Inline, Row},
@@ -45,6 +46,10 @@ struct Source {
     gap: Option<LineGap>,
     /// How far its first Word runs along the line.
     lead: Option<f32>,
+    /// The runs the original sets apart along the line.
+    pieces: Option<Pieces>,
+    /// The box around its Words.
+    bounds: Option<[f32; 4]>,
 }
 
 fn cross_center(g: &Geometry) -> f32 {
@@ -292,6 +297,87 @@ fn column_end(a: &Geometry, region: &[&Geometry]) -> Option<f32> {
         .reduce(f32::max)
 }
 
+/// The extent of the lines set like `a` in its region that share its stretch
+/// of the axis: the start and the end of `a`'s column. A region read as one
+/// may hold several columns of a page side by side; their lines lie apart.
+fn column_of(a: &Geometry, region: &[&Geometry]) -> Option<(f32, f32)> {
+    let axis = a.axis;
+    region
+        .iter()
+        .filter(|g| similar(g, a) && g.bounds[axis] < a.bounds[axis + 2] && a.bounds[axis] < g.bounds[axis + 2])
+        .map(|g| (g.bounds[axis], g.bounds[axis + 2]))
+        .reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)))
+}
+
+/// Whether the runs after the first are short items set apart (a page
+/// number, a price, a year), not a second column of text the trace read into
+/// the same line: each is no longer than the space before it or half the
+/// first run.
+fn short_tail(p: &Pieces) -> bool {
+    let first = p.runs[0][1] - p.runs[0][0];
+    p.runs.windows(2).all(|w| w[1][1] - w[1][0] <= (w[1][0] - w[0][1]).max(0.5 * first))
+}
+
+/// The span of a line up to its first wide space: the text a sentence could
+/// run on from (not the page number or price set apart after it).
+fn text_flow(s: &Source) -> Option<Geometry> {
+    let mut g = s.span?;
+    if let Some(p) = s.pieces.as_ref().filter(|p| p.axis == g.axis && p.runs.len() > 1 && short_tail(p)) {
+        g.bounds[g.axis + 2] = g.bounds[g.axis + 2].min(p.runs[0][1]);
+    }
+    Some(g)
+}
+
+/// Which lines of a region are rows of a table printed without rules: lines
+/// set out in three runs or more, where an inner run starts or ends level
+/// with an inner run of another such line (a column of quantities, the
+/// letters of spaced-out headings set alike). A sentence with a blank in it
+/// (「法律第　　　号」) has its runs wherever the words fall.
+fn table_rows(lines: Vec<Option<&Pieces>>) -> Vec<bool> {
+    let inner = |p: &Pieces| p.runs[1..p.runs.len() - 1].to_vec();
+    let set = lines
+        .iter()
+        .map(|p| p.filter(|p| p.runs.len() >= 3))
+        .collect::<Vec<_>>();
+    set.iter()
+        .enumerate()
+        .map(|(k, p)| {
+            let Some(p) = p else { return false };
+            set.iter().enumerate().any(|(j, q)| {
+                let Some(q) = q.filter(|q| j != k && q.axis == p.axis) else { return false };
+                let em = p.em.min(q.em);
+                p.em.max(q.em) <= 1.2 * em
+                    && inner(p).iter().any(|r| {
+                        inner(q).iter().any(|s| (r[0] - s[0]).abs() <= 0.25 * em || (r[1] - s[1]).abs() <= 0.25 * em)
+                    })
+            })
+        })
+        .collect()
+}
+
+/// Whether `b` is set on the line after `a`, or the one after an empty line.
+fn next_line(a: &Pieces, b: &Pieces) -> bool {
+    let em = a.em.min(b.em);
+    // Vertical lines run right to left, horizontal ones top to bottom.
+    let pitch = if a.axis == 1 { a.cross - b.cross } else { b.cross - a.cross };
+    a.axis == b.axis && a.em.max(b.em) <= 1.2 * em && (0.8 * em..=4. * em).contains(&pitch)
+}
+
+/// Whether a line of one square Word (`b`, 「円」 under 「薬価」) is set on
+/// the line after `a`, read along `a`'s direction.
+fn next_box(a: &Pieces, b: [f32; 4]) -> bool {
+    let cross = 1 - a.axis;
+    let q = Pieces { axis: a.axis, em: b[cross + 2] - b[cross], cross: (b[cross] + b[cross + 2]) / 2., size: 0., runs: vec![], starts: vec![] };
+    next_line(a, &q)
+}
+
+/// [`next_box`] with the square Word first.
+fn next_box_before(a: [f32; 4], b: &Pieces) -> bool {
+    let cross = 1 - b.axis;
+    let p = Pieces { axis: b.axis, em: a[cross + 2] - a[cross], cross: (a[cross] + a[cross + 2]) / 2., size: 0., runs: vec![], starts: vec![] };
+    next_line(&p, b)
+}
+
 /// Whether `g` runs to the column end. Punctuation hung below the column end
 /// reaches half an em further.
 fn full(g: &Geometry, end: f32, em: f32) -> bool {
@@ -460,44 +546,216 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
     }
     let mut joins = BTreeSet::new();
     let mut cuts = BTreeSet::new();
+    // Per line: how it is set in its column (by its text when it reaches
+    // past the column end), the same with lines of spaced letters measured
+    // by their runs, and the start and end of its column. Comparison fields
+    // keep measuring lines by their whole span: every paragraph there begins
+    // with a label or a mark, and a price set apart at a cell's end is still
+    // inside the cell.
+    let body = field == Field::Paragraph;
+    let flow = |s: &Source| if body { text_flow(s) } else { s.span };
+    let n = src.len();
+    let (mut set, mut laid_out, mut measured) = (vec![None; n], vec![false; n], vec![None; n]);
+    let mut columns: Vec<Option<(f32, f32)>> = vec![None; n];
+    let mut rows = vec![false; n];
+    let mut first_cells = vec![None; n];
     for ids in by_region.values() {
-        let region = ids
-            .iter()
-            .filter_map(|&i| src[i].span.as_ref())
-            .collect::<Vec<_>>();
+        // The column end is where text runs to, not where a page number or
+        // a price set apart after it lies.
+        let flows = ids.iter().map(|&i| flow(&src[i])).collect::<Vec<_>>();
+        let region = flows.iter().flatten().collect::<Vec<_>>();
+        for (&i, flow) in ids.iter().zip(&flows) {
+            // A line reaching past the column end is set out in runs (a
+            // contents entry and its page number): it is measured by its
+            // text, and no sentence wraps out of it.
+            laid_out[i] = matches!((&src[i].span, flow), (Some(span), Some(flow))
+                if column_end(flow, &region).is_some_and(|end| span.bounds[span.axis + 2] - end > 0.75 * span.em));
+            set[i] = if laid_out[i] { *flow } else { src[i].span };
+            measured[i] = if body {
+                set[i].or_else(|| src[i].pieces.as_ref().map(|p| {
+                    let mut g = p.geometry();
+                    if short_tail(p) {
+                        g.bounds[g.axis + 2] = p.runs[0][1];
+                    }
+                    g
+                }))
+            } else {
+                set[i]
+            };
+            columns[i] = measured[i].and_then(|g| {
+                if body {
+                    column_of(&g, &region)
+                } else {
+                    column_end(&g, &region).map(|end| (f32::NEG_INFINITY, end))
+                }
+            });
+        }
+        for (&i, row) in ids.iter().zip(table_rows(ids.iter().map(|&i| src[i].pieces.as_ref()).collect())) {
+            rows[i] = row;
+        }
+        // Where the first cells of the region's rows end.
+        for &i in ids {
+            first_cells[i] = ids
+                .iter()
+                .filter(|&&j| rows[j])
+                .filter_map(|&j| src[j].pieces.as_ref())
+                .map(|p| p.runs[0][1])
+                .reduce(f32::max);
+        }
+    }
+    let ends = columns.iter().map(|c| c.map(|c| c.1)).collect::<Vec<_>>();
+    // Whether the original ends a paragraph after line `a`, which the parser
+    // ran on into the next line `b`: `a` stops at least two ems short of its
+    // column end, the paragraph the parser made runs a line of its own (in
+    // `a`'s region) further, `b`'s first Word would have fitted after `a`,
+    // and no bracket is open. Nothing forced `a` to stop short.
+    let stops_short = |a: usize, b: usize, ids: &[usize], starts: &BTreeSet<usize>| {
+        let (Some(ga), Some(end)) = (measured[a], ends[a]) else { return false };
+        let axis = ga.axis;
+        let room = end - ga.bounds[axis + 2];
+        let start = starts.range(..=src[a].pos).next_back().copied().unwrap_or(0);
+        let next = starts.range(src[b].pos..).next().copied().unwrap_or(usize::MAX);
+        let wide = ids.iter().map(|&i| &src[i]).any(|s| {
+            s.pos != src[a].pos
+                && (start..next).contains(&s.pos)
+                && s.span.is_some_and(|g| g.bounds[axis + 2] - ga.bounds[axis + 2] >= 2. * ga.em)
+        });
+        let open = open_bracket(&stream[start..src[b].pos].iter().collect::<String>()).is_some();
+        if !body {
+            return room >= 2. * ga.em && wide && src[b].lead.is_some_and(|lead| lead + ga.em <= room) && !open;
+        }
+        // Lines starting level with `a`, set in two ems or more from its
+        // column, are a block with a measure of its own (a title broken where
+        // its words part, 「…共済組合の」「決算に関する公告」, or the text beside a
+        // label column): `a` stops short of the block's longest line, not of
+        // the column, unless the next line begins like a label or with a
+        // label and its space (「掲載頁　二頁」 under 「掲載日　…」).
+        let level = |i: usize| {
+            measured[i].is_some_and(|g| g.axis == axis && (g.bounds[axis] - ga.bounds[axis]).abs() <= 0.25 * ga.em)
+        };
+        let room = match ids.iter().position(|&i| i == a) {
+            Some(k)
+                if level(b)
+                    && !shaped(&src[b].text)
+                    && src[b].gap.is_none_or(|g| g.at > LABEL)
+                    && columns[a].is_some_and(|(from, _)| ga.bounds[axis] - from >= 2. * ga.em) =>
+            {
+                let before = ids[..=k].iter().rev().take_while(|&&i| level(i));
+                let after = ids[k + 1..].iter().take_while(|&&i| level(i));
+                before
+                    .chain(after)
+                    .chain([&b])
+                    .filter_map(|&i| measured[i])
+                    .map(|g| g.bounds[axis + 2])
+                    .fold(ga.bounds[axis + 2], f32::max)
+                    .min(end)
+                    - ga.bounds[axis + 2]
+            }
+            _ => room,
+        };
+        let lead = src[b].lead.or_else(|| src[b].pieces.as_ref().map(|p| p.em));
+        // The room after `a` is a column of its own where the line before
+        // `a` or the line after it sets a run there (a name beside a title
+        // wrapped at its column): `a` stopped at the column's end.
+        let same_region = |i: usize| (src[i].page, src[i].region) == (src[a].page, src[a].region);
+        let column = [a.checked_sub(1).filter(|&i| same_region(i)), Some(b).filter(|&i| same_region(i))]
+            .into_iter()
+            .flatten()
+            .filter_map(|i| src[i].pieces.as_ref())
+            .any(|p| {
+                p.axis == axis
+                    && p.runs[1..]
+                        .iter()
+                        .any(|r| r[0] > ga.bounds[axis + 2] + 0.25 * ga.em && r[0] <= end)
+            });
+        // The next line stopping at the same place sets a narrower measure
+        // (a quotation set apart in the column), not the end of a paragraph.
+        let measure = measured[b].is_some_and(|gb| {
+            gb.axis == axis && (gb.bounds[axis + 2] - ga.bounds[axis + 2]).abs() <= 0.25 * ga.em
+        });
+        room >= 2. * ga.em
+            && !column
+            && !measure
+            && wide
+            && lead.is_some_and(|lead| lead + ga.em <= room)
+            && !open
+    };
+    for w in (0..n).collect::<Vec<_>>().windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if starts.contains(&src[b].pos) || fixed.contains(&src[b].pos) {
+            continue;
+        }
+        let (pa, pb) = (src[a].pieces.as_ref(), src[b].pieces.as_ref());
+        // A sentence keeps the direction and the size of its type from one
+        // line to the next (「目次」 set large and down the page after a
+        // masthead set across it).
+        // One glyph alone (a stray mark the trace sets as a line) shows no type.
+        let glyphs = |i: usize| compact(&src[i].text).chars().count() >= 2;
+        // A line of another size starts back along the axis; one set on
+        // after `a` (the small letters of a formula beside 「１−」) continues it.
+        let turns = glyphs(a)
+            && glyphs(b)
+            && pa.zip(pb).is_some_and(|(p, q)| {
+                p.axis != q.axis
+                    || p.size.max(q.size) > 1.2 * p.size.min(q.size) && q.runs[0][0] < p.runs[p.runs.len() - 1][1]
+            });
+        // A row of a table printed without rules, or the line after one.
+        // A row's last cell wraps onto the next line under that cell, and a
+        // bracket left open runs on.
+        // The last cell may run on from a label spaced out letter by letter
+        // (「振　替　単　位　振替法の…」), so it starts where its first Word after
+        // a space does. A line of text that fills the rows' first cell wraps
+        // into the next row's first cell (a title wrapped beside a column of
+        // names).
+        let continues_cell = pa.zip(pb).is_some_and(|(p, q)| {
+            let last = p.runs[p.runs.len() - 1];
+            let level = |x: f32| (x - q.runs[0][0]).abs() <= 0.25 * p.em.min(q.em);
+            p.axis == q.axis
+                && (p.runs[1..].iter().any(|r| level(r[0]))
+                    || p.runs.len() > 1 && p.starts.iter().any(|&x| x > last[0] && x < last[1] && level(x))
+                    || !rows[a] && p.runs.len() == 1 && first_cells[a].is_some_and(|end| end - p.runs[0][1] <= 0.75 * p.em))
+        });
+        let open = || {
+            let start = starts.range(..=src[a].pos).next_back().copied().unwrap_or(0);
+            open_bracket(&stream[start..src[b].pos].iter().collect::<String>()).is_some()
+        };
+        let row = (rows[a] || rows[b])
+            && !continues_cell
+            && match (pa, pb) {
+                (Some(p), Some(q)) => next_line(p, q),
+                (Some(p), None) => src[b].bounds.is_some_and(|bb| next_box(p, bb)),
+                (None, Some(q)) => src[a].bounds.is_some_and(|ba| next_box_before(ba, q)),
+                (None, None) => false,
+            };
+        // The first line of the next region (the next tier or column block)
+        // after a line that stops short.
+        let region_break = (src[a].page, src[a].region) != (src[b].page, src[b].region)
+            && measured[a].zip(measured[b]).is_some_and(|(ga, gb)| similar(&ga, &gb))
+            && stops_short(a, b, &by_region[&(src[a].page, src[a].region)], &starts);
+        if turns || row && !open() || region_break {
+            cuts.insert(src[b].pos);
+        }
+    }
+    for ids in by_region.values() {
+        let region = ids.iter().filter_map(|&i| flow(&src[i])).collect::<Vec<_>>();
+        let region = region.iter().collect::<Vec<_>>();
         for (k, w) in ids.windows(2).enumerate() {
             let (a, b) = (&src[w[0]], &src[w[1]]);
-            let (Some(ga), Some(gb)) = (&a.span, &b.span) else {
-                continue;
-            };
-            if fixed.contains(&b.pos) {
+            if fixed.contains(&b.pos) || cuts.contains(&b.pos) {
                 continue;
             }
             if !starts.contains(&b.pos) {
-                if field != Field::Paragraph && ends_paragraph(ga, gb, &region) {
-                    let start = starts.range(..=a.pos).next_back().copied().unwrap_or(0);
-                    let next = starts.range(b.pos..).next().copied().unwrap_or(usize::MAX);
-                    let axis = ga.axis;
-                    let room = column_end(ga, &region).unwrap_or(ga.bounds[axis + 2])
-                        - ga.bounds[axis + 2];
-                    // The paragraph the parser made runs a line of its own to
-                    // the column end, and the next line's first Word would
-                    // have fitted after `a`: nothing forced `a` to stop short.
-                    let wide = ids.iter().map(|&i| &src[i]).any(|s| {
-                        s.pos != a.pos
-                            && (start..next).contains(&s.pos)
-                            && s.span.is_some_and(|g| {
-                                g.bounds[axis + 2] - ga.bounds[axis + 2] >= 2. * ga.em
-                            })
-                    });
-                    let fits = b.lead.is_some_and(|lead| lead + ga.em <= room);
-                    if wide
-                        && fits
-                        && open_bracket(&stream[start..b.pos].iter().collect::<String>()).is_none()
-                    {
-                        cuts.insert(b.pos);
-                    }
+                if measured[w[0]].zip(measured[w[1]]).is_some_and(|(ga, gb)| ends_paragraph(&ga, &gb, &region))
+                    && stops_short(w[0], w[1], ids, &starts)
+                {
+                    cuts.insert(b.pos);
                 }
+                continue;
+            }
+            let (Some(ga), Some(gb)) = (&set[w[0]], &set[w[1]]) else {
+                continue;
+            };
+            if laid_out[w[0]] {
                 continue;
             }
             let Some(&start) = starts.range(..=a.pos).next_back() else {
@@ -515,7 +773,7 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
             let mut begins = a.pos == start;
             while !begins && from > 0 {
                 let s = &src[ids[from - 1]];
-                let Some(g) = &s.span else { break };
+                let Some(g) = &set[ids[from - 1]] else { break };
                 if !full(g, end, g.em.min(ga.em)) {
                     begins = true;
                     break;
@@ -523,10 +781,7 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
                 from -= 1;
                 begins = s.pos == start;
             }
-            let lines = ids[from..=k]
-                .iter()
-                .filter_map(|&i| src[i].span.as_ref())
-                .collect::<Vec<_>>();
+            let lines = ids[from..=k].iter().filter_map(|&i| set[i].as_ref()).collect::<Vec<_>>();
             // The continuation lines seen agree on one indent; a block of
             // names and addresses set in steps (「（甲）株式会社…」 under an
             // address) has none.
@@ -638,6 +893,8 @@ fn sources(analysis: &Analysis, field: Field) -> Option<(Vec<Source>, String)> {
                         span: span_geometry(page, line, &counts),
                         gap: first_gap(page, line, &counts),
                         lead: lead_extent(page, line, &counts),
+                        pieces: pieces(page, line, &counts),
+                        bounds: line_bounds(page, line, &counts),
                     });
                 } else {
                     // A table or an unbound line still occupies the stream;
@@ -652,6 +909,8 @@ fn sources(analysis: &Analysis, field: Field) -> Option<(Vec<Source>, String)> {
                         span: None,
                         gap: None,
                         lead: None,
+                        pieces: None,
+                        bounds: None,
                     });
                 }
                 pos += text.chars().count();
@@ -1955,5 +2214,31 @@ mod tests {
             assert_eq!(b.trim(), "（新設）", "{article}");
         }
         assert!(rows[start].0.contains("<表>"));
+    }
+
+    #[test]
+    fn only_runs_set_level_with_another_line_make_a_table_row() {
+        let line = |runs: &[[f32; 2]]| Pieces { axis: 0, em: 8., cross: 0., size: 8., runs: runs.to_vec(), starts: runs.iter().map(|r| r[0]).collect() };
+        // 品名・規格単位・薬価: the quantity column ends at one place.
+        let a = line(&[[91., 159.], [327., 363.], [387., 419.]]);
+        let b = line(&[[91., 163.], [331., 363.], [387., 419.]]);
+        // Sentences with blanks (「令和　　年　　月」) where the words fall.
+        let c = line(&[[61., 140.], [160., 300.], [324., 419.]]);
+        let d = line(&[[61., 200.], [220., 250.], [270., 419.]]);
+        assert_eq!(table_rows(vec![Some(&a), Some(&b)]), [true, true]);
+        assert_eq!(table_rows(vec![Some(&c), Some(&d)]), [false, false]);
+        // Two runs (an entry and its page number) are no row.
+        let e = line(&[[61., 200.], [230., 239.]]);
+        assert_eq!(table_rows(vec![Some(&e), Some(&e)]), [false, false]);
+    }
+
+    #[test]
+    fn a_page_number_is_set_apart_but_a_second_column_of_text_is_not() {
+        let line = |runs: &[[f32; 2]]| Pieces { axis: 0, em: 8., cross: 0., size: 8., runs: runs.to_vec(), starts: vec![] };
+        // 「（同三七四）　　三」、「ア　カバーあり　　345,000円」
+        assert!(short_tail(&line(&[[69.8, 123.8], [230.1, 239.1]])));
+        assert!(short_tail(&line(&[[123., 179.], [385., 419.]])));
+        // Two columns of text the trace read as one line.
+        assert!(!short_tail(&line(&[[463.2, 603.2], [634.8, 774.7]])));
     }
 }

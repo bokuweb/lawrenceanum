@@ -158,6 +158,95 @@ pub(crate) fn first_gap(
     }
 }
 
+/// A space wider than this many ems is no space a sentence sets: a contents
+/// entry before its page number, the cells of a table printed without rules.
+const WIDE: f32 = 1.25;
+
+/// A line cut at every space wider than [`WIDE`]: the runs of text the
+/// original sets apart along it.
+#[derive(Clone)]
+pub(crate) struct Pieces {
+    pub(crate) axis: usize,
+    pub(crate) em: f32,
+    /// Where the line sits across its axis (the middle of its Words).
+    pub(crate) cross: f32,
+    /// The largest Word across the line: the type size it is set in, where
+    /// `em` is the smallest.
+    pub(crate) size: f32,
+    /// Start and end of each run along the line, in order.
+    pub(crate) runs: Vec<[f32; 2]>,
+    /// Where a Word starts after a space of half an em or more: the start of
+    /// a run, or of the text after a label inside one (「振　替　単　位　振替
+    /// 法の…」 runs its last letter and the text after it together).
+    pub(crate) starts: Vec<f32>,
+}
+
+impl Pieces {
+    /// The line from its first run to its last, as a [`Geometry`].
+    pub(crate) fn geometry(&self) -> Geometry {
+        let (axis, cross) = (self.axis, 1 - self.axis);
+        let mut bounds = [0.; 4];
+        bounds[axis] = self.runs[0][0];
+        bounds[axis + 2] = self.runs[self.runs.len() - 1][1];
+        bounds[cross] = self.cross - self.size / 2.;
+        bounds[cross + 2] = self.cross + self.size / 2.;
+        Geometry { bounds, em: self.em, axis }
+    }
+}
+
+/// The box around all Words of a line bound to it.
+pub(crate) fn line_bounds(page: &PageTrace, line: &Line, counts: &BTreeMap<usize, usize>) -> Option<[f32; 4]> {
+    line_boxes(page, line, counts)?.into_iter().reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+}
+
+/// The runs of a line whose Words all sit on one line of one size. Unlike
+/// [`flow`], Words may overlap (a half-width comma in a full-width box) and
+/// need not run long along the line, so a heading spaced out letter by letter
+/// (「内　用　薬」) has runs too.
+pub(crate) fn pieces(page: &PageTrace, line: &Line, counts: &BTreeMap<usize, usize>) -> Option<Pieces> {
+    let boxes = line_boxes(page, line, counts)?;
+    let chars = line.words.iter().map(|&id| compact(&page.words[id].text).chars().count()).sum::<usize>();
+    let mut choices = vec![];
+    for axis in [0, 1] {
+        let cross = 1 - axis;
+        let em = boxes.iter().map(|b| b[cross + 2] - b[cross]).reduce(f32::min)?;
+        let center = (boxes[0][cross] + boxes[0][cross + 2]) / 2.;
+        // The Words must hold their letters along the axis at that size:
+        // printed lines merged into one (each Word a line across the page)
+        // read down the page would set twenty letters in one em.
+        let along = boxes.iter().map(|b| b[axis + 2] - b[axis]).sum::<f32>();
+        if em > 0.
+            && along >= 0.25 * em * chars as f32
+            && boxes.iter().all(|b| {
+                b[cross + 2] - b[cross] <= 1.2 * em && ((b[cross] + b[cross + 2]) / 2. - center).abs() <= 0.25 * em
+            })
+        {
+            choices.push((axis, em, center));
+        }
+    }
+    // A line of one Word lies on both axes: it runs along the one it is
+    // longer on. One square Word gives no axis.
+    if choices.len() == 2 {
+        choices.retain(|&(axis, em, _)| boxes.iter().any(|b| b[axis + 2] - b[axis] > 1.5 * em));
+    }
+    let [(axis, em, cross)] = choices[..] else { return None };
+    let size = boxes.iter().map(|b| b[3 - axis] - b[1 - axis]).fold(em, f32::max);
+    let mut along = boxes.iter().map(|b| [b[axis], b[axis + 2]]).collect::<Vec<_>>();
+    along.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut runs: Vec<[f32; 2]> = vec![];
+    let mut starts = vec![];
+    for s in along {
+        if runs.last().is_none_or(|last| s[0] - last[1] >= 0.5 * em) {
+            starts.push(s[0]);
+        }
+        match runs.last_mut() {
+            Some(last) if s[0] - last[1] < WIDE * em => last[1] = last[1].max(s[1]),
+            _ => runs.push(s),
+        }
+    }
+    Some(Pieces { axis, em, cross, size, runs, starts })
+}
+
 fn flow(boxes: &[[f32; 4]]) -> Option<Geometry> {
     let mut choices = vec![];
     for axis in [0, 1] {
