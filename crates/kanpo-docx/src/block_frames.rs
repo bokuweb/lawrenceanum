@@ -18,8 +18,6 @@ use kanpo_parser::{
 };
 use std::ops::Range;
 
-/// How far an end side or a span may be from where it should be, in points.
-const TOLERANCE: f64 = 1.;
 /// How far a glyph box may cross a frame side and still count as inside it.
 const SLACK: f32 = 0.5;
 
@@ -46,72 +44,17 @@ struct Part {
     rect: [f64; 4],
 }
 
-/// Two parallel dashed lines of one span: `axis` is the axis they run along
-/// (0 = horizontal lines), `closed` whether the side across them is drawn at
-/// the low and high end of the span.
-#[derive(Clone, Debug)]
-struct Rect {
-    bounds: [f64; 4],
-    axis: usize,
-    closed: [bool; 2],
-    size: u8,
-}
-
-fn axis(s: &Segment) -> usize {
-    usize::from((s.a[0] - s.b[0]).abs() <= 0.01)
-}
-fn span(s: &Segment) -> (f64, f64) {
-    let k = axis(s);
-    (s.a[k].min(s.b[k]), s.a[k].max(s.b[k]))
-}
-fn position(s: &Segment) -> f64 {
-    s.a[1 - axis(s)]
-}
-
-fn rects(lines: &[Segment]) -> Vec<Rect> {
-    let same_span = |s: &Segment, t: &Segment| {
-        let (a, b) = (span(s), span(t));
-        axis(s) == axis(t)
-            && s.size == t.size
-            && (a.0 - b.0).abs() <= TOLERANCE
-            && (a.1 - b.1).abs() <= TOLERANCE
-    };
-    // The nearest line of the same span past `s` (`dir` 1) or before it (-1).
-    let nearest = |s: &Segment, dir: f64| {
-        lines
-            .iter()
-            .filter(|t| same_span(s, t) && (position(t) - position(s)) * dir > TOLERANCE)
-            .min_by(|t, u| {
-                ((position(t) - position(s)).abs()).total_cmp(&(position(u) - position(s)).abs())
-            })
-    };
-    let mut out = Vec::new();
-    for s in lines {
-        let Some(t) = nearest(s, 1.) else { continue };
-        if nearest(t, -1.).is_none_or(|back| (position(back) - position(s)).abs() > 0.01) {
-            continue;
-        }
-        let k = axis(s);
-        let (lo, hi) = span(s);
-        let (p0, p1) = (position(s), position(t));
-        let closed = [lo, hi].map(|end| {
-            lines.iter().any(|u| {
-                axis(u) == 1 - k
-                    && u.size == s.size
-                    && (position(u) - end).abs() <= TOLERANCE
-                    && span(u).0 <= p0 + TOLERANCE
-                    && span(u).1 >= p1 - TOLERANCE
-            })
-        });
-        let bounds = if k == 0 { [lo, p0, hi, p1] } else { [p0, lo, p1, hi] };
-        out.push(Rect {
-            bounds,
-            axis: k,
-            closed,
+/// The frames the page's dashed lines draw (see `kanpo_pdf::dashed_frames`).
+pub(crate) fn rects(lines: &[Segment]) -> Vec<kanpo_pdf::dashed_frames::DashedFrame> {
+    let lines = lines
+        .iter()
+        .map(|s| kanpo_pdf::dashed_frames::DashedLine {
+            a: s.a,
+            b: s.b,
             size: s.size,
-        });
-    }
-    out
+        })
+        .collect::<Vec<_>>();
+    kanpo_pdf::dashed_frames::frames(&lines)
 }
 
 /// Where a line's glyphs lie relative to a rectangle.

@@ -978,6 +978,78 @@ mod tests {
         }
     }
 
+    /// No.11 table 4: a dashed frame starts in the middle of the table, at the
+    /// row 三〇MHz以上…, in both 新旧 fields and runs over the page breaks to
+    /// the table's end, then on around the note after it. The table stays one
+    /// table; the framed rows get dashed outer sides, the first framed row a
+    /// dashed top, and the rows before the frame none. The last row has no
+    /// dashed bottom: the frame closes after the note, not on that row.
+    #[test]
+    fn a_dashed_frame_from_the_middle_of_a_table_dashes_the_framed_rows() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let text = |s: &str| {
+            s.split("<w:t xml:space=\"preserve\">")
+                .skip(1)
+                .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                .collect::<String>()
+        };
+        // Rows of nested tables: (text of the first cell, dashed sides of
+        // the first cell, dashed sides of the last cell).
+        let rows = doc
+            .split("<w:tr>")
+            .skip(1)
+            .filter_map(|r| r.split("</w:tr>").next())
+            .filter(|r| !r.contains("<w:tbl>"))
+            .map(|r| {
+                let cells = r.split("<w:tc>").skip(1).collect::<Vec<_>>();
+                let dashed = |c: &str| {
+                    let borders = c.split("</w:tcBorders>").next().unwrap_or("");
+                    ["top", "left", "bottom", "right"]
+                        .into_iter()
+                        .filter(|s| borders.contains(&format!("<w:{s} w:val=\"dashed\"")))
+                        .collect::<Vec<_>>()
+                };
+                (text(cells[0]), dashed(cells[0]), dashed(cells[cells.len() - 1]))
+            })
+            .collect::<Vec<_>>();
+        let find = |start: &str| rows.iter().filter(|r| r.0.starts_with(start)).collect::<Vec<_>>();
+        for (start, first, last) in [
+            ("九kHz以上一五〇kHz未満", vec![], vec![]),
+            ("一五〇kHz以上三〇MHz未満", vec!["bottom"], vec!["bottom"]),
+            ("三〇MHz以上一、〇〇〇MHz未満", vec!["top", "left"], vec!["top", "right"]),
+            ("八六〇MHz以上八九〇MHz以下", vec!["left"], vec!["right"]),
+        ] {
+            let found = find(start);
+            assert_eq!(found.len(), 2, "{start}: one row per 新旧 field");
+            for r in found {
+                assert_eq!((&r.1, &r.2), (&first, &last), "{start}");
+            }
+        }
+        // The last framed rows of 改正後 (four pages on) and 改正前.
+        for start in ["四、五〇〇MHz以上四、九〇〇MHz以下", "二、一一〇MHz以上二、一七〇MHz以下"] {
+            let found = find(start);
+            assert_eq!(found.len(), 1, "{start}");
+            assert_eq!((&found[0].1, &found[0].2), (&vec!["left"], &vec!["right"]), "{start}");
+        }
+    }
+
+    /// No.11, last page of the last 新旧 row: a dashed frame encloses the end
+    /// of the frequency table and the note below it. The table's last row
+    /// continues the table of the earlier pages, and the note is prose after
+    /// it, not a cell of a table the frame's sides would rule.
+    #[test]
+    fn a_dashed_frame_around_a_table_and_its_note_rules_neither() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let last = doc.find("四、五〇〇").unwrap();
+        let previous = doc[..last].rfind("四、一〇〇").unwrap();
+        assert!(!doc[previous..last].contains("<w:tbl>"));
+        let note = last + doc[last..].find("注　七一〇").unwrap();
+        assert_eq!(doc[last..note].matches("</w:tbl>").count(), 1);
+        assert!(!doc[last..note].contains("<w:tbl>"));
+    }
+
     /// No.11: dashed frames around a table and its notes inside 新旧 cells,
     /// the heading above them left out; one frame runs over two source pages
     /// and one over three. Each is a dashed box around exactly that content,

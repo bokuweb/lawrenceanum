@@ -82,21 +82,66 @@ fn source_rows(a: &Value) -> Value {
         .collect::<Vec<_>>())
 }
 fn checked(k: &str, index: usize) {
+    checked_with(
+        k,
+        &read(&format!("{k}-baseline155.json")),
+        vec![],
+        &read("documents156.json")[index],
+    );
+}
+/// `old` is the reviewed baseline; `rows_before` the 2-column rows of the
+/// page above the certified amounts.
+fn checked_with(k: &str, old: &Value, rows_before: Vec<Value>, document: &Value) {
     let (a, r, x, o) = analyze(&[k]);
-    let old = read(&format!("{k}-baseline155.json"));
     assert_eq!(
-        contract::reviewed_terminal_projection(&old, &a, &r, &x, &o),
+        contract::reviewed_terminal_projection(old, &a, &r, &x, &o),
         1
     );
-    assert_eq!(source_rows(&a), manual(k));
-    assert_eq!(
-        a["articles"][0]["document"],
-        read("documents156.json")[index]
-    );
+    let mut rows = rows_before;
+    rows.extend(manual(k).as_array().unwrap().iter().cloned());
+    assert_eq!(source_rows(&a), json!(rows));
+    assert_eq!(a["articles"][0]["document"], *document);
+}
+/// The ruled box of `KEYS[0]` (upper right): a closed solid frame with one
+/// column rule, transcribed from the page. The dashed frame around it gives
+/// no rule of its own, so the box is a 14 x 2 table above the amounts.
+const BOX_0654: [[&str; 2]; 14] = [
+    ["３級地（旧４級地であつた地域）", "1.076"],
+    ["３級地（旧５級地であつた地域）", "1.069"],
+    ["３級地（旧６級地であつた地域）", "1.063"],
+    ["３級地（旧無級地であつた地域）", "1.025"],
+    ["４級地（旧４級地であつた地域）", "1.069"],
+    ["４級地（旧５級地であつた地域）", "1.057"],
+    ["４級地（旧６級地であつた地域）", "1.044"],
+    ["４級地（旧７級地であつた地域）", "1.038"],
+    ["４級地（旧無級地であつた地域）", "1.025"],
+    ["５級地（旧６級地であつた地域）", "1.031"],
+    ["５級地（旧７級地であつた地域）", "1.019"],
+    ["５級地（旧無級地であつた地域）", "1.013"],
+    ["無級地（旧７級地であつた地域）", "1.013"],
+    ["無級地（旧無級地であつた地域）", "1.000"],
+];
+fn box_rows() -> Vec<Value> {
+    BOX_0654.iter().map(|r| json!(r)).collect()
+}
+/// The baseline of `k`; for `KEYS[0]`, `baseline155` with only the ruled box
+/// written as its table.
+fn baseline(k: &str) -> Value {
+    read(&if k == KEYS[0] {
+        format!("{k}-boxed.json")
+    } else {
+        format!("{k}-baseline155.json")
+    })
 }
 #[test]
 fn original_rates_and_coincident_numbered_labels_keep_all_twenty_amounts() {
-    checked(KEYS[0], 0);
+    let k = KEYS[0];
+    checked_with(
+        k,
+        &baseline(k),
+        box_rows(),
+        &read(&format!("{k}-document-boxed.json")),
+    );
 }
 #[test]
 fn a_full_cashflow_parent_keeps_two_empty_section_amounts() {
@@ -129,10 +174,7 @@ fn original_flow_and_nearby_edges_alone_do_not_invent_last_glyph_evidence() {
             assert!(!x.contains(" data-native-terminal-glyph="));
             i.xhtml = x;
         }
-        assert_eq!(
-            wire(&kanpo_parser::analyze_item(&inputs)),
-            read(&format!("{k}-baseline155.json"))
-        );
+        assert_eq!(wire(&kanpo_parser::analyze_item(&inputs)), baseline(k));
     }
 }
 fn rejected(old: &Value, a: &Value, r: &[Value], x: &[String], o: &[Value]) {
@@ -208,12 +250,14 @@ fn actual_three_consecutive_pages_change_only_the_newly_certified_source_parent(
         "20260724g001650656",
     ];
     let (a, r, x, o) = analyze(&keys);
-    let old = read("consecutive-three-pages-baseline155.json");
+    let old = read("consecutive-three-pages-boxed.json");
     assert_eq!(
         contract::reviewed_terminal_projection(&old, &a, &r, &x, &o),
         1
     );
     assert_eq!(a["pages"][1], old["pages"][1]);
     assert_eq!(a["pages"][2], old["pages"][2]);
-    assert_eq!(source_rows(&a), manual(keys[0]));
+    let mut rows = box_rows();
+    rows.extend(manual(keys[0]).as_array().unwrap().iter().cloned());
+    assert_eq!(source_rows(&a), json!(rows));
 }

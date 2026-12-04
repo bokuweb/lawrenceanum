@@ -3,6 +3,7 @@
 //! poppler（`pdftotext` / `pdftocairo`）に頼らず、WASM でも動くように必要な部分だけを持つ。
 
 pub mod bbox;
+pub mod dashed_frames;
 pub mod document;
 pub mod font;
 pub mod object;

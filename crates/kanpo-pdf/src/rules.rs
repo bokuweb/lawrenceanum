@@ -49,6 +49,8 @@ const CLIP_TOL: f64 = 1.0;
 
 pub fn page_rules(page: &Page) -> PageRules {
     let mut rules = PageRules::default();
+    // Which of the rules were drawn dashed, with their stroke width.
+    let (mut dashed_v, mut dashed_h) = (Vec::new(), Vec::new());
     for path in &page.paths {
         let [sp] = path.subpaths.as_slice() else {
             continue;
@@ -89,6 +91,7 @@ pub fn page_rules(page: &Page) -> PageRules {
                     y0: y0 as f32,
                     y1: y1 as f32,
                 });
+                dashed_v.push(path.dashed.then_some(path.line_width));
             } else if dy < SKEW && dx > MIN_LEN {
                 let y = (y1 + y2) / 2.0;
                 let (x0, x1) = (x1.min(x2).max(cx0), x1.max(x2).min(cx1));
@@ -100,10 +103,70 @@ pub fn page_rules(page: &Page) -> PageRules {
                     x0: x0 as f32,
                     x1: x1 as f32,
                 });
+                dashed_h.push(path.dashed.then_some(path.line_width));
             }
         }
     }
+    drop_block_frames(page, &mut rules, &dashed_v, &dashed_h);
     rules
+}
+
+/// Removes the sides of dashed frames around prose: they box a block of the
+/// page, and as rules they would pull the prose into a table cell. A dashed
+/// frame around a ruled table alone stays: its lines are the table's edges.
+fn drop_block_frames(page: &Page, rules: &mut PageRules, dashed_v: &[Option<f64>], dashed_h: &[Option<f64>]) {
+    use crate::dashed_frames::{frames, DashedLine};
+    let size = |w: f64| (w * 8.).round().clamp(1., 96.) as u8;
+    let vertical = |v: &VRule, w| DashedLine {
+        a: [v.x as f64, v.y0 as f64],
+        b: [v.x as f64, v.y1 as f64],
+        size: size(w),
+    };
+    let horizontal = |h: &HRule, w| DashedLine {
+        a: [h.x0 as f64, h.y as f64],
+        b: [h.x1 as f64, h.y as f64],
+        size: size(w),
+    };
+    let dashed = rules
+        .vertical
+        .iter()
+        .zip(dashed_v)
+        .filter_map(|(v, w)| w.map(|w| vertical(v, w)))
+        .chain(rules.horizontal.iter().zip(dashed_h).filter_map(|(h, w)| w.map(|w| horizontal(h, w))))
+        .collect::<Vec<_>>();
+    if dashed.is_empty() {
+        return;
+    }
+    let solid = rules
+        .vertical
+        .iter()
+        .zip(dashed_v)
+        .filter(|(_, w)| w.is_none())
+        .map(|(v, _)| [v.x, v.y0, v.x, v.y1].map(f64::from))
+        .chain(
+            rules
+                .horizontal
+                .iter()
+                .zip(dashed_h)
+                .filter(|(_, w)| w.is_none())
+                .map(|(h, _)| [h.x0, h.y, h.x1, h.y].map(f64::from)),
+        )
+        .collect::<Vec<_>>();
+    let glyphs = page
+        .glyphs
+        .iter()
+        .filter(|g| !g.invisible && !g.text.trim().is_empty())
+        .map(|g| g.bbox)
+        .collect::<Vec<_>>();
+    let blocks = frames(&dashed)
+        .into_iter()
+        .filter(|f| f.encloses_prose(&solid, &glyphs))
+        .collect::<Vec<_>>();
+    let framed = |l: DashedLine| blocks.iter().any(|f| f.size == l.size && f.has_side(&l));
+    let mut keep_v = dashed_v.iter();
+    rules.vertical.retain(|v| keep_v.next().copied().flatten().is_none_or(|w| !framed(vertical(v, w))));
+    let mut keep_h = dashed_h.iter();
+    rules.horizontal.retain(|h| keep_h.next().copied().flatten().is_none_or(|w| !framed(horizontal(h, w))));
 }
 
 // This list records candidates, not inferred fractions. Underlines/dashes must be
@@ -223,6 +286,26 @@ mod tests {
         assert_eq!(straight(&[[0.0, 0.0], [0.0, 216.0], [0.0, 100.0]]), None);
         assert_eq!(straight(&[[0.0, 0.0], [0.0, 216.0], [5.0, 300.0]]), None);
     }
+
+    /// No.11, page 48: a dashed frame closes around the end of a ruled table
+    /// and the note beside it. Its sides are no rules; the table's are.
+    #[test]
+    fn sides_of_a_dashed_frame_around_prose_are_not_rules() {
+        let pdf = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../kanpo-parser/tests/data/workbook/case-11.pdf"
+        ))
+        .unwrap();
+        let pages = crate::extract_pages(&pdf).unwrap();
+        let rules = page_rules(&pages[8]);
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        assert!(!rules.vertical.iter().any(|v| near(v.x, 299.7)));
+        assert!(!rules.horizontal.iter().any(|h| near(h.y, 89.25) || near(h.y, 421.25)));
+        assert!(rules.vertical.iter().any(|v| near(v.x, 446.8)));
+        for y in [91.2, 203.2, 411.2] {
+            assert!(rules.horizontal.iter().any(|h| near(h.y, y)));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +359,7 @@ mod enclosure_tests {
                 fill: true,
                 line_width: 1.,
                 clip: None,
+                dashed: false,
             }],
         };
         assert!(page_rules(&p).enclosures.is_empty());

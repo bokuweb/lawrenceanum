@@ -47,6 +47,7 @@ fn line(x: f64, a: f64, b: f64, width: f64) -> PathItem {
         fill: false,
         line_width: width,
         clip: None,
+        dashed: false,
     }
 }
 fn owned_matches(bytes: &[u8], pages: &[Page]) {
@@ -77,6 +78,7 @@ fn rooted(bytes: &[u8], suffix: bool) {
         fill: true,
         line_width: 1.,
         clip: None,
+        dashed: false,
     }];
     if suffix {
         expected.push(line(50., 110., 40., 2.));

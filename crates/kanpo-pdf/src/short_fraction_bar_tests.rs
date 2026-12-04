@@ -34,6 +34,7 @@ fn one() -> crate::page::Page {
             fill: false,
             line_width: 0.36,
             clip: None,
+            dashed: false,
         }],
     }
 }
