@@ -479,10 +479,39 @@ impl Document {
             match block {
                 Block::Paragraph { runs } => splice(runs),
                 Block::Shinkyu { rows ,..} => {
-                    for r in rows {
-                        splice(&mut r.after);
-                        splice(&mut r.before);
+                    let mut spliced: Vec<(ShinkyuRow, Vec<TableRun>)> = vec![];
+                    for mut r in std::mem::take(rows) {
+                        let mut after = splice_tables(std::mem::take(&mut r.after), tables);
+                        // A nested table whose cells continue over a page break
+                        // keeps its comparison cell open as well: the row's
+                        // field up to its next row heading is the rest of the
+                        // previous row's field.
+                        if let Some((_, runs)) = spliced.last_mut().filter(|_| r.after_table.is_none() && r.before_table.is_none()) {
+                            if seam_continues(runs, &after, scopes) {
+                                let (head, rest) = split_at_row_heading(after);
+                                let blank = r.before.iter().all(|x| x.table.is_none() && x.text.trim().is_empty());
+                                if rest.is_empty() && !blank {
+                                    // The other side pairs with the whole field.
+                                    after = head;
+                                } else {
+                                    runs.extend(head);
+                                    if rest.is_empty() {
+                                        continue;
+                                    }
+                                    after = rest;
+                                }
+                            }
+                        }
+                        spliced.push((r, after));
                     }
+                    *rows = spliced
+                        .into_iter()
+                        .map(|(mut r, after)| {
+                            r.after = join_adjacent_tables(after, scopes);
+                            splice(&mut r.before);
+                            r
+                        })
+                        .collect();
                 }
             }
         }
@@ -953,6 +982,43 @@ impl TableRun {
             sources: vec![],
         }
     }
+}
+/// Splits a field before its first row heading line.
+fn split_at_row_heading(runs: Vec<TableRun>) -> (Vec<TableRun>, Vec<TableRun>) {
+    let mut head = vec![];
+    let mut rest = vec![];
+    for t in runs {
+        if !rest.is_empty() || t.run.table.is_some() {
+            if rest.is_empty() { head.push(t) } else { rest.push(t) }
+            continue;
+        }
+        let lines = t.run.text.split('\n').collect::<Vec<_>>();
+        let Some(at) = lines.iter().position(|l| is_row_heading(l).is_some() || outline_heading(l)) else {
+            head.push(t);
+            continue;
+        };
+        let piece = |text: String| TableRun { run: Run { text, ..t.run.clone() }, sources: t.sources.clone() };
+        let before = lines[..at].join("\n");
+        if !before.trim().is_empty() {
+            head.push(piece(before));
+        }
+        rest.push(piece(lines[at..].join("\n")));
+    }
+    (head, rest)
+}
+/// `runs` ends with a table that the source continues, over a page seam, into
+/// the table `next` starts with.
+fn seam_continues(
+    runs: &[TableRun],
+    next: &[TableRun],
+    scopes: Option<&crate::native_table_scopes::Scopes>,
+) -> bool {
+    let (Some(scopes), Some(a), Some(b)) = (scopes, runs.last(), next.first()) else {
+        return false;
+    };
+    a.run.table.is_some()
+        && b.run.table.is_some()
+        && a.sources.last().zip(b.sources.first()).is_some_and(|(x, y)| scopes.page_seam(*x, *y).is_some())
 }
 fn join_adjacent_tables(
     runs: Vec<TableRun>,

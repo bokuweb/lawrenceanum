@@ -126,6 +126,14 @@ pub(crate) fn analyze_pages_with_rules(xhtml: &str, rules: &[Option<PageRules>])
                 !cut[k - 1]
             });
         }
+        // A grid continuing the table the previous page's comparison field
+        // leaves open is a table even where its cells alone look like prose.
+        let continuing = (!rotated && !sideways && pages.len() == pi)
+            .then(|| {
+                let previous = pi.checked_sub(1).and_then(|i| Some((pages.last()?, rules.get(i)?.as_ref()?)));
+                crate::open_table_continuations::grid(&grids, &cols, page_rules, previous, [width, height]).cloned()
+            })
+            .flatten();
         // 枠ごとの、中にある語の ID（普通の本文の段で表を組むのは、枠の中の語が全部その段に
         // あるときだけ。段に切ると表が左右に割れることがある）。
         let grid_words: Vec<Vec<usize>> = grids
@@ -666,7 +674,7 @@ pub(crate) fn analyze_pages_with_rules(xhtml: &str, rules: &[Option<PageRules>])
                 || plain_tiers.windows(2).any(|w| tiers_look_like_bands(&w[0], &w[1]));
             let tables: Vec<(f32, f32, f32, f32)> = grids
                 .iter()
-                .filter(|g| g.cells.len() >= 2 && !grids.iter().any(|o| g.encloses(o)) && vertical_inside(&cols, g) && !prose_cells(&cols, g))
+                .filter(|g| g.cells.len() >= 2 && !grids.iter().any(|o| g.encloses(o)) && vertical_inside(&cols, g) && (continuing.as_ref() == Some(*g) || !prose_cells(&cols, g)))
                 .map(|g| (g.left(), g.right(), g.top(), g.bottom()))
                 .chain(keyed)
                 .collect();
@@ -785,7 +793,7 @@ pub(crate) fn analyze_pages_with_rules(xhtml: &str, rules: &[Option<PageRules>])
                             && !grids.iter().any(|o| g.encloses(o))
                             && gw.iter().all(|id| ids.contains(id))
                             && vertical_inside(tier, g)
-                            && !prose_cells(tier, g)
+                            && (continuing.as_ref() == Some(*g) || !prose_cells(tier, g))
                     })
                     .map(|(g, _)| g)
                     .collect()

@@ -2267,6 +2267,7 @@ mod source_font_alias;
 mod native_table_scopes;
 mod table_page_seams;
 mod native_sparse_table_continuations;
+mod open_table_continuations;
 
 mod native_cell_lineage;
 
