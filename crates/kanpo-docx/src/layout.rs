@@ -104,9 +104,13 @@ impl<'a> Layout<'a> {
                 .flat_map(|r| &r.lines)
                 .filter_map(|l| l.table.as_ref())
             {
+                // The source table, or the first fragment of a statement form
+                // joined over a page or column break.
                 let own = source.to_nested();
-                if own.rows.len() != t.rows.len()
-                    || own.merges != t.merges
+                let lead = t.merges.iter().filter(|m| m.row < own.rows.len()).copied().collect::<Vec<_>>();
+                if own.rows.len() > t.rows.len()
+                    || (own.rows.len() < t.rows.len() && !crate::borders::cut_rows(source))
+                    || own.merges != lead
                     || own.rows.iter().zip(&t.rows).any(|(a, b)| {
                         a.len() != b.len()
                             || a.iter().zip(b).any(|(a, b)| {
@@ -131,15 +135,14 @@ impl<'a> Layout<'a> {
                     }
                     1
                 };
-                candidates.push(alignment::source(source, page, axis));
+                candidates.push((own.rows.len(), alignment::source(source, page, axis)));
             }
         }
-        let Some(first) = candidates.first() else {
-            return Default::default();
-        };
-        first
+        // Every source that holds the cell's row must agree on it.
+        candidates
             .iter()
-            .filter(|(key, value)| candidates.iter().all(|c| c.get(key) == Some(value)))
+            .flat_map(|(_, c)| c)
+            .filter(|&(key, value)| candidates.iter().filter(|(rows, _)| key.0 < *rows).all(|(_, c)| c.get(key) == Some(value)))
             .map(|(key, value)| (*key, *value))
             .collect()
     }

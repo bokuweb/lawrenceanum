@@ -380,6 +380,10 @@ pub(crate) struct Page {
     words: Vec<Word>,
     capture: Capture,
     geometry: BTreeMap<usize, (Basis, f64, f64, f64)>,
+    /// The words of each plain line the page reads alone. A table cell
+    /// with the same words (a line a statement form continues across pages)
+    /// is that source line.
+    plain_lines: BTreeSet<Vec<usize>>,
 }
 impl Page {
     pub fn new(
@@ -400,6 +404,14 @@ impl Page {
             .first()
             .map(|p| p.words.clone())
             .unwrap_or_default();
+        let plain_lines = original
+            .pages
+            .first()
+            .into_iter()
+            .flat_map(|p| p.regions.iter().flat_map(|r| &r.lines))
+            .filter(|l| l.table.is_none())
+            .map(|l| l.words.iter().copied().collect::<BTreeSet<_>>().into_iter().collect())
+            .collect();
         let mut geometry = BTreeMap::new();
         for (word, ids) in original
             .pages
@@ -442,6 +454,7 @@ impl Page {
             words,
             capture,
             geometry,
+            plain_lines,
         }
     }
     fn validate(
@@ -658,6 +671,10 @@ impl Page {
             .any(|p| cell.words.contains(&p.target))
         {
             let line = Line::text(cell.text.clone(), cell.words.clone());
+            let words: Vec<usize> = cell.words.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+            if self.plain_lines.contains(&words) {
+                return self.line(&line, trace);
+            }
             // 複数の行の欄（罫線の表の科目の欄）は 1 つの元の行に収まらないので、欄の語の順で全体を確かめる。元の行の
             // 基線（欄の最初の語と同じ軸の語の基線）が字の高さ以上離れた欄だけ（1 行の欄は元の 1 行の基線と送りで確かめる）。
             return self.physical(&line, trace).or_else(|| {

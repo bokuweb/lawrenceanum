@@ -31,6 +31,9 @@ struct SourceTable {
     /// box: there the sides of block frames no longer dash its cells.
     logical: [CellPlan; 2],
     physical: [CellPlan; 2],
+    /// Outer row edges the page leaves open, kept only where another
+    /// fragment of the joined table meets them.
+    ends: CellPlan,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Borders {
@@ -514,6 +517,33 @@ fn unruled_rows(t: &Table) -> CellPlan {
     }
     plan
 }
+/// Whether the parser cut rows inside one ruled row of this table.
+pub(crate) fn cut_rows(t: &Table) -> bool {
+    !unruled_rows(t).0.is_empty()
+}
+/// The outer edges of such a table where the page draws no rule: a statement
+/// form left open at a column or page break, and its continuation. Where the
+/// fragments are joined, Word draws none there either.
+fn open_ends(t: &Table, rules: &kanpo_parser::lines::PageRules) -> CellPlan {
+    let mut plan = CellPlan::default();
+    if t.rows == 0 || direction(t).is_some() || !cut_rows(t) {
+        return plan;
+    }
+    let drawn = |y: f32| rules.horizontal.iter().any(|h| (h.y - y).abs() <= 1. && h.x0 < t.x1 - 1. && t.x0 + 1. < h.x1);
+    for (row, edge) in [(0, Edge::Top), (t.rows - 1, Edge::Bottom)] {
+        let cells: Vec<_> = t.cells.iter().filter(|c| c.row == row).collect();
+        let y = if edge == Edge::Top { t.y0 } else { t.y1 };
+        let at = |c: &&kanpo_parser::trace::TableCell| if edge == Edge::Top { c.y0 == y } else { c.y1 == y };
+        if cells.is_empty() || !cells.iter().all(at) || drawn(y) {
+            continue;
+        }
+        // Empty cells the parser left out get no border there either.
+        for col in 0..t.cols {
+            plan.0.entry((row, col)).or_default().insert(edge, 0);
+        }
+    }
+    plan
+}
 /// The physical cell edges a dashed frame gives the table rows it runs over,
 /// for a frame that starts or ends inside a table: the outer sides of those
 /// rows, and an end of the frame where it closes on a row edge. The frame's
@@ -721,6 +751,7 @@ impl Borders {
                 field,
                 logical,
                 physical: Default::default(),
+                ends: Default::default(),
             });
         }
         Ok(out)
@@ -736,6 +767,7 @@ impl Borders {
         out.frames = frames;
         for (((source, page), frames), lines) in sources.iter().zip(&analysis.pages).zip(&sides).zip(&lines) {
             let segments = segments(source);
+            let rules = kanpo_pdf::page_rules(source.page());
             let off_frames = |s: &&Segment| !frames.iter().any(|&f| on_side(s, f));
             let unframed = segments.iter().filter(off_frames).copied().collect::<Vec<_>>();
             // Frames over table rows, drawn one side per path as often as not.
@@ -758,6 +790,7 @@ impl Borders {
                         field,
                         logical,
                         physical,
+                        ends: open_ends(table, &rules),
                     });
                 }
             }
@@ -823,6 +856,13 @@ impl Borders {
             } else {
                 for (&(r, c), sides) in &source.logical[framed].0 {
                     plan.0.insert((r + start, c), sides.clone());
+                }
+                for (&(r, c), sides) in &source.ends.0 {
+                    for (&edge, &size) in sides {
+                        if (edge == Edge::Top && start > 0) || (edge == Edge::Bottom && start + count < t.rows.len()) {
+                            plan.0.entry((r + start, c)).or_default().insert(edge, size);
+                        }
+                    }
                 }
             }
             scopes.entry((start, count)).or_default().push(plan);
