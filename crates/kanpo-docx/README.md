@@ -6,7 +6,7 @@
 
 1. `page_images(pdf)`: ページに置かれた画像を取り出し、8 bit グレースケールに復号する（FlateDecode の 8 bit・1 bit、CCITTFaxDecode G4、DCTDecode。原本 3000 冊分の画像の形式を調べた）。ページの表示の向き（`/Rotate`）に起こして、字が正立した画像にする。どのページにもある、ほぼ白い背景の画像（黒い画素が 0.05% 未満）は除く。
 2. `ocr_images(pdf)` が認識対象の画像を返し、呼出元が OCR する（ndlocr-lite-rs。CLI はネイティブ、ブラウザは WASM）。原本の表のセルに一意に対応する図は認識対象から除き、元の画像を保つ。認識領域の枠は画像の画素。`ocr_page` が、表示したページ全体の画素の枠（`kanpo_parser::OcrPage`）に写す。
-3. `convert(pdf, ocr)`: PDF の字と OCR の結果を合わせて解析し（`kanpo_parser::analyze_item_with_ocr`。ネイティブの字と重なる OCR 領域は除く）、記事ごとに段落・本文の中の表（結合セル付き）・新旧対照表（2 列の表）を DOCX に書く（[docx-rs](https://github.com/bokuweb/docx-rs)）。記事の最初の行は太字にする。
+3. `convert(pdf, ocr)`: PDF の字と OCR の結果を合わせて解析し（`kanpo_parser::analyze_item_with_ocr`。ネイティブの字と重なる OCR 領域は除く）、記事ごとに段落・本文の中の表（結合セル付き）・新旧対照表（2 列の表）を DOCX に書く（[docx-rs](https://github.com/bokuweb/docx-rs)）。字の太さは原本のフォントに合わせる。PDF が使うフォントの名前の太さ（`-W3`・`-W5` など）を比べ、最も細いものより太いフォントの字（官報ではゴシック W5 の条名・号数・別表など）を太字、最も細いフォントの字（明朝 W3 の本文・公布文、「改正後」「改正前」の欄見出し）を標準にする。名前に太さが無いフォントの字（数字用の `MFGothicRailwayNum` など）は太さを決めず、従来どおり記事の最初の行だけを太字にする。
 
 ## ライブラリ
 

@@ -150,7 +150,14 @@ pub fn convert(pdf: &[u8], ocr: &[Option<OcrPage>]) -> Result<Vec<u8>> {
     let mut styles = decorations::SourceStyles::from_media(&source, pdf)?;
     styles.rebind_fonts(pdf, &analysis, &documents, &source)?;
     let painted = painted_insertions(pdf, &documents);
-    docx::write_documents(&analysis, &documents, &pictures, &styles, &painted)
+    docx::write_documents(
+        &analysis,
+        &documents,
+        &pictures,
+        &styles,
+        &painted,
+        source.fonts.label_bold,
+    )
 }
 
 /// Readings of characters painted as shapes (`painted`), bound to the source

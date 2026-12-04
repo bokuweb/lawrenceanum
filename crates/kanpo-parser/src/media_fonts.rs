@@ -38,6 +38,9 @@ pub struct Unresolved {
 pub struct Audit {
     pub bindings: Vec<Binding>,
     pub styles: Vec<StyleBinding>,
+    /// Whether the printed comparison role captions are bold; `None` when
+    /// the PDF prints none or their glyphs disagree.
+    pub label_bold: Option<bool>,
     pub rubies: Vec<Ruby>,
     pub unresolved: Vec<Unresolved>,
 }
@@ -115,6 +118,7 @@ fn analyze_inner(
     let mut out = Audit {
         bindings: vec![],
         styles: vec![],
+        label_bold: None,
         rubies: vec![],
         unresolved: vec![],
     };
@@ -422,5 +426,6 @@ fn analyze_inner(
         })
     });
     out.styles = styles::bind(base, documents, sources, &out.bindings);
+    out.label_bold = styles::label_weight(base, sources);
     out
 }
