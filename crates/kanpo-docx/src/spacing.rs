@@ -127,8 +127,9 @@ fn prose_label(text: &str) -> Option<&str> {
 
 /// A two-letter heading set one letter per original Word (「附　則」「備　考」).
 /// The gap must be measured, so ordinary prose split into one-letter Words
-/// without space is never letter-spaced. Longer letter-spaced lines (the
-/// promulgation 「御名　御璽」) keep their established word-level rendering.
+/// without space is never letter-spaced. Longer lines set one letter per
+/// Word (the promulgation 「御　名　　御　璽」) are measured by `line_gaps`
+/// (`one_glyph_gaps`).
 fn spaced_heading(words: &[Word], ids: &[usize]) -> Option<(String, Vec<(usize, usize)>)> {
     if ids.len() != 2 {
         return None;
@@ -279,6 +280,20 @@ mod tests {
             true,
         );
         assert!(tight.gaps("（２）（１）に規定する", true).is_empty());
+    }
+    #[test]
+    fn a_line_of_one_glyph_words_counts_its_blanks_in_glyphs() {
+        // 「御　名　　御　璽」: one, two and one em between the letters.
+        let w = column(&[("御", 0., 8.), ("名", 16., 24.), ("御", 40., 48.), ("璽", 56., 64.)]);
+        assert_eq!(one_glyph_gaps(&w, &[0, 1, 2, 3]), Some(vec![1, 2, 1]));
+        // Touching letters count none; two letters alone are left to
+        // `spaced_heading`.
+        let w = column(&[("〔", 0., 8.), ("公", 8., 16.), ("告", 32., 40.), ("〕", 40., 48.)]);
+        assert_eq!(one_glyph_gaps(&w, &[0, 1, 2, 3]), Some(vec![0, 2, 0]));
+        assert_eq!(one_glyph_gaps(&w, &[0, 1]), None);
+        // Letters spread to fill a width off the em grid are not measured.
+        let w = column(&[("合", 0., 8.), ("計", 19., 27.), ("額", 38., 46.)]);
+        assert_eq!(one_glyph_gaps(&w, &[0, 1, 2]), None);
     }
     #[test]
     fn a_blank_counts_whole_characters_of_the_line_pitch() {
@@ -529,6 +544,7 @@ pub(crate) fn line_gaps(analysis: &Analysis) -> ([String; 3], Vec<LineGap>) {
     for (pi, page) in analysis.pages.iter().enumerate() {
         let mut runs = |ids: &[usize]| {
             let mut found = Vec::new();
+            let spread = one_glyph_gaps(&page.words, ids);
             for (k, pair) in ids.windows(2).enumerate() {
                 let (Some(a), Some(b)) = (page.words.get(pair[0]), page.words.get(pair[1])) else {
                     continue;
@@ -556,11 +572,16 @@ pub(crate) fn line_gaps(analysis: &Analysis) -> ([String; 3], Vec<LineGap>) {
                 // measured along the line the parser built, and only when
                 // more follows: two letters alone (a table heading 「合　計」
                 // spread across its cell) are not a label and its text.
-                let spaces = measured(a, b)
-                    .or_else(|| {
-                        (k == 0 && ids.len() > 2 && square(a) && square(b)).then(|| line_gap(a, b)).flatten()
-                    })
-                    .map(|n| if n == 0 { 0 } else { blank_width(&page.words, ids, a, b) });
+                // A line set one glyph per Word on whole glyph steps is
+                // measured by its glyphs (`one_glyph_gaps`).
+                let spaces = match &spread {
+                    Some(gaps) => Some(gaps[k]),
+                    None => measured(a, b)
+                        .or_else(|| {
+                            (k == 0 && ids.len() > 2 && square(a) && square(b)).then(|| line_gap(a, b)).flatten()
+                        })
+                        .map(|n| if n == 0 { 0 } else { blank_width(&page.words, ids, a, b) }),
+                };
                 match spaces {
                     Some(0) => {}
                     // A blank must be empty on the page: a Word set inside
@@ -614,9 +635,9 @@ fn blank_width(words: &[Word], ids: &[usize], a: &Word, b: &Word) -> usize {
     // The line's pitch: the narrowest mean advance inside its Words of two
     // or more glyphs, which Poppler groups only when they are set together
     // (a Word stretched by a gap inside it, 「日から」 of a stacked date in a
-    // form heading, must not widen it). A line spread one glyph per Word
-    // (「御　名　　御　璽」) has none; its pitch is then the narrowest step
-    // from one Word to the next along the line.
+    // form heading, must not widen it). A line spread one glyph per Word off
+    // the em grid has none (on it, `one_glyph_gaps` measures the line); its
+    // pitch is then the narrowest step from one Word to the next along it.
     let line = ids
         .iter()
         .filter_map(|&id| words.get(id).filter(|w| w.id == id && w.status == WordStatus::Used))
@@ -642,6 +663,40 @@ fn blank_width(words: &[Word], ids: &[usize], a: &Word, b: &Word) -> usize {
     let pitch = if pitch.is_finite() { pitch.max(em) } else { em };
     let k = (b_start - (a_end - a_em)) / pitch - 1.;
     ((k + 0.25).floor() as usize).clamp(1, 4)
+}
+
+/// The blanks of a line set one glyph per Word (「御　名　　御　璽」): three or
+/// more square one-glyph Words on one line of centers, whose gaps along it are
+/// all whole numbers of their glyph size. The glyphs themselves give the
+/// pitch, so each gap counts its blank characters (0 where two glyphs touch),
+/// four at most (D3a). A line whose gaps are not all whole (letters spread
+/// to fill a width) is not measured.
+fn one_glyph_gaps(words: &[Word], ids: &[usize]) -> Option<Vec<usize>> {
+    if ids.len() < 3 {
+        return None;
+    }
+    let ws = ids
+        .iter()
+        .map(|&id| words.get(id).filter(|w| w.id == id && w.status == WordStatus::Used))
+        .collect::<Option<Vec<_>>>()?;
+    if ws.iter().any(|w| compact(&w.text).chars().count() != 1 || !square(w)) {
+        return None;
+    }
+    let frames = ws.iter().map(|w| glyph_frame(w)).collect::<Vec<_>>();
+    let em = frames.iter().map(|f| f[2] - f[0]).reduce(f32::min)?;
+    let center = |f: &[f32; 4], axis: usize| (f[axis] + f[axis + 2]) / 2.;
+    // The axis along which the centers advance: across it they all agree.
+    let axis = [1, 0].into_iter().find(|&axis| {
+        let cross = 1 - axis;
+        frames.iter().all(|f| (center(f, cross) - center(&frames[0], cross)).abs() <= 0.3 * em)
+    })?;
+    frames
+        .windows(2)
+        .map(|p| {
+            let n = (p[1][axis] - p[0][axis + 2]) / em;
+            (n > -0.2 && (n - n.round()).abs() <= 0.2).then(|| (n.round().max(0.) as usize).min(4))
+        })
+        .collect()
 }
 
 /// Whether another used Word overlaps the space between `a` and `b`.

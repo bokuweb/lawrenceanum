@@ -12,6 +12,7 @@
 mod annotations;
 mod block_frames;
 mod borders;
+mod captions;
 mod continuations;
 mod decorations;
 pub mod docx;
