@@ -2682,7 +2682,15 @@ fn page_words_with_styles_capture(
             declared == sources && values.iter().filter(|(t, _)| t == text).all(|(_, other)| other == b)
         })
         });
+        let straddles = crate::native_rule_straddles::select(&raws, &native_vertical, page_rules);
+        let all_native = native_vertical.clone();
         retain_inline_native_quotes(&raws, &horizontal_font_words, &mut native_vertical);
+        for (key, values) in all_native {
+            for value in values.into_iter().filter(|(t, _)| straddles.contains(&(key, t.clone()))) {
+                let kept = native_vertical.entry(key).or_default();
+                if !kept.contains(&value) { kept.push(value); }
+            }
+        }
         for (x,y,x1,y1,text) in &mut raws {
             if let Some((_,b)) = native_vertical.get(&[x.to_bits(),y.to_bits(),x1.to_bits(),y1.to_bits()]).and_then(|xs| xs.iter().find(|(t,_)| t == text)) {
                 (*x, *y, *x1, *y1) = (b[0],b[1],b[2],b[3]);

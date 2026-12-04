@@ -121,6 +121,8 @@ fn wrapped(prev: &Line, next: &Line, right: f32) -> bool {
     let text: String = prev.words.iter().map(|w| w.text.as_str()).collect();
     let numeric = text.chars().filter(|c| c.is_ascii_digit()).count() * 2 >= text.chars().count();
     let end = prev.words.iter().map(|w| w.x1).fold(f32::NEG_INFINITY, f32::max);
+    // 続きは次の行に組まれる。1.5 字分より下に離れて置かれた行（引当金の表の欄の上の「貸倒引当金」と下の「計」）は別の項目。
+    let below = next.y0 - prev.y1;
     let next: String = next.words.iter().map(|w| w.text.as_str()).collect();
     // 行末の数が欄の間ほど空けて置かれた行（「その団体の数値　1.00」。右揃えの数値の欄）は折り返しではない。
     let em = (prev.y1 - prev.y0).max(1.0);
@@ -134,7 +136,7 @@ fn wrapped(prev: &Line, next: &Line, right: f32) -> bool {
     // 数で終わり、次の行が単位の英字で始まる（「426.0875」「MHz」、「8.5」「kHz」）なら、数の行でも折り返し。
     const UNITS: [&str; 12] = ["GHz", "MHz", "kHz", "Hz", "dB", "kW", "mW", "W", "mm", "cm", "km", "mL"];
     let unit_split = text.ends_with(|c: char| c.is_ascii_digit()) && UNITS.iter().any(|u| next.starts_with(u));
-    (unit_split || (!numeric && !trailing_number)) && !labeled(&next) && text.chars().count() >= 4 && right - end <= em * WRAP_EM
+    (unit_split || (!numeric && !trailing_number)) && !labeled(&next) && text.chars().count() >= 4 && right - end <= em * WRAP_EM && below <= em * 1.5
 }
 
 /// 幅 4 字分までの狭い欄で、`prev` が 2〜3 字の行で欄の右端の 1 字分以内まで組まれ、数を含まない（様式の表の欄見出し「その／他有／
@@ -2161,9 +2163,18 @@ fn grid_table_with(g: &Grid, words: &[Col], item_cols: usize, item_lists: bool) 
     // Supplement the record/financial heuristics only where they did not
     // establish a header. A sparse leading data record or amount band must not
     // become a header just because some source cells span rows and columns.
+    // The blank stub cell above the row labels may span the whole header band
+    // when no cell of the band prints a figure (a band of records continued
+    // from the previous page has a blank label cell too).
+    let figure_free = (0..g.cells.len()).filter(|&i| g.cells[i].y1 <= candidate_header_rows)
+        .all(|i| !text_of(i).chars().any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c)));
+    let blank_stub = |i: usize| {
+        let c = g.cells[i];
+        figure_free && c.x0 == 0 && c.y0 == 0 && c.y1 == candidate_header_rows && c.y1 >= 2 && cell_lines[i].is_empty()
+    };
     let source_header_rows = if header_rows == 0 && g.cells.iter().enumerate()
         .filter(|(_, c)| c.y1 <= candidate_header_rows)
-        .all(|(i, _)| !cell_lines[i].is_empty() && !cell_lines[i].iter().any(amount_line))
+        .all(|(i, _)| blank_stub(i) || (!cell_lines[i].is_empty() && !cell_lines[i].iter().any(amount_line)))
     { candidate_header_rows } else { 0 };
     let header_rows = header_rows.max(source_header_rows);
     let header_cell = |i: usize| g.cells[i].y1 <= header_rows;
@@ -2223,7 +2234,17 @@ fn grid_table_with(g: &Grid, words: &[Col], item_cols: usize, item_lists: bool) 
             // 数（任期の日付）を含む行が 3 行以上ある欄もあること（欄見出しの行の短い字の折り返しは除く）。
             let dated = band.iter().any(|&i| cell_lines[i].iter().filter(|l| l.words.iter().any(|w| w.text.chars().any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c)))).count() >= 3);
             let aligned_cells = dated && lined.len() >= 2 && lined.iter().all(|&i| lined.iter().any(|&j| j != i && pairs(i, j)));
-            counts.len() >= 4 && max >= 2 && counts.iter().filter(|&&c| c == max).count() < 2 && !amounts && !band.iter().any(|&i| rowlike_cell(i)) && !aligned_cells
+            // A record's cells start at its first line. Two or more cells whose every line sits on a later line of the
+            // longest cell are entries printed on those lines (the 「△」 of 貸倒引当金 in each amount column).
+            let longest = band.iter().copied().filter(|&i| !cell_lines[i].is_empty()).max_by_key(|&i| items(i));
+            let later_lines = longest.map_or(0, |m| {
+                let tol = |l: &Line| ((l.y1 - l.y0) * 0.4).max(ALIGN_TOL);
+                band.iter().filter(|&&j| {
+                    j != m && g.cells[j].x0 != g.cells[m].x0 && !cell_lines[j].is_empty()
+                        && cell_lines[j].iter().all(|l| cell_lines[m].iter().skip(1).any(|n| (n.center() - l.center()).abs() <= tol(l)))
+                }).count()
+            });
+            counts.len() >= 4 && max >= 2 && counts.iter().filter(|&&c| c == max).count() < 2 && !amounts && !band.iter().any(|&i| rowlike_cell(i)) && !aligned_cells && later_lines < 2
         };
         // 左端の欄の行が「第31826号」のような番号で始まる行と、その下に重ねた年月日（「令和８年８月24日」）の行なら、番号の
         // 行だけを行の頭にする（品種登録の表。1 件が 2 行に割れ、2 行目の欄の字（住所の続き・公表の年月日の続き）が別の行に
@@ -2539,6 +2560,21 @@ fn grid_table_with(g: &Grid, words: &[Col], item_cols: usize, item_lists: bool) 
                 words: ls.iter().flat_map(|l| l.words.iter().map(|w| w.id)).collect(),
             });
         }
+    }
+    // After the cells with text, so their order stays.
+    for (_, gc) in g.cells.iter().enumerate().filter(|&(i, _)| source_header_rows > 0 && blank_stub(i)) {
+        cells.push(trace::TableCell {
+            row: row_of(g.ys[gc.y0] + 0.5),
+            col: gc.x0,
+            rowspan: gc.y1 - gc.y0,
+            colspan: gc.x1 - gc.x0,
+            x0: g.xs[gc.x0],
+            y0: g.ys[gc.y0],
+            x1: g.xs[gc.x1],
+            y1: g.ys[gc.y1],
+            text: String::new(),
+            words: Vec::new(),
+        });
     }
     // 科目の欄で折り返した科目（「（役員退任給与引当」「金）」）が、隣の欄の行の頭で 2 行に分かれ、金額が 2 行目に
     // しか無ければ、1 行目の字を 2 行目の頭へ移す（科目と金額を同じ行にする）。1 行目の科目が欄の右端まで組まれていて、
