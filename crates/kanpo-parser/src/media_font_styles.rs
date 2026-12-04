@@ -33,7 +33,7 @@ pub struct StyleBinding {
 
 fn named_style(name: &str) -> Option<Style> {
     // Family names are typographic evidence, never the body spelling or case.
-    // Do not turn Gothic or an opaque W-number into a bold assertion.
+    // A family is not a weight: Gothic alone never asserts bold.
     let name = name.to_ascii_lowercase();
     let family = match (name.contains("mincho"), name.contains("gothic")) {
         (true, false) => Some(Family::Mincho),
@@ -50,14 +50,55 @@ fn named_style(name: &str) -> Option<Style> {
     (family.is_some() || bold.is_some()).then_some(Style { family, bold })
 }
 
-fn uniform(page: &kanpo_pdf::Page, glyphs: &[usize]) -> Option<Style> {
+/// The foundry's design weight written as `-W<n>` in the font name
+/// (`DFHSGothicRPro6N-W5-Identity-V` is 5).
+fn weight_class(name: &str) -> Option<u8> {
+    name.split('-').find_map(|part| {
+        let digits = part.strip_prefix('W')?;
+        (!digits.is_empty() && digits.len() <= 2 && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| digits.parse().ok())
+            .flatten()
+    })
+}
+
+/// The design weight of the body face: the lightest W-class the PDF draws
+/// visible glyphs in. A PDF set in one W-class prints no heavier face.
+fn body_weight(sources: &[kanpo_pdf::XObjectPageSources]) -> Option<u8> {
+    let classes = sources
+        .iter()
+        .map(|s| s.page())
+        .flat_map(|p| {
+            p.glyphs
+                .iter()
+                .filter(|g| !g.invisible)
+                .filter_map(|g| weight_class(&p.fonts.get(g.font)?.name))
+        })
+        .collect::<BTreeSet<_>>();
+    classes.first().copied()
+}
+
+/// A face whose name gives no weight word is bold exactly when its design
+/// weight is heavier than the body face's (the printed emphasis face).
+fn glyph_style(name: &str, body: Option<u8>) -> Option<Style> {
+    let named = named_style(name);
+    let bold = named.and_then(|s| s.bold).or_else(|| Some(weight_class(name)? > body?));
+    match (named, bold) {
+        (None, None) => None,
+        (named, bold) => Some(Style {
+            family: named.and_then(|s| s.family),
+            bold,
+        }),
+    }
+}
+
+fn uniform(page: &kanpo_pdf::Page, body: Option<u8>, glyphs: &[usize]) -> Option<Style> {
     let first = *glyphs.first()?;
     let style = |id: usize| {
         let g = page.glyphs.get(id)?;
         if g.invisible {
             return None;
         }
-        named_style(&page.fonts.get(g.font)?.name)
+        glyph_style(&page.fonts.get(g.font)?.name, body)
     };
     let value = style(first)?;
     glyphs
@@ -72,6 +113,7 @@ pub(super) fn bind(
     sources: &[kanpo_pdf::XObjectPageSources],
     sizes: &[Binding],
 ) -> Vec<StyleBinding> {
+    let body = body_weight(sources);
     let fields = [Field::Paragraph, Field::After, Field::Before];
     let (streams, offsets) = crate::media::ruby::offsets(base);
     let values = fields.map(|f| {
@@ -134,7 +176,7 @@ pub(super) fn bind(
         let Some(source) = sources.get(b.page) else {
             continue;
         };
-        if let Some(style) = uniform(source.page(), &b.glyphs) {
+        if let Some(style) = uniform(source.page(), body, &b.glyphs) {
             put(StyleBinding {
                 page: b.page,
                 words: b.words.clone(),
@@ -173,7 +215,7 @@ pub(super) fn bind(
             let Some((document, offset)) = target(field, start, &text) else {
                 continue;
             };
-            if let Some(style) = uniform(source.page(), glyphs) {
+            if let Some(style) = uniform(source.page(), body, glyphs) {
                 put(StyleBinding {
                     page: b.page,
                     words: vec![id],
@@ -215,7 +257,7 @@ pub(super) fn bind(
                 let mut scalar = offset;
                 for (gid, text) in parts {
                     let length = text.chars().count();
-                    if let Some(style) = uniform(p, &[gid]) {
+                    if let Some(style) = uniform(p, body, &[gid]) {
                         put(StyleBinding {
                             page: b.page,
                             words: vec![id],
@@ -234,6 +276,37 @@ pub(super) fn bind(
         }
     }
     out
+}
+
+/// The weight the PDF prints its comparison role captions (the words the
+/// parser marked [`crate::trace::WordStatus::HeaderLabel`]) in: known only
+/// when every glyph of every caption word resolves to one weight.
+pub(super) fn label_weight(
+    base: &crate::Analysis,
+    sources: &[kanpo_pdf::XObjectPageSources],
+) -> Option<bool> {
+    let body = body_weight(sources);
+    let mut weights = BTreeSet::new();
+    for (page, source) in base.pages.iter().zip(sources) {
+        let labels = page
+            .words
+            .iter()
+            .filter(|w| w.status == crate::trace::WordStatus::HeaderLabel)
+            .map(|w| w.id)
+            .collect::<Vec<_>>();
+        if labels.is_empty() {
+            continue;
+        }
+        let occurrences = crate::media::ruby::occurrences(page, source.page());
+        for id in labels {
+            let glyphs = occurrences.get(&id)?;
+            weights.insert(uniform(source.page(), body, glyphs)?.bold?);
+        }
+    }
+    match weights.len() {
+        1 => weights.pop_first(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -264,5 +337,32 @@ mod tests {
         );
         assert_eq!(named_style("Unknown-W9"), None);
         assert_eq!(named_style("AmbiguousMinchoGothic"), None);
+    }
+
+    #[test]
+    fn a_face_heavier_than_the_body_face_is_bold_and_the_body_face_is_regular() {
+        assert_eq!(weight_class("ABCDEF+DFHSGothicRPro6N-W5-Identity-V"), Some(5));
+        assert_eq!(weight_class("DFHSMinchoRPro6N-W3-Identity-H"), Some(3));
+        assert_eq!(weight_class("MFRoman-Identity-H"), None);
+        let gothic = "ABCDEF+DFHSGothicRPro6N-W5-Identity-V";
+        let mincho = "ABCDEF+DFHSMinchoRPro6N-W3-Identity-V";
+        assert_eq!(
+            glyph_style(gothic, Some(3)),
+            Some(Style { family: Some(Family::Gothic), bold: Some(true) })
+        );
+        assert_eq!(
+            glyph_style(mincho, Some(3)),
+            Some(Style { family: Some(Family::Mincho), bold: Some(false) })
+        );
+        // Without a body face the weight stays unknown; a weight word wins.
+        assert_eq!(
+            glyph_style(gothic, None),
+            Some(Style { family: Some(Family::Gothic), bold: None })
+        );
+        assert_eq!(
+            glyph_style("ExampleGothic-W9-Regular", Some(3)),
+            Some(Style { family: Some(Family::Gothic), bold: Some(false) })
+        );
+        assert_eq!(glyph_style("MFRoman-Identity-H", Some(3)), None);
     }
 }

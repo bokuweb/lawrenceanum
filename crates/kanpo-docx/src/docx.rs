@@ -33,6 +33,7 @@ pub fn write(analysis: &kanpo_parser::Analysis) -> Result<Vec<u8>> {
         &Pictures::default(),
         &SourceStyles::default(),
         &[],
+        None,
     )
 }
 
@@ -42,6 +43,8 @@ pub(crate) fn write_documents(
     pictures: &Pictures,
     source_styles: &SourceStyles,
     painted: &[(Field, usize, String)],
+    // Weight of the printed 「改正後」「改正前」 captions; unknown keeps them bold.
+    label_bold: Option<bool>,
 ) -> Result<Vec<u8>> {
     ensure!(
         analysis.articles.len() == documents.len(),
@@ -208,8 +211,8 @@ pub(crate) fn write_documents(
                     let field_width = width / 2;
                     let labels = || {
                         TableRow::new(vec![
-                            cell_text(after, true).width(field_width, WidthType::Dxa),
-                            cell_text(before, true).width(width - field_width, WidthType::Dxa),
+                            cell_text(after, label_bold.unwrap_or(true)).width(field_width, WidthType::Dxa),
+                            cell_text(before, label_bold.unwrap_or(true)).width(width - field_width, WidthType::Dxa),
                         ])
                     };
                     let mut trs = vec![labels()];
@@ -1408,6 +1411,61 @@ mod tests {
             i = start + size;
         }
         out
+    }
+
+    /// (bold, text) of every run carrying text, in document order.
+    fn weighted_runs(doc: &str) -> Vec<(bool, String)> {
+        doc.split("<w:r>")
+            .skip(1)
+            .filter_map(|chunk| {
+                let run = &chunk[..chunk.find("</w:r>")?];
+                let text = run
+                    .split("<w:t")
+                    .skip(1)
+                    .filter_map(|t| Some(&t[t.find('>')? + 1..t.find("</w:t>")?]))
+                    .collect::<String>();
+                (!text.is_empty()).then(|| (run.contains("<w:b />"), text))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn runs_are_bold_exactly_where_the_page_prints_the_heavier_face() {
+        let weight = |runs: &[(bool, String)], text: &str| {
+            let found = runs
+                .iter()
+                .filter(|(_, t)| t == text)
+                .map(|(b, _)| *b)
+                .collect::<Vec<_>>();
+            assert!(!found.is_empty(), "no run {text}");
+            assert!(found.iter().all(|b| *b == found[0]), "{text}: {found:?}");
+            found[0]
+        };
+        // 環境省令第二十五号（No.1）: the number and the article names are
+        // set in Gothic W5, the body and the 「改正後」「改正前」 captions in
+        // Mincho W3.
+        let runs = weighted_runs(&xml(&crate::convert(
+            include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf"),
+            &[],
+        )
+        .unwrap()));
+        assert!(weight(&runs, "〇環境省令第二十五号"));
+        assert!(weight(&runs, "第一条の二の三"));
+        assert!(!weight(&runs, "改正後"));
+        assert!(!weight(&runs, "改正前"));
+        assert!(!weight(&runs, "法第五条の六の二第一項の環境省令で定める事項は、次のとおりとする。"));
+        // 政令第百二号（No.5）: the promulgation line opens the article in
+        // Mincho W3; the cabinet order number is Gothic W5.
+        let runs = weighted_runs(&xml(&crate::convert(
+            include_bytes!("../../kanpo-parser/tests/data/workbook/case-05.pdf"),
+            &[],
+        )
+        .unwrap()));
+        assert!(!weight(
+            &runs,
+            "東日本大震災の被災者等に係る国税関係法律の臨時特例に関する法律施行令の一部を改正する政令をここに公布する。"
+        ));
+        assert!(weight(&runs, "政令第百二号"));
     }
 
     #[test]

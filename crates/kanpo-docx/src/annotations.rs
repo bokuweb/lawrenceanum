@@ -421,7 +421,9 @@ impl Writer {
             );
         }
         if mark.weight == 1 {
-            run = run.disable_bold();
+            // Regular in the source: drop any bold the layout gave the run.
+            run.run_property.bold = None;
+            run.run_property.bold_cs = None;
         } else if mark.weight == 2 {
             run = run.bold();
         }
