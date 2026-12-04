@@ -37,6 +37,27 @@ pub(crate) struct Indents {
     /// Per field: start positions of the lines of one square glyph, measured
     /// only along their region's axis.
     squares: [std::collections::BTreeSet<usize>; 3],
+    /// Per field: positions where a line's second part, set apart at the
+    /// foot of its column, starts a Word paragraph of its own.
+    splits: [std::collections::BTreeSet<usize>; 3],
+    /// Per field: start position of every bound measured line → its page,
+    /// axis, center across the reading axis, and its column's top.
+    origins: [BTreeMap<usize, (usize, usize, f32, f32)>; 3],
+    /// Every column of a bound region: field, axis, top and its certified
+    /// end.
+    frames: Vec<(usize, usize, f32, Option<f32>)>,
+}
+
+/// A column of a field on one page: the page, axis, the center across the
+/// reading axis of the line that starts there, and the column's top and end
+/// along it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Column {
+    pub page: usize,
+    pub axis: usize,
+    pub cross: f32,
+    pub top: f32,
+    pub end: f32,
 }
 
 /// The original lines after the first line of a Word paragraph.
@@ -80,12 +101,20 @@ type Extent = (f32, f32, f32, [f32; 2]);
 /// (the 「等」 a provision wraps onto) shows no axis of its own; it is
 /// measured along `axis`, its region's, when that is given.
 fn start(page: &PageTrace, line: &Line, axis: Option<usize>) -> Option<(Extent, usize)> {
-    if line.table.is_some() || line.words.is_empty() {
+    if line.table.is_some() {
+        return None;
+    }
+    extent(page, &line.words, axis)
+}
+
+/// The [`Extent`] and axis of the Words `ids`, as [`start`] measures a line.
+fn extent(page: &PageTrace, ids: &[usize], axis: Option<usize>) -> Option<(Extent, usize)> {
+    if ids.is_empty() {
         return None;
     }
     let mut u: Option<[f32; 4]> = None;
     let mut sizes = vec![];
-    for &id in &line.words {
+    for &id in ids {
         let w = page.words.get(id)?;
         if w.status != WordStatus::Used {
             return None;
@@ -108,13 +137,64 @@ fn start(page: &PageTrace, line: &Line, axis: Option<usize>) -> Option<(Extent, 
     }
 }
 
+/// Blanks inside a line are measured up to four characters (`spacing`); a
+/// gap wider than this many em sets two parts of the line apart.
+const SET_APART: f32 = 4.5;
+
+/// A line made of two parts set apart along it (the date at the head of a
+/// column and the signer at its foot, set in one line): the scalars of the
+/// head and the extents of head and tail, when exactly one gap between
+/// consecutive Words is wider than [`SET_APART`] em and the Words spell the
+/// line.
+fn parts(page: &PageTrace, line: &Line, axis: usize) -> Option<(usize, Extent, Extent)> {
+    if line.table.is_some() || line.words.len() < 2 {
+        return None;
+    }
+    let words = line
+        .words
+        .iter()
+        .map(|&id| {
+            let (e, a) = extent(page, &[id], Some(axis))?;
+            (a == axis).then(|| (e, compact(&page.words[id].text).chars().count()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if line.words.iter().map(|&id| compact(&page.words[id].text)).collect::<String>() != compact(&line.text) {
+        return None;
+    }
+    let em = words.iter().map(|w| w.0 .2).reduce(f32::min)?;
+    let mut gaps = words
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[1].0 .0 - w[0].0 .1 > SET_APART * em)
+        .map(|(k, _)| k + 1);
+    let k = gaps.next().filter(|_| gaps.next().is_none())?;
+    let (head, _) = extent(page, &line.words[..k], Some(axis)).filter(|e| e.1 == axis)?;
+    let (tail, _) = extent(page, &line.words[k..], Some(axis)).filter(|e| e.1 == axis)?;
+    Some((words[..k].iter().map(|w| w.1).sum(), head, tail))
+}
+
+/// The runs that end a line, from each Word after its first to its end
+/// (start, end along `axis`): the cells of boxes or columns the parser reads
+/// into one line end with such runs.
+fn trailing(page: &PageTrace, line: &Line, axis: usize) -> Vec<(f32, f32)> {
+    if line.table.is_some() {
+        return vec![];
+    }
+    (1..line.words.len())
+        .filter_map(|k| extent(page, &line.words[k..], Some(axis)).filter(|e| e.1 == axis).map(|e| (e.0 .0, e.0 .1)))
+        .collect()
+}
+
 /// The column of each measured line: lines whose extents along the reading
 /// axis overlap share a column. A region the parser reads as one may hold
 /// columns set side by side (two 段 of a horizontal form); each has its own
 /// top, and a line is indented from the top of its own column. Columns side
 /// by side share a band across the reading axis; lines set apart in their own
 /// band (a signature at the foot, after the last full line) are not a column,
-/// and the region keeps a single top.
+/// and the region keeps a single top. Neither is a single line set between
+/// the lines of one other column, sharing a row with none of them (a
+/// signature at the foot of a column of short lines): it belongs to that
+/// column, for lines of columns set side by side stand in the same rows.
 fn columns(lines: &[Option<Extent>]) -> Vec<Option<usize>> {
     let mut order = (0..lines.len())
         .filter(|&i| lines[i].is_some())
@@ -130,16 +210,51 @@ fn columns(lines: &[Option<Extent>]) -> Vec<Option<usize>> {
         end = if k > 0 && s < end { end.max(e) } else { e };
         out[i] = Some(column);
     }
-    let bands = (0..=column)
-        .map(|c| {
+    // A single line sharing a row with no line of another column, set
+    // inside the band of exactly one other column and below its top (past
+    // the end of its lines: else they would share a column), belongs to that
+    // column.
+    let rows = |out: &[Option<usize>], c: usize| {
+        lines
+            .iter()
+            .zip(out)
+            .filter(move |(_, o)| **o == Some(c))
+            .filter_map(|(l, _)| l.map(|l| l.3))
+            .collect::<Vec<_>>()
+    };
+    let overlap = |x: [f32; 2], y: [f32; 2]| x[0] < y[1] && y[0] < x[1];
+    for c in 0..=column {
+        let own = rows(&out, c);
+        let [x] = own[..] else { continue };
+        let start = |c: usize| {
             lines
                 .iter()
                 .zip(&out)
                 .filter(|(_, o)| **o == Some(c))
-                .filter_map(|(l, _)| l.map(|l| l.3))
-                .fold([f32::INFINITY, f32::NEG_INFINITY], |b, x| {
-                    [b[0].min(x[0]), b[1].max(x[1])]
-                })
+                .filter_map(|(l, _)| l.map(|l| l.0))
+                .fold(f32::INFINITY, f32::min)
+        };
+        let others = (0..=column).filter(|&d| d != c).map(|d| (d, rows(&out, d))).collect::<Vec<_>>();
+        if others.iter().any(|(_, r)| r.iter().any(|y| overlap(x, *y))) {
+            continue;
+        }
+        let band = |r: &[[f32; 2]]| r.iter().fold([f32::INFINITY, f32::NEG_INFINITY], |b, y| [b[0].min(y[0]), b[1].max(y[1])]);
+        let mut within = others
+            .iter()
+            .filter(|(d, r)| !r.is_empty() && overlap(x, band(r)) && start(*d) <= start(c));
+        if let (Some((d, _)), None) = (within.next(), within.next()) {
+            for o in out.iter_mut().filter(|o| **o == Some(c)) {
+                *o = Some(*d);
+            }
+        }
+    }
+    let used = out.iter().flatten().copied().collect::<std::collections::BTreeSet<_>>();
+    let bands = used
+        .iter()
+        .map(|&c| {
+            rows(&out, c).into_iter().fold([f32::INFINITY, f32::NEG_INFINITY], |b, x| {
+                [b[0].min(x[0]), b[1].max(x[1])]
+            })
         })
         .collect::<Vec<_>>();
     let side_by_side = bands.iter().enumerate().all(|(a, x)| {
@@ -159,18 +274,20 @@ fn columns(lines: &[Option<Extent>]) -> Vec<Option<usize>> {
 /// The end of every column of `lines`, by column number: the end most
 /// provision lines (starting at most [`MAX_LEVEL`] em below `tops`) reach,
 /// when at least two do. A line ending in hanging punctuation (ぶら下げ)
-/// runs past the end and is no evidence of it. Without that evidence a
-/// column has no known end.
+/// runs past the end and is no evidence of it. A line its paragraph
+/// continues after (it wraps) is set to the end of its column: it alone
+/// shows the end when no provision line reaches past it. Without that
+/// evidence a column has no known end.
 fn column_ends(
-    lines: &[(Option<Extent>, bool)],
+    lines: &[(Option<Extent>, bool, bool)],
     columns: &[Option<usize>],
     tops: &BTreeMap<usize, f32>,
 ) -> BTreeMap<usize, f32> {
-    let mut ends = BTreeMap::<usize, Vec<(f32, f32)>>::new();
-    for ((l, hangs), c) in lines.iter().zip(columns) {
+    let mut ends = BTreeMap::<usize, Vec<(f32, f32, bool)>>::new();
+    for ((l, hangs, wraps), c) in lines.iter().zip(columns) {
         if let (Some((s, end, e, _)), Some(c), false) = (l, c, hangs) {
             if (s - tops[c]) / e <= MAX_LEVEL as f32 + 0.2 {
-                ends.entry(*c).or_default().push((*end, *e));
+                ends.entry(*c).or_default().push((*end, *e, *wraps));
             }
         }
     }
@@ -182,7 +299,13 @@ fn column_ends(
                 .iter()
                 .map(|e| e.0)
                 .max_by(|a, b| count(*a).cmp(&count(*b)).then(a.total_cmp(b)))?;
-            (count(end) >= 2).then_some((c, end))
+            if count(end) >= 2 {
+                return Some((c, end));
+            }
+            let last = ends.iter().map(|e| e.0).reduce(f32::max)?;
+            ends.iter()
+                .any(|e| e.2 && (e.0 - last).abs() <= 0.1 * em)
+                .then_some((c, last))
         })
         .collect()
 }
@@ -208,14 +331,20 @@ impl Indents {
         // still write one of their lines into a field (a 条 caption or a
         // 備考 set beside a table).
         struct R {
+            page: usize,
             field: Option<usize>,
             axis: usize,
             /// (text, extent, whether only its region's axis measures it)
             lines: Vec<(String, Option<Extent>, bool)>,
+            /// The head scalars and the extents of the two parts of a line
+            /// set apart along it ([`parts`]).
+            parts: Vec<Option<(usize, Extent, Extent)>>,
+            /// The runs that end each line ([`trailing`]).
+            trailing: Vec<Vec<(f32, f32)>>,
         }
         let mut regions = vec![];
         let mut tops: BTreeMap<(usize, usize), Vec<f32>> = BTreeMap::new();
-        for page in &analysis.pages {
+        for (pi, page) in analysis.pages.iter().enumerate() {
             for region in &page.regions {
                 let field = field_of(region.role).map(index);
                 let starts = region.lines.iter().map(|l| start(page, l, None)).collect::<Vec<_>>();
@@ -236,13 +365,15 @@ impl Indents {
                         }
                     })
                     .collect::<Vec<_>>();
+                let parts = region.lines.iter().map(|line| parts(page, line, axis)).collect::<Vec<_>>();
+                let trailing = region.lines.iter().map(|line| trailing(page, line, axis)).collect::<Vec<_>>();
                 if let Some(field) = field {
                     let measured = lines.iter().map(|l| l.1.filter(|_| !l.2)).collect::<Vec<_>>();
                     for (top, _) in column_tops(&measured, &columns(&measured)).into_values() {
                         tops.entry((field, axis)).or_default().push(top);
                     }
                 }
-                regions.push(R { field, axis, lines });
+                regions.push(R { page: pi, field, axis, lines, parts, trailing });
             }
         }
         let fields = [Field::Paragraph, Field::After, Field::Before];
@@ -263,15 +394,22 @@ impl Indents {
             hangs: bool,
             /// One square glyph, measured along its region's axis.
             square: bool,
+            /// Two parts set apart along the line ([`parts`]).
+            parts: Option<(usize, Extent, Extent)>,
+            /// The runs that end the line ([`trailing`]).
+            trailing: Vec<(f32, f32)>,
         }
-        let bind = |at: usize, text: &str, extent: Option<Extent>, square: bool| BoundLine {
+        let bind = |at: usize, text: &str, extent: Option<Extent>, square: bool, parts: Option<(usize, Extent, Extent)>, trailing: &Vec<(f32, f32)>| BoundLine {
             position: at,
             extent,
             len: text.chars().count(),
             hangs: text.ends_with(['、', '。', '，', '．']),
             square,
+            parts,
+            trailing: trailing.clone(),
         };
         struct Bound {
+            page: usize,
             field: usize,
             axis: usize,
             lines: Vec<BoundLine>,
@@ -302,23 +440,24 @@ impl Indents {
                     if r.field == Some(i) {
                         own = true;
                         let mut lines = vec![];
-                        for (text, s, square) in &r.lines {
+                        for (((text, s, square), parts), trailing) in r.lines.iter().zip(&r.parts).zip(&r.trailing) {
                             if !spells(at, text) {
                                 return false;
                             }
-                            lines.push(bind(at, text, *s, *square));
+                            lines.push(bind(at, text, *s, *square, *parts, trailing));
                             at += text.chars().count();
                         }
                         out_regions.push(Bound {
+                            page: r.page,
                             field: i,
                             axis: r.axis,
                             lines,
                         });
                     } else if r.field.is_none() && with_outside && own {
                         let mut lines = vec![];
-                        for (text, s, square) in &r.lines {
+                        for (((text, s, square), parts), trailing) in r.lines.iter().zip(&r.parts).zip(&r.trailing) {
                             if !text.is_empty() && spells(at, text) {
-                                lines.push(bind(at, text, *s, *square));
+                                lines.push(bind(at, text, *s, *square, *parts, trailing));
                                 at += text.chars().count();
                             } else if !lines.is_empty() {
                                 break;
@@ -326,6 +465,7 @@ impl Indents {
                         }
                         if !lines.is_empty() {
                             out_regions.push(Bound {
+                                page: r.page,
                                 field: i,
                                 axis: r.axis,
                                 lines,
@@ -340,6 +480,7 @@ impl Indents {
                 }
             }
         }
+        let word_paragraphs = fields.map(|f| paragraphs(documents, f));
         // Pass 2: levels from the column top. A region holding no line at the
         // top (a page of 号 only) takes the highest top of the same field
         // within four em above its own first line.
@@ -369,14 +510,50 @@ impl Indents {
                         (c, top)
                     })
                     .collect::<BTreeMap<_, _>>();
+                // A line wraps when the next original line continues it inside
+                // one Word paragraph.
+                let wraps = |k: usize| {
+                    let l = &r.lines[k];
+                    let end = l.position + l.len;
+                    let within = &word_paragraphs[r.field];
+                    let p = within.partition_point(|&(s, _)| s <= l.position);
+                    l.len > 0
+                        && r.lines.get(k + 1).is_some_and(|n| n.position == end)
+                        && p > 0
+                        && end < within[p - 1].0 + within[p - 1].1
+                };
                 let ends = column_ends(
-                    &measured.iter().zip(&r.lines).map(|(m, l)| (*m, l.hangs)).collect::<Vec<_>>(),
+                    &measured
+                        .iter()
+                        .zip(&r.lines)
+                        .enumerate()
+                        .map(|(k, (m, l))| (*m, l.hangs, wraps(k)))
+                        .collect::<Vec<_>>(),
                     &columns,
                     &column_tops,
                 );
                 (columns, column_tops, ends)
             })
             .collect::<Vec<_>>();
+        // A region of one line has no top of its own. Set within a column of
+        // the same field on the same page whose end is certified, deeper
+        // than any provision below its top (a signature the parser reads
+        // apart, at the foot of the column above it), it is measured from
+        // that column's top.
+        let mut plans = plans;
+        for i in 0..bound.len() {
+            let r = &bound[i];
+            let lone = r.lines.iter().filter(|l| l.extent.is_some() && !l.square).collect::<Vec<_>>();
+            let [line] = lone[..] else { continue };
+            let Some((s, end, e, _)) = line.extent else { continue };
+            let mut found = bound.iter().zip(&plans).enumerate().filter(|(j, (o, _))| *j != i && o.page == r.page && o.field == r.field && o.axis == r.axis).flat_map(|(_, (_, (_, tops, ends)))| {
+                ends.iter().filter_map(|(c, b)| Some((tops.get(c).copied()?, *b)))
+            }).filter(|&(t, b)| (s - t) / e > MAX_LEVEL as f32 + 0.5 && end <= b + 0.25 * e && b - end <= 4.25 * e);
+            let (Some((top, _)), None) = (found.next(), found.next()) else { continue };
+            for t in plans[i].1.values_mut() {
+                *t = top;
+            }
+        }
         // Column ends certified anywhere in the field and axis: a column
         // without its own evidence (a signature set alone at the foot) ends
         // at the nearest of them at most four em past its line.
@@ -385,45 +562,147 @@ impl Indents {
             certified.entry((r.field, r.axis)).or_default().extend(ends.values());
         }
         for (r, (columns, column_tops, column_ends)) in bound.iter().zip(&plans) {
-            for (k, (BoundLine { position, extent: s, len, .. }, c)) in r.lines.iter().zip(columns).enumerate() {
-                let (position, s, len) = (*position, *s, *len);
-                // A line set like its neighbor, from the same start to the
-                // same end, belongs to a block (a framed passage), not to
-                // lines pushed toward the foot.
-                let block = [k.wrapping_sub(1), k + 1].iter().any(|&j| {
-                    let other = r.lines.get(j).and_then(|l| l.extent);
-                    matches!((s, other), (Some(a), Some(b)) if (a.0 - b.0).abs() <= 0.2 * a.2 && (a.1 - b.1).abs() <= 0.2 * a.2)
+            for (c, top) in column_tops {
+                out.frames.push((r.field, r.axis, *top, column_ends.get(c).copied()));
+            }
+            for (l, c) in r.lines.iter().zip(columns) {
+                if let (Some((_, _, _, cross)), Some(c)) = (l.extent, c) {
+                    let origin = (r.page, r.axis, (cross[0] + cross[1]) / 2., column_tops[c]);
+                    out.origins[r.field].insert(l.position, origin);
+                }
+            }
+            // How many em before the end of column `c` a line ending at `end`
+            // stops, when that is on the em grid.
+            let short = |c: usize, end: f32, e: f32| {
+                let bottom = column_ends.get(&c).copied().or_else(|| {
+                    certified
+                        .get(&(r.field, r.axis))
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|b| *b >= end - 0.25 * e && *b - end <= 4.25 * e)
+                        .reduce(f32::min)
                 });
-                if let (Some((_, end, e, _)), Some(c), false) = (s, c, block) {
-                    let bottom = column_ends.get(c).copied().or_else(|| {
-                        certified
-                            .get(&(r.field, r.axis))
-                            .into_iter()
-                            .flatten()
-                            .copied()
-                            .filter(|b| *b >= end - 0.25 * e && *b - end <= 4.25 * e)
-                            .reduce(f32::min)
-                    });
-                    let gap = bottom.map(|b| (b - end) / e);
-                    if let Some(gap) = gap.filter(|g| (g - g.round()).abs() <= 0.2 && *g > -0.5) {
-                        out.ends[r.field].insert(position, (gap.round() as i32, len));
+                bottom
+                    .map(|b| (b - end) / e)
+                    .filter(|g| (g - g.round()).abs() <= 0.2 && *g > -0.5)
+                    .map(|g| g.round() as i32)
+            };
+            let level = |c: usize, s: f32, e: f32| {
+                Some((s - column_tops[&c]) / e)
+                    .filter(|l| (l - l.round()).abs() <= 0.2 && *l > -0.5)
+                    .map(|l| l.round() as i32)
+            };
+            // A run set like a neighboring line (or, for a line's second
+            // part, like the run that ends one), from the same start to the
+            // same end, belongs to a block (a framed passage, a cell of a box,
+            // a column the parser reads across), not to lines pushed toward
+            // the foot.
+            let block = |k: usize, a: Extent, parts: bool| {
+                [k.wrapping_sub(1), k + 1].iter().any(|&j| {
+                    let Some(other) = r.lines.get(j) else { return false };
+                    let runs = other.trailing.iter().filter(|_| parts).copied();
+                    other
+                        .extent
+                        .map(|e| (e.0, e.1))
+                        .into_iter()
+                        .chain(runs)
+                        .any(|b| (a.0 - b.0).abs() <= 0.2 * a.2 && (a.1 - b.1).abs() <= 0.2 * a.2)
+                })
+            };
+            for (k, (line, c)) in r.lines.iter().zip(columns).enumerate() {
+                let BoundLine { position, extent: s, len, .. } = *line;
+                // A line whose second part is set at the foot of the column
+                // (a date at the head, the signer at the foot): two lines,
+                // the second aligned to the end like a line of its own.
+                if let (Some((n, head, tail)), Some(c)) = (line.parts, *c) {
+                    let parts = (level(c, head.0, head.2), level(c, tail.0, tail.2), short(c, tail.1, tail.2));
+                    if let (Some(first), Some(second), Some(gap), false) = (parts.0, parts.1, parts.2, block(k, tail, true)) {
+                        // The second part must end its Word paragraph: a
+                        // paragraph going on past it (a row of a list set
+                        // in columns) is not a line pushed to the foot.
+                        let within = &word_paragraphs[r.field];
+                        let p = within.partition_point(|&(s, _)| s <= position);
+                        let ends_paragraph = p > 0 && within[p - 1].0 + within[p - 1].1 == position + len;
+                        if second > MAX_LEVEL && (0..=4).contains(&gap) && ends_paragraph {
+                            out.lines[r.field].insert(position, Some(first));
+                            out.lines[r.field].insert(position + n, Some(second));
+                            out.ends[r.field].insert(position + n, (gap, len - n));
+                            out.splits[r.field].insert(position + n);
+                            continue;
+                        }
                     }
                 }
-                let level = match (s, c) {
-                    (Some((s, _, e, _)), Some(c)) => Some((s - column_tops[c]) / e),
-                    _ => None,
+                let block = s.is_some_and(|s| block(k, s, false));
+                if let (Some((_, end, e, _)), Some(c), false) = (s, *c, block) {
+                    if let Some(gap) = short(c, end, e) {
+                        out.ends[r.field].insert(position, (gap, len));
+                    }
                 }
-                .filter(|l| (l - l.round()).abs() <= 0.2 && *l > -0.5)
-                .map(|l| l.round() as i32);
+                let level = match (s, *c) {
+                    (Some((s, _, e, _)), Some(c)) => level(c, s, e),
+                    _ => None,
+                };
                 // An empty line shares its position with the next line, which
                 // is inserted after it.
                 out.lines[r.field].insert(position, level);
-                if r.lines.iter().any(|l| l.position == position && l.square) {
+                if line.square {
                     out.squares[r.field].insert(position);
                 }
             }
         }
         out
+    }
+
+    /// The column of `field` holding the original line at or before scalar
+    /// `position`: its top, and the farthest end certified for a column of
+    /// the field with that top anywhere in the document. No line runs past
+    /// its column's end, and a page of short lines (the 改正前 side of
+    /// 「（新設）」) certifies none of its own or one too short.
+    pub(crate) fn column(&self, field: Field, position: usize) -> Option<Column> {
+        let fi = index(field);
+        let (&_, &(page, axis, cross, top)) = self.origins[fi].range(..=position).next_back()?;
+        let end = self
+            .frames
+            .iter()
+            .filter(|f| f.0 == fi && f.1 == axis && (f.2 - top).abs() <= 0.5)
+            .filter_map(|f| f.3)
+            .reduce(f32::max)?;
+        Some(Column { page, axis, cross, top, end })
+    }
+
+    /// Start a Word paragraph where an original line's second part, set
+    /// apart at the foot of its column, begins (see [`parts`]). The blank the
+    /// text holds between the two parts goes; no character is added.
+    pub(crate) fn split(&self, documents: &mut [Document]) {
+        for (fi, field) in [Field::Paragraph, Field::After, Field::Before].into_iter().enumerate() {
+            let at = &self.splits[fi];
+            if at.is_empty() {
+                continue;
+            }
+            let mut position = 0;
+            for doc in documents.iter_mut() {
+                for block in &mut doc.blocks {
+                    match block {
+                        Block::Paragraph { runs } if field == Field::Paragraph => cut(runs, &mut position, at),
+                        Block::Shinkyu { rows, .. } if field != Field::Paragraph => {
+                            for row in rows {
+                                let (r, table) = if field == Field::After {
+                                    (&mut row.after, &mut row.after_table)
+                                } else {
+                                    (&mut row.before, &mut row.before_table)
+                                };
+                                cut(r, &mut position, at);
+                                for cell in table.iter_mut().flat_map(|t| t.rows.iter_mut().flatten()) {
+                                    cut(cell, &mut position, at);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     /// Word indentation (left indent in twips, first-line adjustment) for the
@@ -550,6 +829,43 @@ fn label(text: &str) -> bool {
             || c.is_ascii_digit()
             || ('０'..='９').contains(&c)
     })
+}
+
+/// Break `runs` into a new paragraph before each scalar position in `at`
+/// (counted as [`paragraphs`] counts), dropping the blank written before it
+/// in the same run.
+fn cut(runs: &mut [Inline], position: &mut usize, at: &std::collections::BTreeSet<usize>) {
+    // Whether the text written so far ends a paragraph (nothing yet, a
+    // newline, a table or an image).
+    let mut fresh = true;
+    for run in runs.iter_mut() {
+        match run {
+            Inline::Text { text, .. } => {
+                let mut out = String::new();
+                for c in text.chars() {
+                    if c == '\n' {
+                        fresh = true;
+                    } else if !c.is_whitespace() {
+                        if at.contains(position) && !fresh {
+                            out.truncate(out.trim_end_matches(|c: char| c.is_whitespace() && c != '\n').len());
+                            out.push('\n');
+                        }
+                        fresh = false;
+                        *position += 1;
+                    }
+                    out.push(c);
+                }
+                *text = out;
+            }
+            Inline::Table { table } => {
+                for cell in table.rows.iter_mut().flatten() {
+                    cut(cell, position, at);
+                }
+                fresh = true;
+            }
+            Inline::Image { .. } => fresh = true,
+        }
+    }
 }
 
 /// (start position, scalar count) of every Word paragraph of `field`, in the

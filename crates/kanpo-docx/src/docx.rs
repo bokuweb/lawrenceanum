@@ -86,6 +86,8 @@ pub(crate) fn write_documents(
     crate::paragraph_gaps::apply_headings(analysis, &mut documents);
     crate::paragraph_gaps::apply_citation_joins(analysis, &mut documents);
     let signature_leading = crate::formalities::apply(analysis, &mut documents);
+    let indents = crate::indents::Indents::new(analysis, &documents);
+    indents.split(&mut documents);
     for (field, expected) in fields.into_iter().zip(&original) {
         let bag = |s: &str| {
             let mut b = std::collections::BTreeMap::new();
@@ -108,7 +110,7 @@ pub(crate) fn write_documents(
     styles.set_insertions(painted);
     let (streams, gaps) = crate::spacing::line_gaps(analysis);
     styles.set_gaps(&streams, gaps);
-    styles.set_indents(crate::indents::Indents::new(analysis, &documents));
+    styles.set_indents(indents);
     let unruled = crate::comparison_rules::unruled(analysis, &documents, styles.paint());
     for (k, (article, document)) in analysis.articles.iter().zip(&documents).enumerate() {
         if k > 0 {
@@ -216,7 +218,29 @@ pub(crate) fn write_documents(
                             cell_text(before, label_bold.unwrap_or(true)).width(width - field_width, WidthType::Dxa),
                         ], false)
                     };
-                    let mut trs = vec![labels()];
+                    // The page prints the captions above the table's first
+                    // line: their blanks and centring. A caption row the
+                    // writer repeats on its own keeps the plain form.
+                    let printed = styles
+                        .column(Field::After)
+                        .zip(styles.column(Field::Before))
+                        .and_then(|(a, b)| crate::captions::printed(analysis, a, b, [after, before]));
+                    let mut trs = vec![match &printed {
+                        Some([a, b]) => {
+                            let centred = |text: &str| {
+                                let mut cell = cell_text(text, label_bold.unwrap_or(true));
+                                if let Some(TableCellContent::Paragraph(p)) = cell.children.first_mut() {
+                                    p.property = p.property.clone().align(AlignmentType::Center);
+                                }
+                                cell
+                            };
+                            (vec![
+                                centred(a).width(field_width, WidthType::Dxa),
+                                centred(b).width(width - field_width, WidthType::Dxa),
+                            ], false)
+                        }
+                        None => labels(),
+                    }];
                     for (ri, row) in rows.iter().enumerate() {
                         // Whether the original draws no rule above this row.
                         let mut open = unruled.contains(&(k, bi, ri));
@@ -996,7 +1020,8 @@ mod tests {
         let tables = doc
             .split("<w:tbl>")
             .skip(1)
-            .filter(|t| t.contains(">改正後<"))
+            // The caption keeps the page's letter blanks (「改　正　後」).
+            .filter(|t| t.replace('\u{3000}', "").contains(">改正後<"))
             .take(2)
             .collect::<Vec<_>>();
         let mut parted = 0;
@@ -1759,8 +1784,9 @@ mod tests {
         .unwrap()));
         assert!(weight(&runs, "〇環境省令第二十五号"));
         assert!(weight(&runs, "第一条の二の三"));
-        assert!(!weight(&runs, "改正後"));
-        assert!(!weight(&runs, "改正前"));
+        // The captions keep the letter blanks the page prints (`captions`).
+        assert!(!weight(&runs, "改　　　　正　　　　後"));
+        assert!(!weight(&runs, "改　　　　正　　　　前"));
         assert!(!weight(&runs, "法第五条の六の二第一項の環境省令で定める事項は、次のとおりとする。"));
         // 政令第百二号（No.5）: the promulgation line opens the article in
         // Mincho W3; the cabinet order number is Gothic W5.
@@ -2019,7 +2045,8 @@ mod tests {
                     .collect::<String>()
             })
             .collect::<Vec<_>>();
-        let index = paragraphs.iter().position(|s| s == "御名　御璽").unwrap();
+        // The page sets the four letters one em, two em and one em apart.
+        let index = paragraphs.iter().position(|s| s == "御　名　　御　璽").unwrap();
         assert_eq!(paragraphs[index + 1], "令和八年三月三十一日");
         assert_eq!(paragraphs[index + 2], "内閣総理大臣　高市　早苗");
         assert!(paragraphs[index - 1].ends_with("をここに公布する。"));
@@ -2050,13 +2077,86 @@ mod tests {
                         .collect::<String>()
                 })
                 .collect::<Vec<_>>();
-            let i = ps.iter().position(|s| s == "御名　御璽").unwrap();
+            let i = ps.iter().position(|s| s == "御　名　　御　璽").unwrap();
             assert!(ps[i + 1].starts_with("令和八年"));
             assert_eq!(ps[i + 2], "内閣総理大臣　高市　早苗");
             assert_eq!(ps[i + 3], number);
             assert!(!ps[i + 4].contains("内閣は、"));
             assert!(ps[i + 5].starts_with("内閣は、"));
         }
+    }
+
+    /// Every paragraph of the document as (pPr, text).
+    fn placed(pdf: &[u8]) -> Vec<(String, String)> {
+        xml(&crate::convert(pdf, &[]).unwrap())
+            .split("</w:p>")
+            .map(|p| {
+                let ppr = p
+                    .split_once("<w:pPr>")
+                    .and_then(|(_, r)| r.split_once("</w:pPr>"))
+                    .map_or(String::new(), |(ppr, _)| ppr.to_string());
+                let text = p
+                    .split("<w:t xml:space=\"preserve\">")
+                    .skip(1)
+                    .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                    .collect::<String>();
+                (ppr, text)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lines_the_page_sets_at_the_foot_of_their_column_end_their_word_paragraph() {
+        let end = |ppr: &str, em: i32| {
+            ppr.contains("<w:jc w:val=\"right\" />") && ppr.contains(&format!("w:right=\"{}\"", em * 160))
+        };
+        // Case 03: the date heads the column and the signer stands two em
+        // above its foot in the same original line; the note 「（傍線部分は改正
+        // 部分）」 ends one em above it. The column end is shown by a single
+        // wrapped line.
+        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-03.pdf"));
+        let i = ps.iter().position(|p| p.1 == "令和八年十月二十二日").unwrap();
+        assert!(ps[i].0.contains("w:left=\"320\"") && !ps[i].0.contains("w:jc"));
+        assert_eq!(ps[i + 1].1, "厚生労働大臣　上野賢一郎");
+        assert!(end(&ps[i + 1].0, 2), "{}", ps[i + 1].0);
+        let note = ps.iter().find(|p| p.1 == "（傍線部分は改正部分）").unwrap();
+        assert!(end(&note.0, 1), "{}", note.0);
+        // Case 01: the same with the signer three em above the foot.
+        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf"));
+        let i = ps.iter().position(|p| p.1 == "令和八年九月十五日").unwrap();
+        assert_eq!(ps[i + 1].1, "環境大臣　石原　宏高");
+        assert!(end(&ps[i + 1].0, 3), "{}", ps[i + 1].0);
+        // Case 13: the signer, set between the short lines of the
+        // promulgation and sharing a row with none, is no column of its own.
+        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-13.pdf"));
+        let signer = ps.iter().find(|p| p.1 == "内閣総理大臣　高市　早苗").unwrap();
+        assert!(end(&signer.0, 2), "{}", signer.0);
+        // Two framed boxes set side by side in one original line are cells,
+        // not a line pushed to the foot: the line stays one paragraph.
+        assert!(ps.iter().any(|p| p.1.starts_with("二百六十一条第一号の項中総所得金額　総所得金額、")));
+        // Case 10-listed-1: the parser reads the signer as a region of its
+        // own; it is measured from the column above it.
+        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-1.pdf"));
+        let signer = ps.iter().find(|p| p.1 == "厚生労働大臣　上野賢一郎").unwrap();
+        assert!(end(&signer.0, 2), "{}", signer.0);
+    }
+
+    #[test]
+    fn printed_comparison_captions_keep_their_letter_blanks_and_centring() {
+        let caption = |pdf: &[u8]| {
+            let ps = placed(pdf);
+            let i = ps.iter().position(|p| p.1.starts_with('改') && p.1.ends_with('後')).unwrap();
+            (ps[i].clone(), ps[i + 1].clone())
+        };
+        // Case 01 sets the letters seven em apart: four blanks at most (D3a).
+        let (after, before) = caption(include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf"));
+        assert_eq!(after.1, "改　　　　正　　　　後");
+        assert_eq!(before.1, "改　　　　正　　　　前");
+        assert!(after.0.contains("<w:jc w:val=\"center\" />") && before.0.contains("<w:jc w:val=\"center\" />"));
+        // Case 16 sets them one em apart.
+        let (after, before) = caption(include_bytes!("../../kanpo-parser/tests/data/workbook/case-16.pdf"));
+        assert_eq!((after.1.as_str(), before.1.as_str()), ("改　正　後", "改　正　前"));
+        assert!(after.0.contains("<w:jc w:val=\"center\" />"));
     }
 
     #[test]
@@ -2072,20 +2172,19 @@ mod tests {
                     .collect::<String>()
             })
             .collect::<Vec<_>>();
-        let i = ps
-            .iter()
-            .position(|s| s.starts_with("令和八年九月十六日"))
-            .unwrap();
-        assert!(ps[i].ends_with("内閣総理大臣　高市　早苗"));
+        // The date heads the column and the first signer stands at its foot
+        // in the same original line: two paragraphs, as for the second signer.
+        let i = ps.iter().position(|s| s == "令和八年九月十六日").unwrap();
+        assert_eq!(ps[i + 1], "内閣総理大臣　高市　早苗");
         assert_eq!(
-            ps[i + 1]
+            ps[i + 2]
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect::<String>(),
             "財務大臣片山さつき"
         );
-        assert_eq!(ps[i + 2], "株式会社国際協力銀行の会計に関する命令");
-        assert_eq!(ps[i + 3], "（目的）");
+        assert_eq!(ps[i + 3], "株式会社国際協力銀行の会計に関する命令");
+        assert_eq!(ps[i + 4], "（目的）");
         assert!(
             ps.iter().any(|p| p.starts_with("一　財務諸表　貸借対照表")),
             "the two original eight-point gaps separate the item, defined term, and definition"

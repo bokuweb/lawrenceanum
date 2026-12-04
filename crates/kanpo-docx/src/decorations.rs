@@ -230,6 +230,10 @@ impl Styles {
     pub fn position(&self, field: Field) -> Option<usize> {
         Some(self.fields[index(field)].as_ref()?.borrow().position)
     }
+    /// The original column of `field` at the position about to be written.
+    pub fn column(&self, field: Field) -> Option<crate::indents::Column> {
+        self.indents.borrow().column(field, self.position(field)?)
+    }
     /// The block frames of `field` that enclose exactly the text being
     /// written at their positions: (scalar range, stroke size).
     pub fn block_frames(&self, field: Field) -> Vec<(std::ops::Range<usize>, u8)> {
