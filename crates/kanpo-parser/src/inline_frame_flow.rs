@@ -431,6 +431,11 @@ fn sequence_tier(
         if inside[&s].is_empty() {
             continue;
         }
+        // Without a proven pair only closed frames quoted on their line are
+        // read: both caps drawn and both brackets at the corners.
+        if pairs.is_empty() && !(segs[s].top && segs[s].bottom && open.contains_key(&s) && close.contains_key(&s)) {
+            continue;
+        }
         if let Some(t) = existing(s) {
             if same_cells(t, &built(s)) {
                 frames.insert(s, Frame { table: t.clone(), open: open.get(&s).copied(), close: close.get(&s).copied() });
@@ -665,7 +670,10 @@ pub(crate) fn restore(units: &mut [Unit], words: &[Word], rules: Option<&PageRul
         }
         let mut edits = Vec::new();
         for (&(top, bottom), ps) in &tiers {
-            if let Some(edit) = sequence_tier(&lines, words, &segs, ps, (top as f32 / 100.0, bottom as f32 / 100.0), &own, em) {
+            let tier = (top as f32 / 100.0, bottom as f32 / 100.0);
+            // A tier whose broken pairs are not proven still reads the lines
+            // that carry only closed frames.
+            if let Some(edit) = sequence_tier(&lines, words, &segs, ps, tier, &own, em).or_else(|| sequence_tier(&lines, words, &segs, &[], tier, &own, em)) {
                 edits.push(edit);
             }
         }

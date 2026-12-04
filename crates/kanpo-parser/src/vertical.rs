@@ -793,7 +793,7 @@ pub(crate) fn analyze_pages_with_rules(xhtml: &str, rules: &[Option<PageRules>])
                             && !grids.iter().any(|o| g.encloses(o))
                             && gw.iter().all(|id| ids.contains(id))
                             && vertical_inside(tier, g)
-                            && (continuing.as_ref() == Some(*g) || !prose_cells(tier, g))
+                            && (continuing.as_ref() == Some(*g) || !prose_cells(tier, g) || quoted_inline_frame(&words, g))
                     })
                     .map(|(g, _)| g)
                     .collect()
@@ -2868,6 +2868,30 @@ pub(crate) fn prose_cells(cols: &[Col], g: &Grid) -> bool {
             && bottom.iter().all(|i| cells.get(i).is_none_or(|&(_, sentences)| sentences >= 1))
     };
     !labelled && cells.values().any(|&(chars, sentences)| (chars > 200 && !grid) || sentences >= 2)
+}
+
+/// A one-column stack of cells quoted inline on a vertical line: the line's
+/// words lie outside the frame, centered on it, directly above or below it,
+/// with 「 at the frame's top right and 」 at its bottom left. Its cells are
+/// quoted text however long, not prose set in a box.
+pub(crate) fn quoted_inline_frame(words: &[Word], g: &Grid) -> bool {
+    if g.xs.len() != 2 || g.ys.len() < 3 {
+        return false;
+    }
+    let (left, right, top, bottom) = (g.left(), g.right(), g.top(), g.bottom());
+    let outside = words.iter().filter(|w| {
+        w.status == WordStatus::Used && w.x0 < w.x1 && w.y0 < w.y1 && !g.contains((w.x0 + w.x1) / 2.0, (w.y0 + w.y1) / 2.0, 0.0)
+    });
+    let corner = |mark: &str, at: &dyn Fn(&Word, f32) -> bool| outside.clone().filter(|w| w.text == mark && at(w, w.x1 - w.x0)).count() == 1;
+    let open = corner("「", &|w, em| (w.x1 - right).abs() <= em * 0.4 && (-em * 0.25..=em * 0.5).contains(&(top - w.y1)));
+    let close = corner("」", &|w, em| (w.x0 - left).abs() <= em * 0.4 && (-em * 0.25..=em * 0.5).contains(&(w.y0 - bottom)));
+    let center = (left + right) / 2.0;
+    let host = outside.clone().any(|w| {
+        let em = w.x1 - w.x0;
+        ((w.x0 + w.x1) / 2.0 - center).abs() <= em * 0.3
+            && ((0.0..=em * 1.5).contains(&(top - w.y1)) || (0.0..=em * 1.5).contains(&(w.y0 - bottom)))
+    });
+    open && close && host
 }
 
 /// 枠の中の語が縦組みか（縦長の語の字数が横長の語の字数以上）。

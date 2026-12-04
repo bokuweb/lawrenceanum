@@ -2131,9 +2131,14 @@ mod tests {
         let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-13.pdf"));
         let signer = ps.iter().find(|p| p.1 == "内閣総理大臣　高市　早苗").unwrap();
         assert!(end(&signer.0, 2), "{}", signer.0);
-        // Two framed boxes set side by side in one original line are cells,
-        // not a line pushed to the foot: the line stays one paragraph.
-        assert!(ps.iter().any(|p| p.1.starts_with("二百六十一条第一号の項中総所得金額　総所得金額、")));
+        // A line that shares its column with framed boxes is no line
+        // pushed to the foot: it runs on into its frame, not end-aligned.
+        let hosts = ps
+            .iter()
+            .filter(|p| p.1.ends_with("に改め、同表第二百六十一条第一号の項中「"))
+            .collect::<Vec<_>>();
+        assert!(!hosts.is_empty());
+        assert!(hosts.iter().all(|p| !p.0.contains("w:jc")), "{hosts:?}");
         // Case 10-listed-1: the parser reads the signer as a region of its
         // own; it is measured from the column above it.
         let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-1.pdf"));
