@@ -58,6 +58,9 @@ pub struct PathItem {
     /// クリップのパスの外接矩形を重ねた範囲なので、実際に見える範囲より狭くはならない。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip: Option<[f64; 4]>,
+    /// 破線（`d` の配列が空でない）で引いたか。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dashed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +152,7 @@ struct GState {
     rise: f64,
     render: i64,
     line_width: f64,
+    dashed: bool,
     clip: Option<[f64; 4]>,
     source_clips:Option<Vec<crate::source_images::SourceClip>>,
     source_geometry_complete:bool,
@@ -240,6 +244,7 @@ fn interpret_page(doc: &Document, page: &PageRef, source: bool, image_sources:bo
             rise: 0.0,
             render: 0,
             line_width: 1.0,
+            dashed: false,
             clip: None,
             source_clips:source.then(Vec::new),
             source_geometry_complete:true,
@@ -398,6 +403,11 @@ impl Interp<'_> {
             }
             b"gs"=>{if let Some(names)=self.gs.source_graphics_states.as_mut(){if let Some(name)=o.first().and_then(Object::as_name){names.push(name.to_vec());}}},
             b"w" => self.gs.line_width = n(0),
+            b"d" => {
+                self.gs.dashed = o.first().and_then(Object::as_array).is_some_and(|a| {
+                    !a.is_empty() && a.iter().all(|v| v.as_f64().is_some_and(|n| n.is_finite() && n > 0.))
+                })
+            }
             // ---- text ----
             b"BT" => {
                 self.tm = Matrix::IDENTITY;
@@ -728,6 +738,7 @@ impl Interp<'_> {
             fill,
             line_width,
             clip,
+            dashed: self.gs.dashed,
         });
     }
 

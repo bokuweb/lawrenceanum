@@ -10,6 +10,7 @@ use kanpo_parser::{
     trace::{Role, Table, Word, WordStatus},
     Analysis,
 };
+use kanpo_pdf::dashed_frames::DashedFrame;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -513,13 +514,107 @@ fn unruled_rows(t: &Table) -> CellPlan {
     }
     plan
 }
-fn plans(t: &Table, words: &[Word], segments: &[Segment]) -> Option<(CellPlan, CellPlan)> {
+/// The physical cell edges a dashed frame gives the table rows it runs over,
+/// for a frame that starts or ends inside a table: the outer sides of those
+/// rows, and an end of the frame where it closes on a row edge. The frame's
+/// two lines must run the way the rows stack, enclose the table across, and
+/// have nothing but empty space between them and the table's outer edges;
+/// every cell must lie wholly inside or outside the frame's span. A drawn end
+/// marks a row edge when no text lies between them.
+fn row_frame_edges(
+    t: &Table,
+    words: &[Word],
+    frames: &[DashedFrame],
+    normal: bool,
+    tol: f64,
+) -> BTreeMap<(usize, Edge), BTreeSet<u8>> {
+    let mut out = BTreeMap::<(usize, Edge), BTreeSet<u8>>::new();
+    let bounds = |c: &kanpo_parser::trace::TableCell| [c.x0, c.y0, c.x1, c.y1].map(f64::from);
+    // Used glyph centres, as [x, y].
+    let centres = words
+        .iter()
+        .filter(|w| w.status == WordStatus::Used)
+        .map(|w| [f64::from(w.x0 + w.x1) / 2., f64::from(w.y0 + w.y1) / 2.])
+        .collect::<Vec<_>>();
+    // Rows stack along x in a vertical table, along y in a horizontal one.
+    let k = usize::from(normal);
+    let (low, high, cross_low, cross_high) = if k == 0 {
+        (Edge::Left, Edge::Right, Edge::Top, Edge::Bottom)
+    } else {
+        (Edge::Top, Edge::Bottom, Edge::Left, Edge::Right)
+    };
+    // The table's extent across the rows.
+    let Some(across) = t
+        .cells
+        .iter()
+        .map(|c| (bounds(c)[1 - k], bounds(c)[3 - k]))
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    else {
+        return out;
+    };
+    for f in frames.iter().filter(|f| f.axis == k) {
+        let r = f.bounds;
+        let (lo, hi) = (r[k], r[k + 2]);
+        if r[1 - k] > across.0 + tol || r[3 - k] < across.1 - tol {
+            continue;
+        }
+        let mut inside = Vec::new();
+        let mut straddles = false;
+        for (i, b) in t.cells.iter().map(bounds).enumerate() {
+            if b[k] >= lo - tol && b[k + 2] <= hi + tol {
+                inside.push((i, b));
+            } else if b[k + 2].min(hi) - b[k].max(lo) > tol {
+                straddles = true;
+            }
+        }
+        if straddles || inside.is_empty() {
+            continue;
+        }
+        let run = (
+            inside.iter().map(|(_, b)| b[k]).fold(f64::INFINITY, f64::min),
+            inside.iter().map(|(_, b)| b[k + 2]).fold(f64::NEG_INFINITY, f64::max),
+        );
+        // Text in an open strip `[a, b]` along `axis`, within `[c, d]` across it.
+        let text_in = |axis: usize, (a, b): (f64, f64), (c, d): (f64, f64)| {
+            centres
+                .iter()
+                .any(|p| p[axis] > a.min(b) && p[axis] < a.max(b) && p[1 - axis] > c && p[1 - axis] < d)
+        };
+        if text_in(1 - k, (r[1 - k], across.0), run) || text_in(1 - k, (across.1, r[3 - k]), run) {
+            continue;
+        }
+        let ends = [
+            (f.closed[0], lo, run.0, low, 0),
+            (f.closed[1], hi, run.1, high, 2),
+        ];
+        for (i, b) in &inside {
+            let mut edges = Vec::new();
+            if (b[1 - k] - across.0).abs() <= tol {
+                edges.push(cross_low);
+            }
+            if (b[3 - k] - across.1).abs() <= tol {
+                edges.push(cross_high);
+            }
+            for &(closed, side, edge_at, edge, at) in &ends {
+                if closed && (b[k + at] - edge_at).abs() <= tol && !text_in(k, (side, edge_at), (r[1 - k], r[3 - k])) {
+                    edges.push(edge);
+                }
+            }
+            for edge in edges {
+                out.entry((*i, edge)).or_default().insert(f.size);
+            }
+        }
+    }
+    out
+}
+fn plans(t: &Table, words: &[Word], segments: &[Segment], frames: &[DashedFrame]) -> Option<(CellPlan, CellPlan)> {
     // A table with rows cut inside a ruled row has no consistent row edges.
     let Some(normal) = direction(t) else {
         let unruled = unruled_rows(t);
         return (!unruled.0.is_empty()).then_some((unruled, CellPlan::default()));
     };
     let tol = tolerance(t, words)?;
+    let rows = row_frame_edges(t, words, frames, normal, tol);
     let segments = segments
         .iter()
         .map(|&s| Segment {
@@ -529,7 +624,7 @@ fn plans(t: &Table, words: &[Word], segments: &[Segment]) -> Option<(CellPlan, C
         .collect::<Vec<_>>();
     let mut logical = CellPlan::default();
     let mut physical = CellPlan::default();
-    for c in &t.cells {
+    for (i, c) in t.cells.iter().enumerate() {
         let b = [c.x0 as f64, c.y0 as f64, c.x1 as f64, c.y1 as f64];
         for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
             let sizes = segments
@@ -537,6 +632,7 @@ fn plans(t: &Table, words: &[Word], segments: &[Segment]) -> Option<(CellPlan, C
                 .copied()
                 .filter(|&s| covers(s, edge, b, tol))
                 .map(|s| s.size)
+                .chain(rows.get(&(i, edge)).into_iter().flatten().copied())
                 .collect::<BTreeSet<_>>();
             let Some(size) = sizes.first().copied().filter(|_| sizes.len() == 1) else {
                 continue;
@@ -638,13 +734,15 @@ impl Borders {
         let lines = sources.iter().map(|s| dashed_lines(s, true)).collect::<Vec<_>>();
         let (frames, sides) = crate::block_frames::find(analysis, &lines);
         out.frames = frames;
-        for ((source, page), frames) in sources.iter().zip(&analysis.pages).zip(&sides) {
+        for (((source, page), frames), lines) in sources.iter().zip(&analysis.pages).zip(&sides).zip(&lines) {
             let segments = segments(source);
-            let unframed = segments
-                .iter()
-                .copied()
-                .filter(|s| !frames.iter().any(|&f| on_side(s, f)))
-                .collect::<Vec<_>>();
+            let off_frames = |s: &&Segment| !frames.iter().any(|&f| on_side(s, f));
+            let unframed = segments.iter().filter(off_frames).copied().collect::<Vec<_>>();
+            // Frames over table rows, drawn one side per path as often as not.
+            let row_frames = [
+                crate::block_frames::rects(lines),
+                crate::block_frames::rects(&lines.iter().filter(off_frames).copied().collect::<Vec<_>>()),
+            ];
             for region in &page.regions {
                 let field = match region.role {
                     Role::After => Field::After,
@@ -652,8 +750,8 @@ impl Borders {
                     _ => Field::Paragraph,
                 };
                 for table in region.lines.iter().filter_map(|l| l.table.as_ref()) {
-                    let [open, framed] = [&segments, &unframed]
-                        .map(|segments| plans(table, &page.words, segments).unwrap_or_default());
+                    let [open, framed] = [(&segments, &row_frames[0]), (&unframed, &row_frames[1])]
+                        .map(|(segments, frames)| plans(table, &page.words, segments, frames).unwrap_or_default());
                     let (logical, physical) = ([open.0, framed.0], [open.1, framed.1]);
                     out.tables.push(SourceTable {
                         table: canonical(&table.to_nested()),
@@ -1000,7 +1098,7 @@ mod tests {
         for region in &page.regions {
             for t in region.lines.iter().filter_map(|l| l.table.as_ref()) {
                 let tol = tolerance(t, &page.words).unwrap();
-                let (_, physical) = plans(t, &page.words, &segments).unwrap();
+                let (_, physical) = plans(t, &page.words, &segments, &[]).unwrap();
                 let frame = bounds
                     .iter()
                     .copied()
@@ -1074,6 +1172,88 @@ mod tests {
             tol
         ));
         assert!(!frames_cells(t, [b[0], b[1], mid, b[3]], tol));
+    }
+
+    /// A vertical table of four rows (right to left) and two columns (top,
+    /// bottom). A frame opens on the left and closes 2pt into row 0, so it
+    /// runs over rows 1 to 3, with its lines 2pt above the table and 10pt
+    /// below it.
+    #[test]
+    fn a_frame_from_the_middle_of_a_table_dashes_only_the_rows_it_runs_over() {
+        use kanpo_parser::trace::TableCell;
+        let xs = [300., 250., 200., 150., 100.];
+        let cell = |row: usize, col: usize| TableCell {
+            row,
+            col,
+            rowspan: 1,
+            colspan: 1,
+            x0: xs[row + 1],
+            x1: xs[row],
+            y0: [100., 200.][col],
+            y1: [200., 300.][col],
+            text: String::new(),
+            words: vec![],
+        };
+        let t = Table {
+            x0: 100.,
+            y0: 100.,
+            x1: 300.,
+            y1: 300.,
+            rows: 4,
+            cols: 2,
+            cells: (0..4).flat_map(|r| (0..2).map(move |c| cell(r, c))).collect(),
+        };
+        let word = |x: f32, y: f32| Word {
+            id: 0,
+            x0: x - 4.,
+            y0: y - 4.,
+            x1: x + 4.,
+            y1: y + 4.,
+            source_box: [x - 4., y - 4., x + 4., y + 4.],
+            raw: "字".into(),
+            text: "字".into(),
+            status: WordStatus::Used,
+        };
+        let frame = |x1: f64| DashedFrame {
+            bounds: [60., 98., x1, 310.],
+            axis: 0,
+            closed: [false, true],
+            size: 2,
+        };
+        let edges = |frames: &[DashedFrame], words: &[Word]| {
+            row_frame_edges(&t, words, frames, false, 3.)
+                .into_keys()
+                .map(|(i, e)| (t.cells[i].row, t.cells[i].col, e))
+                .collect::<Vec<_>>()
+        };
+        let framed = edges(&[frame(252.)], &[]);
+        let mut want = vec![];
+        for row in 1..4 {
+            want.push((row, 0, Edge::Top));
+            want.push((row, 1, Edge::Bottom));
+        }
+        want.extend([(1, 0, Edge::Right), (1, 1, Edge::Right)]);
+        want.sort();
+        let mut got = framed.clone();
+        got.sort();
+        assert_eq!(got, want);
+        // A frame end through the middle of a row frames no rows.
+        assert!(edges(&[frame(225.)], &[]).is_empty());
+        // Text between the frame's line and the table edge: the line is not
+        // that edge.
+        assert!(edges(&[frame(252.)], &[word(175., 305.)]).is_empty());
+        // A drawn end past the table's end is that row's edge only when no
+        // text lies between them (a note the frame runs on around).
+        let right = |words: &[Word]| {
+            edges(&[frame(320.)], words)
+                .into_iter()
+                .filter(|e| e.2 == Edge::Right)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(right(&[]), [(0, 0, Edge::Right), (0, 1, Edge::Right)]);
+        assert!(right(&[word(310., 150.)]).is_empty());
+        // Lines across the rows frame columns, not rows.
+        assert!(edges(&[DashedFrame { axis: 1, ..frame(252.) }], &[]).is_empty());
     }
 
     #[test]

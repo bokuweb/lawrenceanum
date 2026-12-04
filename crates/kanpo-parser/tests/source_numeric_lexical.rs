@@ -120,10 +120,35 @@ fn the_next_fourteen_rates_keep_the_independent_existing_grids() {
         2
     );
 }
+/// The ruled box of `20260724g001650654` (upper right): a closed solid frame
+/// with one column rule, transcribed from the page. The dashed frame around it
+/// gives no rule of its own, so the box is a 14 x 2 table.
+const BOX_0654: [[&str; 2]; 14] = [
+    ["３級地（旧４級地であつた地域）", "1.076"],
+    ["３級地（旧５級地であつた地域）", "1.069"],
+    ["３級地（旧６級地であつた地域）", "1.063"],
+    ["３級地（旧無級地であつた地域）", "1.025"],
+    ["４級地（旧４級地であつた地域）", "1.069"],
+    ["４級地（旧５級地であつた地域）", "1.057"],
+    ["４級地（旧６級地であつた地域）", "1.044"],
+    ["４級地（旧７級地であつた地域）", "1.038"],
+    ["４級地（旧無級地であつた地域）", "1.025"],
+    ["５級地（旧６級地であつた地域）", "1.031"],
+    ["５級地（旧７級地であつた地域）", "1.019"],
+    ["５級地（旧無級地であつた地域）", "1.013"],
+    ["無級地（旧７級地であつた地域）", "1.013"],
+    ["無級地（旧無級地であつた地域）", "1.000"],
+];
+/// `baseline153` of the page with only the ruled box written as its table.
+fn boxed(key: &str) -> Value {
+    read(&format!("{key}-boxed.json"))
+}
 #[test]
 fn legacy_flow_profile_does_not_round_distinct_edges_without_terminal_glyph_evidence() {
     let key = "20260724g001650654";
-    assert_eq!(analyze_profile(&[key], false).0, baseline(key));
+    let a = analyze_profile(&[key], false).0;
+    assert_eq!(a, boxed(key));
+    assert_eq!(source_rows(&a, 0), json!(BOX_0654));
 }
 #[test]
 fn actual_three_consecutive_pages_retain_all_material_and_the_complete_forty_rate_witness() {
@@ -133,12 +158,13 @@ fn actual_three_consecutive_pages_retain_all_material_and_the_complete_forty_rat
         "20260724g001650656",
     ];
     let (a, rules, xhtml) = analyze_profile(&keys, false);
-    let old = read("consecutive-three-pages-baseline153.json");
+    let old = read("consecutive-three-pages-boxed.json");
     assert_eq!(
         contract::reviewed_lexical_projection(&old, &a, &rules, &xhtml),
         20
     );
     assert_eq!(a["pages"][0], old["pages"][0]);
+    assert_eq!(source_rows(&a, 0), json!(BOX_0654));
     assert_eq!(source_rows(&a, 1), manual(keys[1]));
     assert_eq!(source_rows(&a, 2), manual(keys[2]));
 }
