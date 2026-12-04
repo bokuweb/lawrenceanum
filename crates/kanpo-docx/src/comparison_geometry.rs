@@ -23,7 +23,7 @@ use crate::paragraph_gaps::{
 };
 use kanpo_parser::{
     media::{Block, Document, Field, Inline, Row},
-    trace::{Role, WordStatus},
+    trace::{Line, PageTrace, Role, Table, WordStatus},
     Analysis,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +50,28 @@ struct Source {
     pieces: Option<Pieces>,
     /// The box around its Words.
     bounds: Option<[f32; 4]>,
+    /// How it shares its printed line with quoted frames.
+    host: Host,
+}
+
+/// How a line shares its printed line with the quoted frames an amendment
+/// sets on it (「［…］」を「［…］」に改める): each frame stands centered on
+/// the line, with 「 at its top right and 」 at its bottom left, and is a
+/// table of its own in the stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Host {
+    /// No frame shares its printed line.
+    #[default]
+    Alone,
+    /// A frame follows it on the line: it ends where the frame begins, not
+    /// at the column end.
+    Head,
+    /// It follows a frame on the line: it starts where the frame ends, not
+    /// at an indent.
+    Tail,
+    /// A frame, or a piece of the line between two frames: neither end is
+    /// the line's.
+    Between,
 }
 
 fn cross_center(g: &Geometry) -> f32 {
@@ -739,9 +761,18 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
     for ids in by_region.values() {
         let region = ids.iter().filter_map(|&i| flow(&src[i])).collect::<Vec<_>>();
         let region = region.iter().collect::<Vec<_>>();
-        for (k, w) in ids.windows(2).enumerate() {
+        // The parser may read the printed line after the region's last line
+        // into another region of the page when frames stand on it.
+        let mut pairs = ids.windows(2).map(|w| [w[0], w[1]]).collect::<Vec<_>>();
+        if let Some(&last) = ids.last() {
+            if src.get(last + 1).is_some_and(|s| s.page == src[last].page && s.region != src[last].region && s.host == Host::Head) {
+                pairs.push([last, last + 1]);
+            }
+        }
+        for (k, w) in pairs.iter().enumerate() {
             let (a, b) = (&src[w[0]], &src[w[1]]);
-            if fixed.contains(&b.pos) || cuts.contains(&b.pos) {
+            let across = a.region != b.region;
+            if fixed.contains(&b.pos) || cuts.contains(&b.pos) || across && !starts.contains(&b.pos) {
                 continue;
             }
             if !starts.contains(&b.pos) {
@@ -758,7 +789,16 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
             if laid_out[w[0]] {
                 continue;
             }
-            let Some(&start) = starts.range(..=a.pos).next_back() else {
+            // A line set after a frame on its printed line starts a Word
+            // paragraph only because the frame is a table: its sentence began
+            // before the frame.
+            let tail = |s: &Source| matches!(s.host, Host::Tail | Host::Between);
+            let start = if tail(a) {
+                starts.range(..=a.pos).rev().find(|p| !fixed.contains(p))
+            } else {
+                starts.range(..=a.pos).next_back()
+            };
+            let Some(&start) = start else {
                 continue;
             };
             let Some(end) = column_end(ga, &region) else {
@@ -768,20 +808,39 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
             // sets them: from its first line, or from the line after one that
             // stops short of the column end (the original ended a paragraph
             // there, which the parser ran on into the next), or from the
-            // line after one not bound to the original.
+            // line after one not bound to the original. A printed line that
+            // carries frames is read through: its frames and the pieces
+            // between them are not measured, and the piece before a frame
+            // runs on into it.
             let mut from = k;
             let mut begins = a.pos == start;
             while !begins && from > 0 {
                 let s = &src[ids[from - 1]];
-                let Some(g) = &set[ids[from - 1]] else { break };
-                if !full(g, end, g.em.min(ga.em)) {
-                    begins = true;
-                    break;
+                match &set[ids[from - 1]] {
+                    None if s.host != Host::Alone => {}
+                    None => break,
+                    Some(g) => {
+                        if !full(g, end, g.em.min(ga.em)) && !matches!(s.host, Host::Head | Host::Between) {
+                            begins = true;
+                            break;
+                        }
+                    }
                 }
                 from -= 1;
                 begins = s.pos == start;
             }
-            let lines = ids[from..=k].iter().filter_map(|&i| set[i].as_ref()).collect::<Vec<_>>();
+            if begins && set[ids[from]].is_none() {
+                continue;
+            }
+            // A piece after a frame does not start at an indent.
+            let lines = ids[from..=k]
+                .iter()
+                .filter(|&&i| !tail(&src[i]))
+                .filter_map(|&i| set[i].as_ref())
+                .collect::<Vec<_>>();
+            if lines.len() < usize::from(begins) {
+                continue;
+            }
             // The continuation lines seen agree on one indent; a block of
             // names and addresses set in steps (「（甲）株式会社…」 under an
             // address) has none.
@@ -851,6 +910,53 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
     }
 }
 
+/// The words of a vertical line that stand on the printed line of the frame
+/// before it in the stream (`prev`) or after it (`next`), without the bracket
+/// at that frame's corner, how the line sits between the frames, and the
+/// span of those frames across the line. The words must be centered on the
+/// frame's cell that meets them and lie beyond it along the line. (A frame
+/// continued across a tier break has a cell joined from two strips; its
+/// table box spans both.)
+fn framed_host(page: &PageTrace, line: &Line, prev: Option<&Table>, next: Option<&Table>) -> Option<(Vec<usize>, Host, [f32; 2])> {
+    let words = line.words.iter().map(|&id| page.words.get(id)).collect::<Option<Vec<_>>>()?;
+    let em = words.iter().map(|w| w.x1 - w.x0).reduce(f32::max)?;
+    // The cell a quoted frame (one row of cells read down the line) begins
+    // with and the one it ends with.
+    let first = next.filter(|t| t.rows == 1).and_then(|t| t.cells.iter().min_by_key(|c| c.col));
+    let last = prev.filter(|t| t.rows == 1).and_then(|t| t.cells.iter().max_by_key(|c| c.col));
+    if !(em > 0.) || first.is_none() && last.is_none() {
+        return None;
+    }
+    let corner = |dx: f32, dy: f32| dx.abs() <= 0.4 * em && (-0.25 * em..=0.5 * em).contains(&dy);
+    let (mut lo, mut hi) = (0, words.len());
+    if last.is_some_and(|c| words[0].text == "」" && corner(words[0].x0 - c.x0, words[0].y0 - c.y1)) {
+        lo = 1;
+    }
+    if first.is_some_and(|c| hi > lo && words[hi - 1].text == "「" && corner(words[hi - 1].x1 - c.x1, c.y0 - words[hi - 1].y1)) {
+        hi -= 1;
+    }
+    let kept = &words[lo..hi];
+    // Its words run down the page (one glyph runs either way).
+    let along = kept.iter().fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |b, w| {
+        [b[0].min(w.x0), b[1].min(w.y0), b[2].max(w.x1), b[3].max(w.y1)]
+    });
+    if !kept.is_empty() && along[3] - along[1] < 0.9 * (along[2] - along[0]) {
+        return None;
+    }
+    let on = |c: &kanpo_parser::trace::TableCell| kept.iter().all(|w| ((w.x0 + w.x1) / 2. - (c.x0 + c.x1) / 2.).abs() <= 0.3 * em);
+    let tail = last.is_some_and(|c| on(c) && kept.iter().all(|w| w.y0 >= c.y1 - 0.25 * em));
+    let head = first.is_some_and(|c| on(c) && kept.iter().all(|w| w.y1 <= c.y0 + 0.25 * em));
+    let host = match (head, tail) {
+        (false, false) => return None,
+        (true, false) => Host::Head,
+        (false, true) => Host::Tail,
+        (true, true) => Host::Between,
+    };
+    let cells = [last.filter(|_| tail), first.filter(|_| head)];
+    let cross = cells.iter().flatten().fold([f32::INFINITY, f32::NEG_INFINITY], |x, c| [x[0].min(c.x0), x[1].max(c.x1)]);
+    Some((kept.iter().map(|w| w.id).collect(), host, cross))
+}
+
 fn sources(analysis: &Analysis, field: Field) -> Option<(Vec<Source>, String)> {
     let of_field = |role: Role| match field {
         Field::After => role == Role::After,
@@ -873,7 +979,8 @@ fn sources(analysis: &Analysis, field: Field) -> Option<(Vec<Source>, String)> {
             if !of_field(region.role) {
                 continue;
             }
-            for line in &region.lines {
+            let first = out.len();
+            for (li, line) in region.lines.iter().enumerate() {
                 let text = compact(&line.text);
                 if line.table.is_none()
                     && !line.words.is_empty()
@@ -883,18 +990,40 @@ fn sources(analysis: &Analysis, field: Field) -> Option<(Vec<Source>, String)> {
                             .is_some_and(|w| w.status == WordStatus::Used)
                     })
                 {
+                    let table = |i: Option<usize>| i.and_then(|i| region.lines.get(i)).and_then(|l| l.table.as_ref());
+                    // A piece of a printed line that carries frames is measured
+                    // by its own words, without the bracket at a frame's corner,
+                    // and spans the frames across the line.
+                    let framed = framed_host(page, line, table(li.checked_sub(1)), table(Some(li + 1)));
+                    let (host, measured, cross) = match framed {
+                        Some((ids, host, cross)) => {
+                            let text = ids.iter().map(|&id| page.words[id].text.as_str()).collect::<String>();
+                            (host, Line::text(text, ids), Some(cross))
+                        }
+                        None => (Host::Alone, line.clone(), None),
+                    };
+                    let widen = |g: Option<Geometry>| {
+                        g.map(|mut g| {
+                            if let (Some(c), 1) = (cross, g.axis) {
+                                g.bounds[0] = g.bounds[0].min(c[0]);
+                                g.bounds[2] = g.bounds[2].max(c[1]);
+                            }
+                            g
+                        })
+                    };
                     out.push(Source {
                         page: pi,
                         region: ri,
                         pos,
                         text: line.text.clone(),
-                        geometry: geometry(page, line, &counts),
-                        head: head_geometry(page, line, &counts),
-                        span: span_geometry(page, line, &counts),
-                        gap: first_gap(page, line, &counts),
-                        lead: lead_extent(page, line, &counts),
-                        pieces: pieces(page, line, &counts),
-                        bounds: line_bounds(page, line, &counts),
+                        geometry: widen(geometry(page, &measured, &counts)),
+                        head: widen(head_geometry(page, &measured, &counts)),
+                        span: widen(span_geometry(page, &measured, &counts)),
+                        gap: first_gap(page, &measured, &counts),
+                        lead: lead_extent(page, &measured, &counts),
+                        pieces: pieces(page, &measured, &counts),
+                        bounds: line_bounds(page, &measured, &counts),
+                        host,
                     });
                 } else {
                     // A table or an unbound line still occupies the stream;
@@ -911,10 +1040,20 @@ fn sources(analysis: &Analysis, field: Field) -> Option<(Vec<Source>, String)> {
                         lead: None,
                         pieces: None,
                         bounds: None,
+                        host: Host::Alone,
                     });
                 }
                 pos += text.chars().count();
                 stream.push_str(&text);
+            }
+            // A frame between pieces of its printed line is part of that line.
+            for i in first..out.len() {
+                if region.lines[i - first].table.is_some()
+                    && (i > first && matches!(out[i - 1].host, Host::Head | Host::Between)
+                        || out.get(i + 1).is_some_and(|s| matches!(s.host, Host::Tail | Host::Between)))
+                {
+                    out[i].host = Host::Between;
+                }
             }
         }
     }
@@ -2124,6 +2263,50 @@ mod tests {
             .flatten()
             .map(|r| (flat(&r.after), flat(&r.before)))
             .collect()
+    }
+
+    /// Body paragraphs of a workbook original after this pass, each table
+    /// as 「<表>」.
+    fn workbook_body(pdf: &[u8]) -> Vec<String> {
+        let source = kanpo_parser::media::analyze_pdf(pdf).unwrap();
+        let analysis = &source.source_layout;
+        let layout = crate::layout::Layout::new(analysis);
+        let mut documents = source.documents.clone();
+        crate::continuations::apply(&mut documents, &layout);
+        crate::paragraph_gaps::apply(analysis, &mut documents);
+        apply(analysis, &mut documents);
+        documents
+            .iter()
+            .flat_map(|d| &d.blocks)
+            .filter_map(|b| match b {
+                Block::Paragraph { runs } => Some(
+                    runs.iter()
+                        .map(|r| match r {
+                            Inline::Text { text, .. } => text.clone(),
+                            Inline::Table { .. } => "<表>".into(),
+                            Inline::Image { .. } => String::new(),
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .flat_map(|p| p.split('\n').map(str::to_string).collect::<Vec<_>>())
+            .collect()
+    }
+
+    #[test]
+    fn a_line_that_frames_share_continues_into_the_next_column() {
+        // No.13 p20: 「」に改め、同表第二百六十」 follows a frame down to the
+        // column foot and goes on with 「一条第一号の項中「」 at the next
+        // column's top. p8: 「…の表」 at a column foot goes on with
+        // 「第二百五十八条…の項中「」 before a frame, read into another region.
+        let body = workbook_body(include_bytes!("../../kanpo-parser/tests/data/workbook/case-13.pdf"));
+        let has = |s: &str| body.iter().any(|p| p.contains(s));
+        assert!(
+            has("<表>」を「<表>」に改め、同表第二百六十一条第一号の項中「<表>」を「<表>」に改め、同表第二百六十一条第二号の項を削る。"),
+            "{body:#?}"
+        );
+        assert!(has("同条第二十項の表第二百五十八条第一項第三号の項中「<表>"), "{body:#?}");
     }
 
     fn starts(text: &str, prefix: &str) -> bool {

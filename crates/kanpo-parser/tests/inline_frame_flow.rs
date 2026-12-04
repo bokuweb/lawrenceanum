@@ -71,3 +71,18 @@ fn continuation_starting_inside_the_first_cell_joins_that_cell() {
         "{text}"
     );
 }
+
+#[test]
+fn closed_frames_of_long_quoted_text_are_tables_on_their_lines() {
+    // Page 8: the old row closes the upper tier, its second cell set in many
+    // lines of small text; the new row opens the lower tier between 「を」 and
+    // 「に改める。」 on the same printed line.
+    let text = flow();
+    assert!(
+        text.contains(
+            "」に改め、同表第二百六十一条第一号の項中「[総所得金額|総所得金額、租税特別措置法第八条の四第一項（上場株式等に係る配当所得等の課税の特例）に規定する上場株式等に係る配当所得等の金額（同法第三十七条の十二の二第一項又は第五項（上場株式等に係る譲渡損失の損益通算及び繰越控除）の規定の適用がある場合には、その適用後の金額。以下「上場株式等に係る配当所得等の金額」という。）、同法第三十七条の十一第一項（上場株式等に係る譲渡所得等の課税の特例）に規定する上場株式等に係る譲渡所得等の金額（同法第三十七条の十二の二第五項の規定の適用がある場合には、その適用後の金額。以下「上場株式等に係る譲渡所得等の金額」という。）]」を「[の総所得金額|の総所得金額、"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("以下「上場株式等に係る譲渡所得等の金額」という。）]」に改める。"), "{text}");
+}
