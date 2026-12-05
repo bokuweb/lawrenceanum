@@ -90,39 +90,44 @@ fn canonical(t: &NestedTable) -> NestedTable {
             .collect(),
     }
 }
-fn edges(t: &Table, columns: bool, axis: usize, reverse: bool) -> Option<Vec<f32>> {
-        let n = if columns { t.cols } else { t.rows };
-        let mut slots = vec![None; n + 1];
-        for c in &t.cells {
-            let (i, span) = if columns {
-                (c.col, c.colspan)
-            } else {
-                (c.row, c.rowspan)
-            };
-            let (lo, hi) = if axis == 0 {
-                (c.x0, c.x1)
-            } else {
-                (c.y0, c.y1)
-            };
-            if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+/// The coordinate of each column (or row) edge the cells give, `None` where
+/// no cell has that edge; `None` overall when two cells disagree.
+fn slots(t: &Table, columns: bool, axis: usize, reverse: bool) -> Option<Vec<Option<f32>>> {
+    let n = if columns { t.cols } else { t.rows };
+    let mut slots = vec![None; n + 1];
+    for c in &t.cells {
+        let (i, span) = if columns {
+            (c.col, c.colspan)
+        } else {
+            (c.row, c.rowspan)
+        };
+        let (lo, hi) = if axis == 0 {
+            (c.x0, c.x1)
+        } else {
+            (c.y0, c.y1)
+        };
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return None;
+        }
+        for (index, value) in [
+            (i, if reverse { hi } else { lo }),
+            (i + span, if reverse { lo } else { hi }),
+        ] {
+            let slot = slots.get_mut(index)?;
+            if slot.is_some_and(|old: f32| (old - value).abs() > 0.1) {
                 return None;
             }
-            for (index, value) in [
-                (i, if reverse { hi } else { lo }),
-                (i + span, if reverse { lo } else { hi }),
-            ] {
-                let slot = slots.get_mut(index)?;
-                if slot.is_some_and(|old: f32| (old - value).abs() > 0.1) {
-                    return None;
-                }
-                *slot = Some(value);
-            }
+            *slot = Some(value);
         }
-        let values = slots.into_iter().collect::<Option<Vec<_>>>()?;
-        values
-            .windows(2)
-            .all(|w| if reverse { w[0] > w[1] } else { w[0] < w[1] })
-            .then_some(values)
+    }
+    Some(slots)
+}
+fn edges(t: &Table, columns: bool, axis: usize, reverse: bool) -> Option<Vec<f32>> {
+    let values = slots(t, columns, axis, reverse)?.into_iter().collect::<Option<Vec<_>>>()?;
+    values
+        .windows(2)
+        .all(|w| if reverse { w[0] > w[1] } else { w[0] < w[1] })
+        .then_some(values)
 }
 fn direction(t: &Table) -> Option<bool> {
     if edges(t, true, 0, false).is_some() && edges(t, false, 1, false).is_some() {
@@ -543,10 +548,11 @@ fn covers(s: Segment, edge: Edge, b: [f64; 4], tol: f64) -> bool {
 /// Rows the parser cut inside one ruled source row (to keep an amount on its
 /// account's line) share that row's frame. The source draws no rule between
 /// them, so neither may Word: every cell of both rows, empty ones included,
-/// gets no border at that boundary. Only horizontal tables without row spans.
-fn unruled_rows(t: &Table) -> CellPlan {
+/// gets no border at that boundary. Only horizontal tables without row spans
+/// whose columns stand on a known grid ([`column_grid`]).
+fn unruled_rows(t: &Table, rules: &kanpo_parser::lines::PageRules) -> CellPlan {
     let mut plan = CellPlan::default();
-    if edges(t, true, 0, false).is_none() || t.cells.iter().any(|c| c.rowspan != 1) {
+    if !column_grid(t, rules) || t.cells.iter().any(|c| c.rowspan != 1) {
         return plan;
     }
     let frame = |r: usize| {
@@ -568,16 +574,43 @@ fn unruled_rows(t: &Table) -> CellPlan {
     }
     plan
 }
+/// Whether the columns of a horizontal table stand on a known grid: the
+/// cells give every column edge, or the edges they give agree with the
+/// vertical rules the page draws over the table's whole height, one rule per
+/// column edge. A fragment continued from another column of the page often
+/// has text in its first column only; its other columns are empty cells the
+/// parser leaves out, and only the drawn rules place them.
+fn column_grid(t: &Table, rules: &kanpo_parser::lines::PageRules) -> bool {
+    if edges(t, true, 0, false).is_some() {
+        return true;
+    }
+    let Some(slots) = slots(t, true, 0, false) else {
+        return false;
+    };
+    let mut drawn = rules
+        .vertical
+        .iter()
+        .filter(|v| v.y0 <= t.y0 + 1. && v.y1 >= t.y1 - 1. && v.x >= t.x0 - 1. && v.x <= t.x1 + 1.)
+        .map(|v| v.x)
+        .collect::<Vec<_>>();
+    drawn.sort_by(f32::total_cmp);
+    drawn.dedup_by(|a, b| (*a - *b).abs() <= 0.5);
+    drawn.len() == slots.len()
+        && slots
+            .iter()
+            .zip(&drawn)
+            .all(|(slot, x)| slot.is_none_or(|v| (v - x).abs() <= 1.))
+}
 /// Whether the parser cut rows inside one ruled row of this table.
 pub(crate) fn cut_rows(t: &Table) -> bool {
-    !unruled_rows(t).0.is_empty()
+    !unruled_rows(t, &Default::default()).0.is_empty()
 }
 /// The outer edges of such a table where the page draws no rule: a statement
 /// form left open at a column or page break, and its continuation. Where the
 /// fragments are joined, Word draws none there either.
 fn open_ends(t: &Table, rules: &kanpo_parser::lines::PageRules) -> CellPlan {
     let mut plan = CellPlan::default();
-    if t.rows == 0 || direction(t).is_some() || !cut_rows(t) {
+    if t.rows == 0 || direction(t).is_some() || unruled_rows(t, rules).0.is_empty() {
         return plan;
     }
     let drawn = |y: f32| rules.horizontal.iter().any(|h| (h.y - y).abs() <= 1. && h.x0 < t.x1 - 1. && t.x0 + 1. < h.x1);
@@ -688,10 +721,16 @@ fn row_frame_edges(
     }
     out
 }
-fn plans(t: &Table, words: &[Word], segments: &[Segment], frames: &[DashedFrame]) -> Option<(CellPlan, CellPlan)> {
+fn plans(
+    t: &Table,
+    words: &[Word],
+    segments: &[Segment],
+    frames: &[DashedFrame],
+    rules: &kanpo_parser::lines::PageRules,
+) -> Option<(CellPlan, CellPlan)> {
     // A table with rows cut inside a ruled row has no consistent row edges.
     let Some(normal) = direction(t) else {
-        let unruled = unruled_rows(t);
+        let unruled = unruled_rows(t, rules);
         return (!unruled.0.is_empty()).then_some((unruled, CellPlan::default()));
     };
     let tol = tolerance(t, words)?;
@@ -843,7 +882,7 @@ impl Borders {
                 };
                 for table in region.lines.iter().filter_map(|l| l.table.as_ref()) {
                     let [open, framed] = [(&segments, &row_frames[0]), (&unframed, &row_frames[1])]
-                        .map(|(segments, frames)| plans(table, &page.words, segments, frames).unwrap_or_default());
+                        .map(|(segments, frames)| plans(table, &page.words, segments, frames, &rules).unwrap_or_default());
                     let (logical, physical) = ([open.0, framed.0], [open.1, framed.1]);
                     out.tables.push(SourceTable {
                         table: canonical(&table.to_nested()),
@@ -1227,7 +1266,7 @@ mod tests {
         for region in &page.regions {
             for t in region.lines.iter().filter_map(|l| l.table.as_ref()) {
                 let tol = tolerance(t, &page.words).unwrap();
-                let (_, physical) = plans(t, &page.words, &segments, &[]).unwrap();
+                let (_, physical) = plans(t, &page.words, &segments, &[], &Default::default()).unwrap();
                 let frame = bounds
                     .iter()
                     .copied()
@@ -1434,5 +1473,64 @@ mod tests {
         // The framed cell's own sides and unrelated cells are unchanged.
         assert_eq!(cleared.0.get(&(1, 1)), plan.0.get(&(1, 1)));
         assert!(cleared.0.get(&(0, 2)).is_none());
+    }
+
+    #[test]
+    fn a_fragment_with_text_in_one_column_takes_its_column_edges_from_the_drawn_rules() {
+        // The top of a statement form continued in the next column of the
+        // page: three account rows cut inside one ruled row, then a total row.
+        // Only the first column holds text; the parser leaves the empty
+        // cells out, so only the drawn rules place the other columns.
+        use kanpo_parser::lines::{HRule, PageRules, VRule};
+        let cell = |row, y0, y1| kanpo_parser::trace::TableCell {
+            row,
+            col: 0,
+            rowspan: 1,
+            colspan: 1,
+            x0: 10.,
+            y0,
+            x1: 50.,
+            y1,
+            text: "科目".into(),
+            words: vec![],
+        };
+        let t = Table {
+            x0: 10.,
+            y0: 0.,
+            x1: 110.,
+            y1: 40.,
+            rows: 4,
+            cols: 3,
+            cells: vec![cell(0, 0., 30.), cell(1, 0., 30.), cell(2, 0., 30.), cell(3, 30., 40.)],
+        };
+        let rules = |xs: &[f32]| PageRules {
+            vertical: xs.iter().map(|&x| VRule { x, y0: 0., y1: 40. }).collect(),
+            horizontal: vec![HRule { y: 30., x0: 10., x1: 110. }, HRule { y: 40., x0: 10., x1: 110. }],
+            ..Default::default()
+        };
+        let drawn = rules(&[10., 50., 80., 110.]);
+        let plan = unruled_rows(&t, &drawn);
+        for col in 0..3 {
+            for r in 1..3 {
+                assert_eq!(plan.0[&(r - 1, col)].get(&Edge::Bottom), Some(&0), "row {r} col {col}");
+                assert_eq!(plan.0[&(r, col)].get(&Edge::Top), Some(&0), "row {r} col {col}");
+            }
+            // The rule above the total row stays.
+            assert_eq!(plan.0[&(2, col)].get(&Edge::Bottom), None);
+        }
+        assert!(plan.0.get(&(3, 0)).is_none_or(|e| !e.contains_key(&Edge::Top)));
+        // The page draws no rule over the fragment's top: it continues the
+        // fragment before it, and Word joins them without a rule there.
+        let ends = open_ends(&t, &drawn);
+        for col in 0..3 {
+            assert_eq!(ends.0[&(0, col)].get(&Edge::Top), Some(&0));
+            assert!(ends.0.get(&(3, col)).is_none_or(|e| !e.contains_key(&Edge::Bottom)));
+        }
+        // No rules, a column rule missing, or a rule off the first column's
+        // edge leave the grid unknown.
+        for rules in [PageRules::default(), rules(&[10., 50., 110.]), rules(&[10., 55., 80., 110.])] {
+            assert!(unruled_rows(&t, &rules).0.is_empty());
+            assert!(open_ends(&t, &rules).0.is_empty());
+        }
     }
 }

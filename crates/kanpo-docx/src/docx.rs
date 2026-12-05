@@ -2606,6 +2606,62 @@ mod tests {
     }
 
     #[test]
+    fn a_continued_fragment_with_text_in_one_column_draws_no_rule_inside_it_or_at_the_break() {
+        // 別表第四の連結貸借対照表（文書の最後の貸借対照表）は p12 の左の段の下で切れ、右の段の上の
+        // 純資産の部へ続く。続きの欄の字は科目の列にしか無く、欄の位置は原本の縦の罫線だけが示す。
+        // 原本は純資産の部の科目の間にも段の切れ目にも線を引かず、合計の行の上にだけ引く。
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let table = doc
+            .split("<w:tbl>")
+            .filter(|t| t.contains(">非支配株主持分</w:t>") && t.contains(">コールマネー</w:t>"))
+            .last()
+            .expect("the consolidated balance sheet is a table");
+        let row = |name: &str| {
+            table
+                .split("<w:tr>")
+                .map(|r| r.split_once("</w:tr>").map_or(r, |(r, _)| r))
+                .find(|r| r.split("<w:tc>").nth(1).is_some_and(|c| c.contains(&format!(">{name}</w:t>"))))
+                .unwrap_or_else(|| panic!("{name} starts a row"))
+        };
+        let cells = |r: &str| r.split("<w:tc>").skip(1).map(str::to_owned).collect::<Vec<_>>();
+        for name in ["（純資産の部）", "資本金", "資本剰余金", "利益剰余金", "株主資本合計", "その他有価証券評価差額金"] {
+            let cells = cells(row(name));
+            assert_eq!(cells.len(), 6, "{name}");
+            for cell in cells {
+                assert!(cell.contains(r#"<w:top w:val="nil""#) && cell.contains(r#"<w:bottom w:val="nil""#), "{name}: {cell}");
+            }
+        }
+        for cell in cells(row("負債及び純資産の部合計")) {
+            assert!(!cell.contains(r#"w:val="nil""#), "{cell}");
+        }
+    }
+
+    #[test]
+    fn a_label_one_character_in_is_not_centred_by_a_wide_column() {
+        // 株主資本等変動計算書の様式（p5、p10）: 変動事由は「当期変動額」から1字下げて組まれ、欄は約7字の幅。
+        // 5字の事由は欄の両端から同じだけ離れるが、同じ位置から6字の事由も始まる（中央揃えではない）。
+        // 貸借対照表の様式の「（負債の部）」は欄の中央に組まれたまま。
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let paragraphs = |name: &str| {
+            doc.split("<w:p ")
+                .filter(|p| p.contains(&format!(">{name}</w:t>")))
+                .map(|p| p.split_once("</w:p>").map_or(p, |(p, _)| p).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let centre = r#"<w:jc w:val="center" />"#;
+        for name in ["新株の発行", "準備金繰入", "国庫納付金", "当期純利益"] {
+            let found = paragraphs(name);
+            assert!(!found.is_empty(), "{name}");
+            for p in found {
+                assert!(!p.contains(centre), "{name}: {p}");
+            }
+        }
+        assert!(paragraphs("（負債の部）").iter().all(|p| p.contains(centre)));
+    }
+
+    #[test]
     fn source_exponents_and_enclosed_text_remain_formatting_in_word() {
         let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-09.pdf");
         let source = kanpo_parser::media::analyze_pdf(pdf).unwrap();
