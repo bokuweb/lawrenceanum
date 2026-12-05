@@ -3890,4 +3890,28 @@ mod tests {
             ruled(&boxed, at(&boxed, start), start);
         }
     }
+
+    #[test]
+    fn a_digit_set_small_and_low_after_a_letter_is_a_word_subscript() {
+        // 掲載3 p1: the page prints 「プロスタグランジンI₂製剤」 and 「H₂遮断剤」 in
+        // both columns of the comparison, the digit at half size 0.38pt below
+        // the letter's baseline. The subscript run follows its letter and
+        // carries the letter's size, which Word scales for vertAlign itself.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-3.pdf"), &[]).unwrap());
+        let text = |r: &str| r.split_once("<w:t xml:space=\"preserve\">").and_then(|(_, t)| t.split_once("</w:t>")).map(|(t, _)| t.to_string());
+        let runs = doc.split("</w:r>").collect::<Vec<_>>();
+        let mut found = runs
+            .windows(3)
+            .filter(|w| w[1].contains("<w:vertAlign w:val=\"subscript\" />"))
+            .map(|w| {
+                assert!(w[1].contains("<w:sz w:val=\"16\" />"), "{}", w[1]);
+                let before = text(w[0]).unwrap();
+                let after = text(w[2]).unwrap();
+                format!("{}[{}]{}", before.chars().last().unwrap(), text(w[1]).unwrap(), after.chars().take(3).collect::<String>())
+            })
+            .collect::<Vec<_>>();
+        found.sort();
+        assert_eq!(found, ["H[２]遮断剤", "H[２]遮断剤", "I[２]製剤、", "I[２]製剤、"]);
+        assert!(!doc.contains("superscript"));
+    }
 }
