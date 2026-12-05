@@ -108,7 +108,7 @@ pub(crate) fn write_documents(
     }
     let styles = source_styles.bind(&documents);
     styles.set_insertions(painted);
-    let (streams, gaps) = crate::spacing::line_gaps(analysis);
+    let (streams, gaps) = crate::spacing::line_gaps(analysis, styles.paint(), styles.pages());
     styles.set_gaps(&streams, gaps);
     styles.set_indents(indents);
     let unruled = crate::comparison_rules::unruled(analysis, &documents, styles.paint());
@@ -228,10 +228,12 @@ pub(crate) fn write_documents(
                     // The page prints the captions above the table's first
                     // line: their blanks and centring. A caption row the
                     // writer repeats on its own keeps the plain form.
-                    let printed = styles
-                        .column(Field::After)
-                        .zip(styles.column(Field::Before))
-                        .and_then(|(a, b)| crate::captions::printed(analysis, a, b, [after, before]));
+                    let printed = crate::captions::printed(
+                        analysis,
+                        [styles.column(Field::After), styles.column(Field::Before)],
+                        styles.paint(),
+                        [after, before],
+                    );
                     let mut trs = vec![match &printed {
                         Some([a, b]) => {
                             let centred = |text: &str| {
@@ -1946,6 +1948,117 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_at_a_later_line_end_of_an_item_stays_before_the_next_line() {
+        // case-13 p26: item 一's second line 「…六月に満たない場合」 stops one
+        // em short of the column end, which most lines of the column reach
+        // (the first line's closing 「）」 hangs past it), and 「次に掲げる日
+        // のうちいずれか早い日」 goes on at the hanging indent.
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-13.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let (_, paragraphs) = rows_and_paragraphs(&doc);
+        let item = paragraphs
+            .iter()
+            .find(|p| p.starts_with("一　適用年度開始の日の前日を含む事業年度"))
+            .expect("item 一");
+        assert!(item.contains("六月に満たない場合　次に掲げる日のうちいずれか早い日"), "{item}");
+    }
+
+    #[test]
+    fn alignment_gaps_of_contents_and_unruled_lists_count_up_to_four_blanks() {
+        // case-10-listed-2: the unruled price list sets 規格単位 15 to 24 em
+        // after the drug name (four blanks at most, D3a) and the price three
+        // em or more after it, a half-width 「6」 included.
+        let rows = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-2.pdf"))
+            .into_iter()
+            .map(|p| p.1)
+            .collect::<Vec<_>>();
+        for row in [
+            "イムルリオ錠200㎎　　　　200㎎１錠　　　27,551.80",
+            "ヒアニュオ錠10㎎　　　　10㎎１錠　　　6,941.00",
+            "イムシブリー皮下注10㎎　　　　10㎎１mL１瓶　　　349,863",
+        ] {
+            assert!(rows.iter().any(|r| r == row), "{row}: {rows:?}");
+        }
+        // case-10-listed-1: a page number set ten or more em after its entry
+        // keeps four blanks; one set just past the entry's end keeps one.
+        let entries = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-1.pdf"))
+            .into_iter()
+            .map(|p| p.1)
+            .collect::<Vec<_>>();
+        assert!(entries.iter().any(|e| e == "会社決算公告　　　　六六"), "{entries:?}");
+        assert!(entries.iter().any(|e| e == "（同三七四）　　　　三"), "{entries:?}");
+        assert!(entries.iter().any(|e| e.ends_with("（厚生労働三七三）　一")), "{entries:?}");
+    }
+
+    #[test]
+    fn an_alignment_gap_is_written_only_where_the_page_is_empty_and_no_wider_than_it_measures() {
+        let texts = |pdf: &[u8]| placed(pdf).into_iter().map(|p| p.1).collect::<Vec<_>>();
+        // 20260722g001620066: a statement set in ruled cells and read as
+        // text. 「(うち当期純利益)」 and 「(2)」 stand six em apart with the
+        // column rule drawn between them: the text's one blank stays.
+        let ruled = texts(include_bytes!("../../kanpo-parser/tests/archive/pages/20260722g00162/20260722g001620066.pdf"));
+        assert!(ruled.iter().any(|t| t.contains("(うち当期純利益)　(2)")), "{ruled:?}");
+        // honshi1791 p4: 「(119)」 and 「(533)」 stand upright in a vertical
+        // line, one em above 「（略）」: one blank each, not the two the
+        // line's pitch counts from a Word set across it.
+        let upright = texts(include_bytes!("../../kanpo-parser/tests/corpus/2026-09-16-honshi1791-p4/page.pdf"));
+        for want in ["（１）〜(119)　（略）", "(121)〜(533)　（略）"] {
+            assert!(upright.iter().any(|t| t.contains(want)), "{want}: {upright:?}");
+        }
+        // 20260915h017900005: a line whose wide gap holds another Word keeps
+        // the blanks measured elsewhere on it (「最小　　二二」).
+        let held = texts(include_bytes!("../../kanpo-parser/tests/archive/pages/20260915h01790/20260915h017900005.pdf"));
+        assert!(held.iter().any(|t| t.contains("一一二八番一まで　最小　　二二　三五九九")), "{held:?}");
+    }
+
+    #[test]
+    fn an_alignment_gap_holding_a_rule_or_a_glyph_the_text_lost_keeps_its_blank() {
+        let texts = |pdf: &[u8]| placed(pdf).into_iter().map(|p| p.1).collect::<Vec<_>>();
+        let keeps = |pdf: &[u8], want: &[&str], not: &[&str]| {
+            let all = texts(pdf);
+            for w in want {
+                assert!(all.iter().any(|t| t.contains(w)), "{w}: {all:?}");
+            }
+            for n in not {
+                assert!(!all.iter().any(|t| t.contains(n)), "{n}: {all:?}");
+            }
+        };
+        // A page turned 270 degrees: the centre rule of a comparison table
+        // read as text stands between 「（略）」 and 「（略）」.
+        keeps(
+            include_bytes!("../../kanpo-parser/tests/archive/pages/20260904g00198/20260904g001980020.pdf"),
+            &["（略）　（略）"],
+            &["（略）　　（略）"],
+        );
+        // A small balance sheet: the cell rule is drawn against the end of
+        // 「固定資産」.
+        keeps(
+            include_bytes!("../../kanpo-parser/tests/data/ruled-cell-flow/20260716g001590046.pdf"),
+            &["固定資産　1固定負債"],
+            &[],
+        );
+        // A 「—」 the text lost stands between two amounts; a unit sign
+        // 「㎥」 after 「0.28」.
+        keeps(
+            include_bytes!("../../kanpo-parser/tests/data/native-amount-marks/20260731g001720301.pdf"),
+            &["7,894,751　9,533,850"],
+            &[],
+        );
+        keeps(
+            include_bytes!("../../kanpo-parser/tests/archive/pages/20260930g00215/20260930g002150471.pdf"),
+            &["0.28　平積容量"],
+            &[],
+        );
+        // A name's first letter is painted, not set: on a line whose blanks
+        // are kept through an alignment gap, the space around it is none.
+        keeps(
+            include_bytes!("../../kanpo-parser/tests/archive/pages/20260806g00177/20260806g001770011.pdf"),
+            &["力也　　　川竜次　　　　七、一一、"],
+            &[],
+        );
+    }
+
+    #[test]
     fn a_contents_entry_keeps_its_letters_together_where_the_heading_is_spaced() {
         // case-02 p1: the contents in both comparison cells end with 「附則」
         // set together; the 府令's own heading on p10 is 「附　則」.
@@ -2498,6 +2611,12 @@ mod tests {
         let (after, before) = caption(include_bytes!("../../kanpo-parser/tests/data/workbook/case-16.pdf"));
         assert_eq!((after.1.as_str(), before.1.as_str()), ("改　正　後", "改　正　前"));
         assert!(after.0.contains("<w:jc w:val=\"center\" />"));
+        // Case 10-listed-2: the 改正前 side holds only short lines and
+        // certifies no column; its caption is centred in the cell the page
+        // draws around it.
+        let (after, before) = caption(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-2.pdf"));
+        assert_eq!((after.1.as_str(), before.1.as_str()), ("改　　　　正　　　　後", "改　　　　正　　　　前"));
+        assert!(after.0.contains("<w:jc w:val=\"center\" />") && before.0.contains("<w:jc w:val=\"center\" />"));
     }
 
     #[test]

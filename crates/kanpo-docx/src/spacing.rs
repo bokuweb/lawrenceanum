@@ -309,6 +309,62 @@ mod tests {
         assert_eq!(one_glyph_gaps(&w, &[0, 1, 2]), None);
     }
     #[test]
+    fn a_wide_alignment_gap_and_a_narrow_digit_are_measured_along_the_line() {
+        // A contents entry and its page number twelve em down the column.
+        let w = column(&[("三七四）", 0., 32.), ("三", 128., 136.)]);
+        assert_eq!(measured(&w[0], &w[1]), None, "wider than measured takes");
+        assert_eq!(aligned(&w[0], &w[1]), Some(4));
+        assert_eq!(blank_width(&w, &[0, 1], &w[0], &w[1]), 4);
+        // A horizontal unit and a half-width digit three and a half em on.
+        let row = |spec: &[(&str, f32, f32)]| {
+            spec.iter()
+                .enumerate()
+                .map(|(id, &(text, a, b))| Word {
+                    id,
+                    x0: a,
+                    y0: 0.,
+                    x1: b,
+                    y1: 8.2,
+                    source_box: [a, 0., b, 8.2],
+                    raw: text.into(),
+                    text: text.into(),
+                    status: WordStatus::Used,
+                })
+                .collect::<Vec<_>>()
+        };
+        let w = row(&[("10㎎１錠", 0., 32.), ("6", 60., 64.)]);
+        assert_eq!(measured(&w[0], &w[1]), None, "the digit shows no axis");
+        assert_eq!(aligned(&w[0], &w[1]), Some(3));
+        // Two square letters show no line; Words on no common line are apart.
+        let w = column(&[("合", 0., 8.), ("計", 40., 48.)]);
+        assert_eq!(aligned(&w[0], &w[1]), None);
+        let mut w = row(&[("10㎎１錠", 0., 32.), ("6", 60., 64.)]);
+        w[1].source_box = [60., 20., 64., 28.2];
+        assert_eq!(aligned(&w[0], &w[1]), None);
+    }
+    #[test]
+    fn paint_or_a_glyph_between_two_words_fills_their_gap() {
+        // 「資本剰余金」 and 「600」 on one vertical line, 40 pt apart.
+        let (fa, fb) = ([0., 0., 8., 40.], [0., 80., 8., 104.]);
+        let paint = |m: &[[f64; 4]]| filled(m, &[], fa, fb);
+        // A cell rule across the line, also when drawn in two pieces that
+        // meet inside the line, or drawn against the first Word's end.
+        assert!(paint(&[[-20., 59.8, 28., 60.2]]));
+        assert!(paint(&[[-20., 59.8, 4., 60.2], [4., 59.8, 28., 60.2]]));
+        assert!(paint(&[[-20., 40.2, 28., 40.8]]));
+        // A dash drawn inside the gap.
+        assert!(paint(&[[3., 50., 5., 70.]]));
+        // A line beside the text (an underline, a cell edge), the page's
+        // ground under both Words and a rule past the second Word do not.
+        assert!(!paint(&[[7.5, 0., 8.5, 104.]]));
+        assert!(!paint(&[[-300., -100., 300., 900.]]));
+        assert!(!paint(&[[-20., 119.8, 28., 120.2]]));
+        // A glyph the text lost stands in the gap; the Words' own glyphs and
+        // the next line's do not.
+        assert!(filled(&[], &[[0., 56., 8., 64.]], fa, fb));
+        assert!(!filled(&[], &[[0., 32., 8., 40.], [0., 80., 8., 88.], [10., 56., 18., 64.]], fa, fb));
+    }
+    #[test]
     fn a_blank_counts_whole_characters_of_the_line_pitch() {
         // 「総務大臣　林　　芳正」 in an 8 pt column: two em between the names.
         let w = column(&[("総務大臣", 0., 32.), ("林", 40., 48.), ("芳正", 64., 80.)]);
@@ -496,6 +552,70 @@ fn line_gap(a: &Word, b: &Word) -> Option<usize> {
     Some(if gap < em * 0.5 { 0 } else { (gap / em).round().clamp(1., 4.) as usize })
 }
 
+/// The blank between two Words of one parser line that `measured` leaves
+/// open: wider than its 4.5 em (the alignment gap before a contents page
+/// number or between the fields of an unruled list, four characters at most
+/// by D3a), or beside a half-width digit too narrow to show the line's axis
+/// (「6」 of 「6,941.00」). The line, not the shapes, gives the axis: the two
+/// Words share a centre across exactly one axis, follow each other along it,
+/// and neither is set across it (a Word along the axis is at least four
+/// tenths of its type size long). The gap counts in their common type size.
+/// Two square Words show no line (letters spread one per Word); they are
+/// left to `one_glyph_gaps`.
+fn aligned(a: &Word, b: &Word) -> Option<usize> {
+    if square(a) && square(b) {
+        return None;
+    }
+    let (fa, fb) = (glyph_frame(a), glyph_frame(b));
+    if !fa.iter().chain(&fb).all(|v| v.is_finite()) || (0..2).any(|i| fa[i + 2] <= fa[i] || fb[i + 2] <= fb[i]) {
+        return None;
+    }
+    let size = |f: &[f32; 4], i: usize| f[i + 2] - f[i];
+    let centre = |f: &[f32; 4], i: usize| (f[i] + f[i + 2]) / 2.;
+    let on_line = |axis: usize| {
+        let cross = 1 - axis;
+        let em = size(&fa, cross).min(size(&fb, cross));
+        (centre(&fa, cross) - centre(&fb, cross)).abs() <= 0.3 * em
+            && size(&fa, axis) >= 0.4 * size(&fa, cross)
+            && size(&fb, axis) >= 0.4 * size(&fb, cross)
+    };
+    let axis = match (on_line(0), on_line(1)) {
+        (true, false) => 0,
+        (false, true) => 1,
+        _ => return None,
+    };
+    let em = size(&fa, 1 - axis).min(size(&fb, 1 - axis));
+    let gap = fb[axis] - fa[axis + 2];
+    (em > 0. && gap >= 0.).then(|| if gap < em * 0.5 { 0 } else { (gap / em).round().clamp(1., 4.) as usize })
+}
+
+/// Whether the page holds anything in the space between two Words that
+/// follow each other on a line, given the boxes `fa` and `fb` of the Words'
+/// own glyphs in the frame of the page's paint and glyphs
+/// (`kanpo_pdf::bbox::display_boxes`; the display box of a Word can stand a
+/// glyph off them). Paint counts anywhere between the two boxes (a cell rule
+/// drawn against a Word's end, a dash drawn inside a form's blank), a source
+/// glyph a quarter em inside them (a glyph the parser dropped or could not
+/// read: a set 「—」, a unit sign, a brace). Paint is sought in the middle
+/// half of the line and a glyph where its box covers the line's centre, so
+/// a line along the text (an underline or a cell edge beside it, drawn or
+/// set with rule glyphs one line off) and the next line's glyphs do not
+/// count. A fill laid under both Words (the page's ground, a shaded cell)
+/// is not in between.
+fn filled(paint: &[[f64; 4]], glyphs: &[[f64; 4]], fa: [f64; 4], fb: [f64; 4]) -> bool {
+    let axis = if fb[1] >= fa[3] { 1 } else { 0 };
+    let cross = 1 - axis;
+    let inset = (0..2).flat_map(|i| [fa[i + 2] - fa[i], fb[i + 2] - fb[i]]).fold(f64::INFINITY, f64::min) / 4.;
+    let (start, end) = (fa[axis + 2], fb[axis]);
+    let (lo, hi) = (fa[cross].max(fb[cross]), fa[cross + 2].min(fb[cross + 2]));
+    let (lo, hi) = (lo + (hi - lo) / 4., hi - (hi - lo) / 4.);
+    let centre = (lo + hi) / 2.;
+    let between = |m: &[f64; 4], inset: f64| m[axis] < end - inset && m[axis + 2] > start + inset;
+    let under = |m: &[f64; 4], f: &[f64; 4]| m[0] <= f[0] && m[1] <= f[1] && m[2] >= f[2] && m[3] >= f[3];
+    paint.iter().any(|m| between(m, 0.) && m[cross] < hi && m[cross + 2] > lo && !(under(m, &fa) && under(m, &fb)))
+        || glyphs.iter().any(|m| between(m, inset) && m[cross] < centre && m[cross + 2] > centre)
+}
+
 /// A one-cell Word (「（２）」 set as one glyph): its shape shows no writing
 /// axis, so a pair of them is measured along the line the parser built.
 fn square(w: &Word) -> bool {
@@ -560,12 +680,38 @@ pub(crate) struct LineGap {
 /// Words must be consecutive in their line and in the field stream, and their
 /// rectangles must share a writing axis (`measured`). The returned streams are
 /// the complete fields those positions index.
-pub(crate) fn line_gaps(analysis: &Analysis) -> ([String; 3], Vec<LineGap>) {
+pub(crate) fn line_gaps(
+    analysis: &Analysis,
+    paint: &[Option<Vec<[f64; 4]>>],
+    sources: &[kanpo_pdf::Page],
+) -> ([String; 3], Vec<LineGap>) {
     let (streams, offsets) = kanpo_parser::media::ruby::offsets(analysis);
     let mut out = Vec::new();
     for (pi, page) in analysis.pages.iter().enumerate() {
+        // What the page paints, every glyph it sets that is not a space, and
+        // the box of each Word's own glyphs among them. An alignment gap is
+        // written only where all are known and nothing is in it.
+        let ink = paint.get(pi).and_then(|p| p.as_deref()).zip(sources.get(pi)).map(|(paint, source)| {
+            let set = |g: &&kanpo_pdf::Glyph| !g.invisible && !(!g.text.is_empty() && g.text.chars().all(char::is_whitespace));
+            let glyphs = source.glyphs.iter().filter(set).map(|g| g.bbox).collect::<Vec<_>>();
+            let boxes = page.words.iter().map(|w| w.source_box.map(f64::from)).collect::<Vec<_>>();
+            (paint, glyphs, kanpo_pdf::bbox::display_boxes(source, &boxes))
+        });
+        let empty = |a: &Word, b: &Word| {
+            ink.as_ref().is_some_and(|(paint, glyphs, boxes)| {
+                let own = |w: &Word| boxes.get(w.id).copied().flatten();
+                own(a).zip(own(b)).is_some_and(|(fa, fb)| !filled(paint, glyphs, fa, fb))
+            })
+        };
         let mut runs = |ids: &[usize]| {
+            // Each blank found, and whether its space is known to be empty.
             let mut found = Vec::new();
+            // Whether the line's blanks are kept only because an alignment
+            // gap is now known (a blank of unknown width used to drop them
+            // all): its other blanks are then held to the same emptiness
+            // (a name's 外字, painted or set but lost to the text, stands
+            // between its neighbours).
+            let mut rescued = false;
             let spread = one_glyph_gaps(&page.words, ids);
             for (k, pair) in ids.windows(2).enumerate() {
                 let (Some(a), Some(b)) = (page.words.get(pair[0]), page.words.get(pair[1])) else {
@@ -596,13 +742,25 @@ pub(crate) fn line_gaps(analysis: &Analysis) -> ([String; 3], Vec<LineGap>) {
                 // spread across its cell) are not a label and its text.
                 // A line set one glyph per Word on whole glyph steps is
                 // measured by its glyphs (`one_glyph_gaps`).
+                let width = |n: usize| if n == 0 { 0 } else { blank_width(&page.words, ids, a, b) };
                 let spaces = match &spread {
                     Some(gaps) => Some(gaps[k]),
                     None => measured(a, b)
                         .or_else(|| {
                             (k == 0 && ids.len() > 2 && square(a) && square(b)).then(|| line_gap(a, b)).flatten()
                         })
-                        .map(|n| if n == 0 { 0 } else { blank_width(&page.words, ids, a, b) }),
+                        .map(width)
+                        // An alignment gap `measured` leaves open, empty on
+                        // the page: no Word, paint or source glyph in it
+                        // (unknown ink leaves it open too). Its Words may be set
+                        // across the line (「(855)」 upright in a vertical
+                        // line), which the line's pitch does not measure,
+                        // so the gap is no wider than either count.
+                        .or_else(|| {
+                            let n = aligned(a, b).filter(|_| !occupied(&page.words, a, b) && empty(a, b))?;
+                            rescued |= line_gap(a, b).is_some_and(|n| n > 0);
+                            Some(n.min(width(n)))
+                        }),
                 };
                 match spaces {
                     Some(0) => {}
@@ -610,7 +768,7 @@ pub(crate) fn line_gaps(analysis: &Analysis) -> ([String; 3], Vec<LineGap>) {
                     // it (an inline framed pair, a sideways run) is content
                     // the stream carries elsewhere, not a printed space.
                     Some(spaces) if !occupied(&page.words, a, b) => {
-                        found.push(LineGap { field, position: next, spaces, before, after })
+                        found.push((LineGap { field, position: next, spaces, before, after }, empty(a, b)))
                     }
                     Some(_) => return,
                     // Letters spread one per Word (「（資　産　の　部）」): a
@@ -620,7 +778,7 @@ pub(crate) fn line_gaps(analysis: &Analysis) -> ([String; 3], Vec<LineGap>) {
                     None => {}
                 }
             }
-            out.extend(found);
+            out.extend(found.into_iter().filter(|&(_, empty)| empty || !rescued).map(|(gap, _)| gap));
         };
         for line in page.regions.iter().flat_map(|r| &r.lines) {
             match &line.table {
@@ -671,11 +829,13 @@ fn line_extent(words: &[Word], ids: &[usize]) -> Option<(usize, f32, f32, f32)> 
 
 /// A blank set at the end of an original line, before the sentence goes on
 /// at the head of the next line (「三　…一般課程　」 then 「次に掲げる事項」):
-/// the line is the first line of a labelled item (its first Word is set
+/// the line belongs to a labelled item (its first line's first Word is set
 /// apart by a measured blank), it stops exactly one em short of the column
 /// end, which two other nearby lines of its region reach, and the next line
 /// follows it in the field stream at the hanging indent, one em in from the
-/// label, and does not end level with it. One empty em is what a blank
+/// label, and does not end level with it. The line is the item's first line,
+/// or a later one (「…六月に満たない場合　」 then 「次に掲げる日…」) when it
+/// and every line back to the first stand at that hanging indent. One empty em is what a blank
 /// leaves; a line wrapped inside a sentence runs to the column end
 /// (punctuation hangs past it). Lines of a block set to a narrower measure
 /// (an address over a company name, signers set toward the foot) or the next
@@ -708,18 +868,37 @@ fn line_end_blanks(
         if axis != 1
             || next_axis != 1
             || em.max(next_em) > 1.2 * em.min(next_em)
-            || ((next_start - start) / em - 1.).abs() > 0.25
             || (next_end - end).abs() <= 0.25 * em
         {
             continue;
         }
-        let mut heads = lines[k].words.iter().filter_map(|&id| used(id));
-        let labelled = heads.next().zip(heads.next()).is_some_and(|(label, text)| {
-            measured(label, text)
-                .or_else(|| (square(label) && square(text)).then(|| line_gap(label, text)).flatten())
-                .is_some_and(|n| n > 0)
-        });
-        if !labelled {
+        let labelled = |j: usize| {
+            let mut heads = lines[j].words.iter().filter_map(|&id| used(id));
+            heads.next().zip(heads.next()).is_some_and(|(label, text)| {
+                measured(label, text)
+                    .or_else(|| (square(label) && square(text)).then(|| line_gap(label, text)).flatten())
+                    .is_some_and(|n| n > 0)
+            })
+        };
+        let level = |a: f32, b: f32, steps: f32| ((b - a) / em - steps).abs() <= 0.25;
+        // The first line of the item, with the next line at the hanging
+        // indent; or a later line at that indent, the next line going on at
+        // the same indent, every line back to the item's labelled first line
+        // (one em out) at it too.
+        let item = if level(start, next_start, 1.) {
+            labelled(k)
+        } else if level(start, next_start, 0.) {
+            let mut j = k;
+            while j > 0 && extents[j - 1].is_some_and(|(a, s, _, e)| a == axis && e.max(em) <= 1.2 * e.min(em) && level(start, s, 0.)) {
+                j -= 1;
+            }
+            j > 0
+                && extents[j - 1].is_some_and(|(a, s, _, e)| a == axis && e.max(em) <= 1.2 * e.min(em) && level(s, start, 1.))
+                && labelled(j - 1)
+        } else {
+            false
+        };
+        if !item {
             continue;
         }
         let near = (k.saturating_sub(6)..(k + 7).min(lines.len()))
@@ -728,10 +907,13 @@ fn line_end_blanks(
             .filter(|&(a, _, _, e)| a == axis && e.max(em) <= 1.2 * e.min(em))
             .map(|(_, _, e, _)| e)
             .collect::<Vec<_>>();
-        let Some(column) = near.iter().copied().reduce(f32::max) else {
+        // The column end: where most nearby lines end (a line whose closing
+        // punctuation hangs past the end reaches further alone).
+        let reach = |c: f32| near.iter().filter(|&&e| (c - e).abs() <= 0.25 * em).count();
+        let Some(column) = near.iter().copied().max_by(|a, b| reach(*a).cmp(&reach(*b)).then(a.total_cmp(b))) else {
             continue;
         };
-        if near.iter().filter(|&&e| column - e <= 0.25 * em).count() < 2 {
+        if reach(column) < 2 || near.iter().any(|&e| e > column + 1.5 * em) {
             continue;
         }
         let room = (column - end) / em;

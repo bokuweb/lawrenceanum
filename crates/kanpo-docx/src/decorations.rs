@@ -31,6 +31,9 @@ pub(crate) struct SourceStyles {
     borders: std::rc::Rc<crate::borders::Borders>,
     /// Per page, the horizontal rules the page draws (display coordinates).
     rules: Vec<Vec<kanpo_pdf::rules::HRule>>,
+    /// The source pages as the PDF sets them: every glyph, whether or not
+    /// the text kept it.
+    pages: std::rc::Rc<Vec<kanpo_pdf::Page>>,
 }
 struct SourceField {
     expected: String,
@@ -49,6 +52,7 @@ pub(crate) struct Styles {
     fields: [Option<RefCell<FieldStyle>>; 3],
     annotations: crate::annotations::Writer,
     borders: std::rc::Rc<crate::borders::Borders>,
+    pages: std::rc::Rc<Vec<kanpo_pdf::Page>>,
     /// Unverified readings of painted characters, keyed by (field, scalar
     /// position of the source character they precede).
     insertions: RefCell<std::collections::BTreeMap<(usize, usize), String>>,
@@ -96,9 +100,9 @@ impl SourceStyles {
             .max_by_key(|&(size, count)| (count, size))
             .map_or(0, |(size, _)| size);
         out.borders = std::rc::Rc::new(crate::borders::Borders::from_media(pdf, source)?);
-        out.rules = kanpo_pdf::extract_pages(pdf)
-            .map(|pages| pages.iter().map(|p| kanpo_pdf::page_rules(p).horizontal).collect())
-            .unwrap_or_default();
+        let pages = kanpo_pdf::extract_pages(pdf).unwrap_or_default();
+        out.rules = pages.iter().map(|p| kanpo_pdf::page_rules(p).horizontal).collect();
+        out.pages = std::rc::Rc::new(pages);
         for field in FIELDS {
             if !source.underlines.applied_fields.contains(&field) {
                 continue;
@@ -182,6 +186,7 @@ impl SourceStyles {
             comments: std::cell::Cell::new(0),
             framed: std::cell::Cell::new(false),
             borders: self.borders.clone(),
+            pages: self.pages.clone(),
             annotations: self.annotations.writer(),
             fields: std::array::from_fn(|i| {
                 let actual = documents
@@ -214,6 +219,10 @@ impl Styles {
         } else {
             self.base_font as usize
         }
+    }
+    /// The source pages as the PDF sets them, indexed by page.
+    pub fn pages(&self) -> &[kanpo_pdf::Page] {
+        &self.pages
     }
     /// What each source page paints, indexed by page.
     pub fn paint(&self) -> &[Option<Vec<[f64; 4]>>] {
@@ -415,21 +424,27 @@ impl Styles {
         if gaps.range((index(field), start)..(index(field), usize::MAX)).next().is_none() {
             return line;
         }
-        // The line's own chunks are kept as they are; a blank goes into the
-        // chunk of the character it precedes, or alone between two chunks of
-        // different styles (underlined only when both neighbors are).
+        // The line's own chunks are kept as they are; a blank widens the
+        // whitespace already written before its character, in that
+        // whitespace's style (a space the text keeps between two underlined
+        // fields is not underlined); with none, it goes into the chunk of the
+        // character it precedes, or alone between two chunks of different
+        // styles (underlined only when both neighbors are).
         let mut out: Vec<(String, bool)> = Vec::new();
         let mut position = start;
         // The previous non-whitespace character and its style, and the
         // whitespace written since it: `Some(n)` for n full-width spaces,
-        // `None` once any other whitespace appears.
+        // `None` once any other whitespace appears, with the style of the
+        // last of it.
         let mut previous: Option<(char, bool)> = None;
         let mut written = Some(0usize);
+        let mut space_style = None;
         for (text, style) in line {
             let mut own = String::new();
             for c in text.chars() {
                 if c.is_whitespace() {
                     written = written.filter(|_| c == '\u{3000}').map(|n| n + 1);
+                    space_style = Some(style);
                 } else {
                     if let (Some(gap), Some((before, before_style)), Some(written)) =
                         (gaps.get(&(index(field), position)), previous, written)
@@ -442,16 +457,21 @@ impl Styles {
                             && expected.get(position) == Some(&gap.after)
                         {
                             let blank = "\u{3000}".repeat(gap.spaces - written);
-                            if !own.is_empty() || before_style == style {
+                            let target = space_style.unwrap_or(before_style && style);
+                            if target == style {
                                 own.push_str(&blank);
                             } else {
-                                out.push((blank, before_style && style));
+                                if !own.is_empty() {
+                                    out.push((std::mem::take(&mut own), style));
+                                }
+                                out.push((blank, target));
                             }
                         }
                     }
                     position += 1;
                     previous = Some((c, style));
                     written = Some(0);
+                    space_style = None;
                 }
                 own.push(c);
             }
@@ -668,6 +688,26 @@ mod tests {
                 }],
             }],
         }
+    }
+    #[test]
+    fn a_widened_blank_keeps_the_style_of_the_space_it_widens() {
+        // Two underlined fields of an unruled list with the plain space the
+        // text keeps between them, set four em apart: the added blanks stay
+        // plain like that space, not underlined with the next field.
+        let mut source = SourceStyles::default();
+        source.fields[0] = Some(SourceField { expected: "甲乙".into(), double: vec![false, false] });
+        let styles = source.bind(&[document("甲乙")]);
+        let gap = crate::spacing::LineGap { field: Field::Paragraph, position: 1, spaces: 4, before: '甲', after: '乙' };
+        styles.set_gaps(&["甲乙".into(), String::new(), String::new()], vec![gap]);
+        assert_eq!(
+            styles.place_gaps(Field::Paragraph, vec![("甲".into(), true), ("　".into(), false), ("乙".into(), true)]),
+            vec![("甲".into(), true), ("　".into(), false), ("　　　".into(), false), ("乙".into(), true)]
+        );
+        // With no space written, the blank joins a chunk of its own style.
+        assert_eq!(
+            styles.place_gaps(Field::Paragraph, vec![("甲".into(), true), ("乙".into(), true)]),
+            vec![("甲".into(), true), ("　　　　乙".into(), true)]
+        );
     }
     #[test]
     fn scalar_offsets_survive_run_boundaries_and_non_source_spaces() {
