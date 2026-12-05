@@ -97,13 +97,34 @@ impl From<&model::Document> for Document {
     }
 }
 
-impl Document {
-    /// Insert a figure at a certified non-whitespace field offset. Figure
-    /// insertion does not change the source text stream or its character count.
-    pub fn insert_image(&mut self, field: super::Field, offset: usize, asset: usize) -> bool {
-        insert_stream(self,field,offset,asset)
+/// The one document holding `offset` of the complete field stream (all
+/// documents in order), with the offset inside it. An offset on the seam of
+/// two documents belongs to both and has no owner.
+pub(super) fn stream_owner(documents: &[Document], field: super::Field, offset: usize) -> Option<(usize, usize)> {
+    let mut start = 0;
+    let mut owners = Vec::new();
+    for (i, document) in documents.iter().enumerate() {
+        let end = start + document.field_text(field).chars().count();
+        if start <= offset && offset <= end {
+            owners.push((i, offset - start));
+        }
+        start = end;
     }
+    match owners[..] {
+        [owner] => Some(owner),
+        _ => None,
+    }
+}
 
+/// Insert a figure at a certified non-whitespace offset of the complete
+/// field stream. Figure insertion does not change the source text stream or
+/// its character count.
+pub fn insert_image(documents: &mut [Document], field: super::Field, offset: usize, asset: usize) -> bool {
+    stream_owner(documents, field, offset)
+        .is_some_and(|(i, offset)| insert_stream(&mut documents[i], field, offset, asset))
+}
+
+impl Document {
     /// Insert a figure in one uniquely matching complete source table cell.
     pub fn insert_image_in_table(&mut self,field:super::Field,target:&model::NestedTable,row:usize,col:usize,asset:usize)->bool {
         insert_cell(self,field,target,row,col,asset)
