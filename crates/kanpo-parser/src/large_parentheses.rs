@@ -82,6 +82,7 @@ pub(crate) fn restore_large_parentheses(units: &mut [Unit], words: &mut [Word]) 
                 for line in p.iter_mut() {
                     restore_stacked_parentheses(line, words);
                 }
+                restore_two_line_brackets(p, words);
                 lines(p, words);
             }
             Unit::Shinkyu {
@@ -90,40 +91,81 @@ pub(crate) fn restore_large_parentheses(units: &mut [Unit], words: &mut [Word]) 
                 before,
                 outside,
             ..} => {
+                restore_two_line_brackets(preamble, words);
                 lines(preamble, words);
                 for p in after.iter_mut().chain(before).chain(outside) {
+                    restore_two_line_brackets(p, words);
                     lines(p, words);
                 }
             }
         }
     }
 }
+/// The private glyphs that draw a tall bracket, as [open top, open bottom,
+/// close top, close bottom]. The second set is drawn rotated, bottom half
+/// first: on every corpus page that prints it, U+EAE9/U+EAEA stand left of
+/// the rows and U+EAEB/U+EAEC right of them, with U+EAEA/U+EAEC the upper
+/// halves.
+const TALL_BRACKETS: [[char; 4]; 2] = [
+    ['\u{EAED}', '\u{EAEE}', '\u{EAEF}', '\u{EAF0}'],
+    ['\u{EAEA}', '\u{EAE9}', '\u{EAEC}', '\u{EAEB}'],
+];
+fn halves(w: &Word) -> usize {
+    w.raw.chars().filter(|c| ('\u{EAE9}'..='\u{EAF0}').contains(c)).count()
+}
 /// A tall bracket around two short rows stacked inside one body line
 /// (「第　期（年　月　日から／年　月　日まで）損益計算書」): the line reads the
-/// top row, then the bottom row. The closing halves end the last Word of each
-/// row; the opening halves start the first Word of each row or stand alone,
-/// unread, left of it. Enclose the two rows only when the four halves make
-/// one rectangle, the rows stack one em apart, the line reads every Word of
-/// each row in order, and the line's text spells its Words.
+/// top row, then the bottom row. Each side of the bracket is drawn either
+/// row by row (the closing halves end the last Word of each row; the opening
+/// halves start the first Word of each row or stand alone, unread, left of
+/// it) or as one unread Word of its own holding both halves of that side,
+/// two rows tall. Enclose the two rows only when the four halves make one
+/// rectangle, the rows stack one em apart, the line reads every Word of each
+/// row in order, and the line's text spells its Words.
 ///
 /// The brackets are given to the Words whose glyphs draw them, so the line
 /// stays spelled by its Words: 「（」 to the top opening half (read into the
-/// line before the top row when it stands alone), 「）」 to the Word that ends
-/// the bottom row. The bottom opening half stays unread.
+/// line before the top row when it stands alone, or to the Word holding both
+/// opening halves), 「）」 to the Word that ends the bottom row (or to the
+/// Word holding both closing halves, read into the line after the bottom
+/// row). The bottom opening half alone stays unread.
 fn restore_stacked_parentheses(line: &mut Line, words: &mut [Word]) {
+    for set in TALL_BRACKETS {
+        restore_stacked_set(set, line, words);
+    }
+}
+fn restore_stacked_set([open_top, open_bottom, close_top, close_bottom]: [char; 4], line: &mut Line, words: &mut [Word]) {
     fn compact(s: &str) -> impl Iterator<Item = char> + '_ {
         s.chars().filter(|c| !c.is_whitespace())
-    }
-    fn halves(w: &Word) -> usize {
-        w.raw.chars().filter(|c| ('\u{EAED}'..='\u{EAF0}').contains(c)).count()
     }
     fn band(w: &Word, row: &Word, em: f32) -> bool {
         (w.y0 - row.y0).abs() <= em * 0.05 && (w.y1 - row.y1).abs() <= em * 0.05
     }
-    /// Where a row's opening half is: in its first Word, or a Word of its own.
+    fn unread(w: &Word) -> bool {
+        w.text.is_empty() && w.status == crate::trace::WordStatus::Empty
+    }
+    /// An unread Word drawing exactly the two halves `a` and `b` of one side.
+    fn pair(w: &Word, a: char, b: char) -> bool {
+        let mut raw = w.raw.chars();
+        unread(w) && matches!((raw.next(), raw.next(), raw.next()), (Some(x), Some(y), None) if (x, y) == (a, b) || (x, y) == (b, a))
+    }
+    /// Whether `row` sits in the upper (`upper`) or lower half of a two-row
+    /// Word `side`, by its vertical centre.
+    fn half_of(side: &Word, row: &Word, upper: bool) -> bool {
+        let mid = (side.y0 + side.y1) / 2.;
+        let centre = (row.y0 + row.y1) / 2.;
+        if upper {
+            (side.y0..mid).contains(&centre)
+        } else {
+            (mid..side.y1).contains(&centre)
+        }
+    }
+    /// Where a side's halves are: the opening half in a row's first Word or a
+    /// Word of its own beside it, or both halves of the side in one Word.
     enum Opening {
         Inside(usize),
         Alone(usize),
+        Pair(usize),
     }
     if line.table.is_some() {
         return;
@@ -143,8 +185,32 @@ fn restore_stacked_parentheses(line: &mut Line, words: &mut [Word]) {
         let found: Vec<_> = (0..source.len()).filter(|&i| source[i].raw.ends_with(ch) && halves(source[i]) == 1).collect();
         (found.len() == 1).then(|| found[0])
     };
-    let (Some(t), Some(b)) = (closing('\u{EAEF}'), closing('\u{EAF0}')) else {
-        return;
+    // The rows end where the closing side starts: in the Words ending each
+    // row, or at one Word holding both closing halves just right of them.
+    let (t, b, close_pair) = match (closing(close_top), closing(close_bottom)) {
+        (Some(t), Some(b)) => (t, b, None),
+        (None, None) => {
+            let ends = |side: &Word, upper: bool| {
+                let em = (side.y1 - side.y0) / 2.;
+                let found: Vec<_> = (0..source.len())
+                    .filter(|&i| {
+                        let w = source[i];
+                        half_of(side, w, upper) && w.x1 <= side.x0 + em * 0.05 && w.x1 >= side.x0 - em * 0.5
+                    })
+                    .collect();
+                (found.len() == 1).then(|| found[0])
+            };
+            let found: Vec<_> = words
+                .iter()
+                .filter(|w| pair(w, close_top, close_bottom))
+                .filter_map(|w| Some((ends(w, true)?, ends(w, false)?, w.id)))
+                .collect();
+            let [(t, b, id)] = found[..] else {
+                return;
+            };
+            (t, b, Some(id))
+        }
+        _ => return,
     };
     let (top, bottom) = (source[t], source[b]);
     let em = top.y1 - top.y0;
@@ -158,6 +224,14 @@ fn restore_stacked_parentheses(line: &mut Line, words: &mut [Word]) {
     {
         return;
     }
+    // A closing Word of its own spans exactly the two rows and is followed by
+    // nothing the line reads before it.
+    if let Some(id) = close_pair {
+        let side = &words[id];
+        if ((side.y1 - side.y0) - 2. * em).abs() > em * 0.1 || source.get(b + 1).is_some_and(|w| w.x0 < side.x0) {
+            return;
+        }
+    }
     let s = (0..=t).rev().take_while(|&i| band(source[i], top, em)).last().unwrap_or(t);
     let rows = [&source[s..=t], &source[t + 1..=b]];
     if rows.iter().any(|row| row.windows(2).any(|p| p[1].x0 < p[0].x1 - em * 0.05)) {
@@ -167,30 +241,49 @@ fn restore_stacked_parentheses(line: &mut Line, words: &mut [Word]) {
     // unread glyph on the row's band between the Word before the rows and
     // the row's first Word.
     let before = s.checked_sub(1).map(|i| source[i].x1);
-    let opening = |row: &[&Word], ch: char| -> Option<(Opening, f32)> {
-        let first = row[0];
-        if first.raw.starts_with(ch) {
-            return (halves(first) == 1).then_some((Opening::Inside(first.id), first.x0));
-        }
+    let beside = |w: &Word, first: &Word, reach: f32| w.x1 <= first.x0 + reach && before.is_none_or(|x| w.x0 >= x - em * 0.05);
+    let open = if let Some(close) = close_pair {
+        // Both sides drawn whole: one opening Word left of both rows, on the
+        // closing Word's band.
+        let close = &words[close];
         let found: Vec<_> = words
             .iter()
             .filter(|w| {
-                w.raw.chars().eq([ch])
-                    && w.text.is_empty()
-                    && w.status == crate::trace::WordStatus::Empty
-                    && band(w, first, em)
-                    && w.x1 <= first.x0 + em * 0.05
-                    && before.is_none_or(|x| w.x0 >= x - em * 0.05)
+                pair(w, open_top, open_bottom)
+                    && (w.y0 - close.y0).abs() <= em * 0.05
+                    && (w.y1 - close.y1).abs() <= em * 0.05
+                    && half_of(w, rows[0][0], true)
+                    && half_of(w, rows[1][0], false)
+                    // Drawn rotated, its box is an eighth of an em wider
+                    // than its advance and may reach that far into the rows.
+                    && beside(w, rows[0][0], em * 0.2)
+                    && beside(w, rows[1][0], em * 0.2)
             })
             .collect();
-        (found.len() == 1).then(|| (Opening::Alone(found[0].id), found[0].x0))
+        let [w] = found[..] else {
+            return;
+        };
+        Opening::Pair(w.id)
+    } else {
+        let opening = |row: &[&Word], ch: char| -> Option<(Opening, f32)> {
+            let first = row[0];
+            if first.raw.starts_with(ch) {
+                return (halves(first) == 1).then_some((Opening::Inside(first.id), first.x0));
+            }
+            let found: Vec<_> = words
+                .iter()
+                .filter(|w| w.raw.chars().eq([ch]) && unread(w) && band(w, first, em) && beside(w, first, em * 0.05))
+                .collect();
+            (found.len() == 1).then(|| (Opening::Alone(found[0].id), found[0].x0))
+        };
+        let (Some((open, left_top)), Some((_, left_bottom))) = (opening(rows[0], open_top), opening(rows[1], open_bottom)) else {
+            return;
+        };
+        if (left_top - left_bottom).abs() > em * 0.05 {
+            return;
+        }
+        open
     };
-    let (Some((open, left_top)), Some((_, left_bottom))) = (opening(rows[0], '\u{EAED}'), opening(rows[1], '\u{EAEE}')) else {
-        return;
-    };
-    if (left_top - left_bottom).abs() > em * 0.05 {
-        return;
-    }
     // Byte offsets in the line's text of its nth non-blank character.
     let nth = |n: usize| line.text.char_indices().filter(|(_, c)| !c.is_whitespace()).nth(n);
     let count = |ws: &[&Word]| ws.iter().map(|w| compact(&w.text).count()).sum::<usize>();
@@ -204,14 +297,146 @@ fn restore_stacked_parentheses(line: &mut Line, words: &mut [Word]) {
     let end = bottom.id;
     line.text.insert(last + ch.len_utf8(), '）');
     line.text.insert(first, '（');
-    words[end].text.push('）');
+    match close_pair {
+        Some(id) => {
+            words[id].text = "）".into();
+            words[id].status = crate::trace::WordStatus::Used;
+            line.words.insert(b + 1, id);
+        }
+        None => words[end].text.push('）'),
+    }
     match open {
         Opening::Inside(id) => words[id].text.insert(0, '（'),
-        Opening::Alone(id) => {
+        Opening::Alone(id) | Opening::Pair(id) => {
             words[id].text = "（".into();
             words[id].status = crate::trace::WordStatus::Used;
             line.words.insert(s, id);
         }
+    }
+}
+/// Tall brackets drawn as a column of unread private glyphs, as (opening,
+/// closing) pieces from top to bottom: two halves, or two ends joined by a
+/// straight piece (20260930g002150030). The same ends joined by other middle
+/// pieces (U+EB2E, U+EB33) draw braces, so a stack is read only with exactly
+/// these pieces.
+const BRACKET_STACKS: [(&[char], &[char]); 2] = [
+    (&['\u{EAED}', '\u{EAEE}'], &['\u{EAEF}', '\u{EAF0}']),
+    (&['\u{E7A4}', '\u{EB31}', '\u{E7A5}'], &['\u{E7A6}', '\u{EB36}', '\u{E7A7}']),
+];
+/// Two consecutive lines that are the two rows a tall bracket encloses
+/// (「（年　月　日から／年　月　日まで）」 set as its own two lines): each line
+/// reads one row, the rows end flush, and one opening and one closing stack
+/// of pieces (`BRACKET_STACKS`) stand left and right of them, on one band,
+/// centred between the rows. The rows may stand further apart than one em.
+///
+/// The lines stay spelled by their Words: 「（」 goes to the Word that starts
+/// the top row and 「）」 to the Word that ends the bottom row. The pieces stay
+/// unread: read into the lines, their boxes (up to four ems left of the rows,
+/// and between the rows' bands) would move where the lines start and end.
+fn restore_two_line_brackets(lines: &mut [Line], words: &mut [Word]) {
+    for i in 0..lines.len().saturating_sub(1) {
+        let (head, tail) = lines.split_at_mut(i + 1);
+        restore_two_line_bracket(&mut head[i], &mut tail[0], words);
+    }
+}
+fn restore_two_line_bracket(top: &mut Line, bottom: &mut Line, words: &mut [Word]) {
+    fn compact(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars().filter(|c| !c.is_whitespace())
+    }
+    fn centre(w: &Word) -> f32 {
+        (w.y0 + w.y1) / 2.
+    }
+    /// The Words of a line that reads one row: Words in use on one band,
+    /// left to right, spelling the line's text.
+    fn row<'a>(line: &Line, words: &'a [Word]) -> Option<Vec<&'a Word>> {
+        if line.table.is_some() || line.words.is_empty() {
+            return None;
+        }
+        let row = line
+            .words
+            .iter()
+            .map(|&id| words.get(id).filter(|w| w.id == id && w.status == crate::trace::WordStatus::Used))
+            .collect::<Option<Vec<_>>>()?;
+        let em = row[0].y1 - row[0].y0;
+        let flat = em > 0.
+            && row.iter().all(|w| (w.y0 - row[0].y0).abs() <= em * 0.05 && (w.y1 - row[0].y1).abs() <= em * 0.05)
+            && row.windows(2).all(|p| p[1].x0 >= p[0].x1 - em * 0.05);
+        (flat && compact(&line.text).eq(row.iter().flat_map(|w| compact(&w.text)))).then_some(row)
+    }
+    let (Some(upper), Some(lower)) = (row(top, words), row(bottom, words)) else {
+        return;
+    };
+    let em = upper[0].y1 - upper[0].y0;
+    let (first, last) = (upper[0].x0.min(lower[0].x0), upper[upper.len() - 1].x1.max(lower[lower.len() - 1].x1));
+    let (m0, m1) = (centre(upper[0]), centre(lower[0]));
+    if upper[0].text.starts_with('（')
+        || lower[lower.len() - 1].text.ends_with('）')
+        || ((lower[0].y1 - lower[0].y0) - em).abs() > em * 0.1
+        || !(em * 0.8..=em * 2.).contains(&(m1 - m0))
+        || (upper[upper.len() - 1].x1 - lower[lower.len() - 1].x1).abs() > em * 0.05
+    {
+        return;
+    }
+    // The pieces of one stack, top to bottom: unread single glyphs in one
+    // column, each starting within the one above it.
+    let stacks = |pieces: &[char]| -> Vec<Vec<usize>> {
+        let unread = |w: &Word, ch: char| w.raw.chars().eq([ch]) && w.text.is_empty() && w.status == crate::trace::WordStatus::Empty;
+        words
+            .iter()
+            .filter(|w| unread(w, pieces[0]))
+            .filter_map(|head| {
+                let mut stack = vec![head.id];
+                for &ch in &pieces[1..] {
+                    let above = &words[*stack.last()?];
+                    let next: Vec<_> = words
+                        .iter()
+                        .filter(|w| unread(w, ch) && (w.x0 - head.x0).abs() <= em * 0.05 && w.y0 > above.y0 && w.y0 <= above.y1 + em * 0.05)
+                        .collect();
+                    let [w] = next[..] else {
+                        return None;
+                    };
+                    stack.push(w.id);
+                }
+                Some(stack)
+            })
+            .collect()
+    };
+    // A stack on the rows' band: centred between them, holding the top row
+    // in its upper half and the bottom row in its lower half.
+    let span = |stack: &[usize]| (words[stack[0]].y0, words[stack[stack.len() - 1]].y1);
+    let encloses = |stack: &[usize]| {
+        let (y0, y1) = span(stack);
+        let mid = (y0 + y1) / 2.;
+        (mid - (m0 + m1) / 2.).abs() <= em * 0.1 && (y0..mid).contains(&m0) && (mid..y1).contains(&m1)
+    };
+    for (opening, closing) in BRACKET_STACKS {
+        let open: Vec<_> = stacks(opening)
+            .into_iter()
+            .filter(|s| encloses(s) && words[s[0]].x1 <= first + em * 0.05 && words[s[0]].x0 >= first - em * 4.)
+            .collect();
+        let close: Vec<_> = stacks(closing)
+            .into_iter()
+            .filter(|s| encloses(s) && words[s[0]].x0 >= last - em * 0.05 && words[s[0]].x0 <= last + em * 0.5)
+            .collect();
+        let ([open], [close]) = (&open[..], &close[..]) else {
+            continue;
+        };
+        let ((a0, a1), (b0, b1)) = (span(open), span(close));
+        if (a0 - b0).abs() > em * 0.05 || (a1 - b1).abs() > em * 0.05 {
+            continue;
+        }
+        let (Some(start), Some((end, ch))) = (
+            top.text.find(|c: char| !c.is_whitespace()),
+            bottom.text.char_indices().filter(|(_, c)| !c.is_whitespace()).last(),
+        ) else {
+            return;
+        };
+        let (head, tail) = (top.words[0], bottom.words[bottom.words.len() - 1]);
+        top.text.insert(start, '（');
+        bottom.text.insert(end + ch.len_utf8(), '）');
+        words[head].text.insert(0, '（');
+        words[tail].text.push('）');
+        return;
     }
 }
 /// The existing Plain lines and their word IDs are final. Only enclose a
@@ -610,6 +835,84 @@ mod stacked_tests {
         assert_eq!((line.text.as_str(), &line.words), (once.0.text.as_str(), &once.0.words));
         assert_eq!(words[5].text, once.1[5].text);
     }
+    /// 「年度（年　月　日から／年　月　日まで）連結損益計算書」 with each side of
+    /// the bracket drawn rotated as one unread Word two rows tall
+    /// (20260731g001720103).
+    fn whole_sides() -> (Line, Vec<Word>) {
+        let w = |id, x0, y0, x1, y1, raw: &str, text: &str, status| Word {
+            source_box: [x0, y0, x1, y1],
+            id,
+            x0,
+            y0,
+            x1,
+            y1,
+            raw: raw.into(),
+            text: text.into(),
+            status,
+        };
+        let used = WordStatus::Used;
+        let words = vec![
+            w(0, 469., 427.24, 485., 435.42, "年度", "年度", used),
+            w(1, 525., 423.22, 533., 431.4, "年", "年", used),
+            w(2, 573., 423.22, 597., 431.4, "日から", "日から", used),
+            w(3, 525., 431.22, 533., 439.4, "年", "年", used),
+            w(4, 573., 431.22, 597., 439.4, "日まで", "日まで", used),
+            w(5, 605., 427.22, 661., 435.4, "連結損益計算書", "連結損益計算書", used),
+            w(6, 485.86, 422.36, 494.04, 438.36, "\u{EAE9}\u{EAEA}", "", WordStatus::Empty),
+            w(7, 597.86, 422.36, 606.04, 438.36, "\u{EAEB}\u{EAEC}", "", WordStatus::Empty),
+        ];
+        (Line::text("年度　年　日から年　日まで　連結損益計算書".into(), vec![0, 1, 2, 3, 4, 5]), words)
+    }
+    #[test]
+    fn brackets_drawn_whole_on_each_side_are_read_from_their_words() {
+        let (mut line, mut words) = whole_sides();
+        restore_stacked_parentheses(&mut line, &mut words);
+        assert_eq!(line.text, "年度　（年　日から年　日まで）　連結損益計算書");
+        assert_eq!(line.words, [0, 6, 1, 2, 3, 4, 7, 5]);
+        for (id, text) in [(6, "（"), (7, "）")] {
+            assert_eq!((words[id].text.as_str(), words[id].status), (text, WordStatus::Used));
+        }
+        assert_eq!(words[4].text, "日まで");
+        let spelled: String = line.words.iter().map(|&id| words[id].text.as_str()).collect();
+        assert_eq!(spelled, line.text.replace('　', ""));
+        let once = (line.clone(), words.clone());
+        restore_stacked_parentheses(&mut line, &mut words);
+        assert_eq!(line, once.0);
+        assert!(words.iter().zip(&once.1).all(|(a, b)| a.text == b.text && a.status == b.status));
+    }
+    #[test]
+    fn whole_sides_that_do_not_fit_the_two_rows_are_left_alone() {
+        for case in 0..6 {
+            let (mut line, mut words) = whole_sides();
+            match case {
+                // A side one row tall.
+                0 => words[7].y1 -= 8.,
+                // Sides off each other's band.
+                1 => {
+                    words[6].y0 += 8.;
+                    words[6].y1 += 8.;
+                }
+                // The other side's glyphs.
+                2 => words[6].raw = "\u{EAEB}\u{EAEC}".into(),
+                // An opening Word left of the Word before the rows.
+                3 => {
+                    words[6].x0 -= 30.;
+                    words[6].x1 -= 30.;
+                }
+                // A closing Word away from the rows' ends.
+                4 => {
+                    words[7].x0 += 8.;
+                    words[7].x1 += 8.;
+                }
+                // A second closing Word.
+                _ => words.push(Word { id: 8, ..words[7].clone() }),
+            }
+            let before = (line.clone(), words.clone());
+            restore_stacked_parentheses(&mut line, &mut words);
+            assert_eq!(line, before.0, "case {case}");
+            assert!(words.iter().zip(&before.1).all(|(a, b)| a.text == b.text && a.status == b.status), "case {case}");
+        }
+    }
     #[test]
     fn halves_that_do_not_make_one_rectangle_or_rows_read_apart_are_left_alone() {
         for case in 0..6 {
@@ -631,6 +934,113 @@ mod stacked_tests {
             restore_stacked_parentheses(&mut line, &mut words);
             assert_eq!(line, before.0, "case {case}");
             assert!(words.iter().zip(&before.1).all(|(a, b)| a.text == b.text && a.status == b.status), "case {case}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod two_line_tests {
+    use super::*;
+    use crate::trace::WordStatus;
+    fn seen(words: &[Word]) -> Vec<(String, WordStatus)> {
+        words.iter().map(|w| (w.text.clone(), w.status)).collect()
+    }
+    fn w(id: usize, x0: f32, y0: f32, x1: f32, y1: f32, raw: &str, text: &str, status: WordStatus) -> Word {
+        Word {
+            source_box: [x0, y0, x1, y1],
+            id,
+            x0,
+            y0,
+            x1,
+            y1,
+            raw: raw.into(),
+            text: text.into(),
+            status,
+        }
+    }
+    /// 「（年　月　日から／年　月　日まで）」 set as two lines of a comparison
+    /// column, the brackets drawn as top end, straight piece and bottom end
+    /// (20260930g002150030).
+    fn three_pieces() -> (Vec<Line>, Vec<Word>) {
+        let (used, empty) = (WordStatus::Used, WordStatus::Empty);
+        let mut words = vec![
+            w(0, 219.25, 211.1, 227.25, 219.29, "年", "年", used),
+            w(1, 267.25, 211.1, 291.25, 219.29, "日から", "日から", used),
+            w(2, 219.25, 224.35, 227.25, 232.54, "年", "年", used),
+            w(3, 267.25, 224.35, 291.25, 232.54, "日まで", "日まで", used),
+        ];
+        for (k, (x, raw)) in [(195.25, ['\u{E7A4}', '\u{EB31}', '\u{E7A5}']), (291.25, ['\u{E7A6}', '\u{EB36}', '\u{E7A7}'])].into_iter().enumerate() {
+            for (i, ch) in raw.into_iter().enumerate() {
+                let y0 = 211.71 + 6. * i as f32;
+                words.push(w(4 + k * 3 + i, x, y0, x + 8., y0 + 8.19, &ch.to_string(), "", empty));
+            }
+        }
+        let lines = vec![
+            Line::text("中間業務報告書".into(), vec![]),
+            Line::text("年　日から".into(), vec![0, 1]),
+            Line::text("年　日まで".into(), vec![2, 3]),
+        ];
+        (lines, words)
+    }
+    #[test]
+    fn a_bracket_drawn_in_pieces_around_two_lines_is_written_by_the_rows() {
+        let (mut lines, mut words) = three_pieces();
+        let pieces = seen(&words[4..]);
+        restore_two_line_brackets(&mut lines, &mut words);
+        assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["中間業務報告書", "（年　日から", "年　日まで）"]);
+        assert_eq!((words[0].text.as_str(), words[3].text.as_str()), ("（年", "日まで）"));
+        // The pieces stay unread and the lines keep their Words.
+        assert_eq!(seen(&words[4..]), pieces);
+        assert_eq!((&lines[1].words, &lines[2].words), (&vec![0, 1], &vec![2, 3]));
+        let once = (lines.clone(), words.clone());
+        restore_two_line_brackets(&mut lines, &mut words);
+        assert_eq!((lines, seen(&words)), (once.0, seen(&once.1)));
+    }
+    #[test]
+    fn halves_around_rows_set_wider_than_an_em_are_read_too() {
+        // 20260930g002150054: rows 1.5 em apart, halves one em each, centred.
+        let (used, empty) = (WordStatus::Used, WordStatus::Empty);
+        let mut words = vec![
+            w(0, 219.25, 88.01, 291.25, 96.19, "年月日から", "年月日から", used),
+            w(1, 219.25, 100.3, 291.25, 108.48, "年月日まで", "年月日まで", used),
+        ];
+        for (i, (x, y0, raw)) in [(195.25, 90.15, '\u{EAED}'), (195.25, 98.15, '\u{EAEE}'), (291.25, 90.15, '\u{EAEF}'), (291.25, 98.15, '\u{EAF0}')].into_iter().enumerate() {
+            words.push(w(2 + i, x, y0, x + 8., y0 + 8.19, &raw.to_string(), "", empty));
+        }
+        let mut lines = vec![Line::text("年月日から".into(), vec![0]), Line::text("年月日まで".into(), vec![1])];
+        restore_two_line_brackets(&mut lines, &mut words);
+        assert_eq!((lines[0].text.as_str(), lines[1].text.as_str()), ("（年月日から", "年月日まで）"));
+    }
+    #[test]
+    fn braces_and_stacks_off_the_rows_are_left_alone() {
+        for case in 0..6 {
+            let (mut lines, mut words) = three_pieces();
+            match case {
+                // A brace: the same ends with its own middle piece.
+                0 => words[5].raw = "\u{EB2E}".into(),
+                // A stack missing its straight piece.
+                1 => words[8].status = WordStatus::Used,
+                // Sides on different bands.
+                2 => words[7..].iter_mut().for_each(|w| {
+                    w.y0 += 6.;
+                    w.y1 += 6.;
+                }),
+                // A closing stack away from the rows' ends.
+                3 => words[7..].iter_mut().for_each(|w| {
+                    w.x0 += 8.;
+                    w.x1 += 8.;
+                }),
+                // Rows that do not end flush.
+                4 => words[3].x1 -= 8.,
+                // A second opening stack.
+                _ => {
+                    let extra: Vec<_> = words[4..7].iter().enumerate().map(|(i, p)| Word { id: 10 + i, x0: p.x0 - 8., x1: p.x1 - 8., ..p.clone() }).collect();
+                    words.extend(extra);
+                }
+            }
+            let before = (lines.clone(), words.clone());
+            restore_two_line_brackets(&mut lines, &mut words);
+            assert_eq!((lines, seen(&words)), (before.0, seen(&before.1)), "case {case}");
         }
     }
 }
