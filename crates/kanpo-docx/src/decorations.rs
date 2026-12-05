@@ -29,6 +29,8 @@ pub(crate) struct SourceStyles {
     fields: [Option<SourceField>; 3],
     annotations: crate::annotations::SourceAnnotations,
     borders: std::rc::Rc<crate::borders::Borders>,
+    /// Per page, the horizontal rules the page draws (display coordinates).
+    rules: Vec<Vec<kanpo_pdf::rules::HRule>>,
 }
 struct SourceField {
     expected: String,
@@ -67,6 +69,10 @@ fn index(f: Field) -> usize {
     }
 }
 impl SourceStyles {
+    /// Per page, the horizontal rules the page draws.
+    pub fn rules(&self) -> &[Vec<kanpo_pdf::rules::HRule>] {
+        &self.rules
+    }
     pub fn default_font(&self) -> usize {
         if self.base_font == 0 {
             21
@@ -90,6 +96,9 @@ impl SourceStyles {
             .max_by_key(|&(size, count)| (count, size))
             .map_or(0, |(size, _)| size);
         out.borders = std::rc::Rc::new(crate::borders::Borders::from_media(pdf, source)?);
+        out.rules = kanpo_pdf::extract_pages(pdf)
+            .map(|pages| pages.iter().map(|p| kanpo_pdf::page_rules(p).horizontal).collect())
+            .unwrap_or_default();
         for field in FIELDS {
             if !source.underlines.applied_fields.contains(&field) {
                 continue;

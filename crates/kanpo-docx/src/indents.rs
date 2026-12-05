@@ -18,6 +18,7 @@ use kanpo_parser::{
     trace::{Line, PageTrace, Role, WordStatus},
     Analysis,
 };
+use kanpo_pdf::rules::HRule;
 use std::collections::BTreeMap;
 
 /// Indents deeper than this are layout (forms, signatures set at the foot),
@@ -413,12 +414,16 @@ fn columns(lines: &[Option<Extent>]) -> Vec<Option<usize>> {
 /// furthest end. A line ending in hanging punctuation (ぶら下げ)
 /// runs past the end and is no evidence of it. A line its paragraph
 /// continues after (it wraps) is set to the end of its column: it alone
-/// shows the end when no provision line reaches past it. Without that
-/// evidence a column has no known end.
+/// shows the end when no provision line reaches past it. A column with
+/// neither ends at `frame`, the end the page's foot rule fixes ([`FOOT_GAP`]),
+/// when the furthest of its lines, at any depth, ends there: no line runs
+/// past the frame, and a line reaching it shows the page's frame is set
+/// there. Without that evidence a column has no known end.
 fn column_ends(
     lines: &[(Option<Extent>, bool, bool)],
     columns: &[Option<usize>],
     tops: &BTreeMap<usize, f32>,
+    frame: Option<f32>,
 ) -> BTreeMap<usize, f32> {
     let mut ends = BTreeMap::<usize, Vec<(f32, f32, bool)>>::new();
     for ((l, hangs, wraps), c) in lines.iter().zip(columns) {
@@ -428,7 +433,8 @@ fn column_ends(
             }
         }
     }
-    ends.into_iter()
+    let mut out = ends
+        .into_iter()
         .filter_map(|(c, ends)| {
             let em = ends.iter().map(|e| e.1).reduce(f32::min)?;
             let count = |x: f32| ends.iter().filter(|e| (e.0 - x).abs() <= 0.1 * em).count();
@@ -451,7 +457,46 @@ fn column_ends(
                 .any(|e| e.2 && (e.0 - last).abs() <= 0.1 * em)
                 .then_some((c, last))
         })
-        .collect()
+        .collect::<BTreeMap<_, _>>();
+    let Some(frame) = frame else { return out };
+    let mut furthest = BTreeMap::<usize, (f32, f32)>::new();
+    for ((l, hangs, _), c) in lines.iter().zip(columns) {
+        if let (Some((_, end, e, _)), Some(c), false) = (l, c, hangs) {
+            let f = furthest.entry(*c).or_insert((*end, *e));
+            *f = (f.0.max(*end), f.1.min(*e));
+        }
+    }
+    for (c, (end, em)) in furthest {
+        if (end - frame).abs() <= 0.1 * em {
+            out.entry(c).or_insert(end);
+        }
+    }
+    out
+}
+
+/// How far above the rule drawn across the foot of a page the frame of its
+/// columns ends, in points. Of the 637 columns of the lowest band whose own
+/// lines certify their end on the pages of the corpus that draw such a rule,
+/// 544 end 3.9 to 4.2 pt above it, in text of 6 pt and 8 pt alike; 88 end
+/// 1 em or more higher (pages set in four bands, whose frame ends 12.2 pt
+/// above the rule, and columns of short lines), and 5 run down to within
+/// 2 pt of the rule. No line runs past its frame, so a column whose furthest
+/// line ends here is not set in a higher frame; one whose lines run further
+/// down is not matched.
+const FOOT_GAP: f32 = 4.2;
+
+/// The rule a page draws across its foot, below every glyph: a horizontal
+/// rule spanning most of the page's width, when exactly one is drawn there.
+fn foot(page: &PageTrace, rules: &[HRule]) -> Option<f32> {
+    let bottom = (0..page.words.len())
+        .filter_map(|id| page.original_glyph_bounds(id))
+        .map(|b| b[3])
+        .reduce(f32::max)?;
+    let mut below = rules.iter().filter(|r| r.x1 - r.x0 >= 0.8 * page.width && r.y > bottom);
+    match (below.next(), below.next()) {
+        (Some(r), None) => Some(r.y),
+        _ => None,
+    }
 }
 
 /// (top, em) of every column of `lines`, by column number.
@@ -467,8 +512,15 @@ fn column_tops(lines: &[Option<Extent>], columns: &[Option<usize>]) -> BTreeMap<
 }
 
 impl Indents {
-    pub(crate) fn new(analysis: &Analysis, documents: &[Document]) -> Self {
+    pub(crate) fn new(analysis: &Analysis, documents: &[Document], rules: &[Vec<HRule>]) -> Self {
         let mut out = Indents::default();
+        let rules = if rules.len() == analysis.pages.len() { rules } else { &[] };
+        let feet = analysis
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| rules.get(i).and_then(|r| foot(p, r)))
+            .collect::<Vec<_>>();
         // Pass 1: the line starts of every region, and the column tops
         // (region minima) per field and axis across the document. Regions
         // outside every field are kept in reading order: the parser may
@@ -708,6 +760,7 @@ impl Indents {
                         .collect::<Vec<_>>(),
                     &columns,
                     &column_tops,
+                    feet[r.page].filter(|_| r.field == 0 && r.axis == 1).map(|f| f - FOOT_GAP),
                 );
                 (columns, column_tops, ends)
             })
@@ -787,6 +840,23 @@ impl Indents {
                         .any(|b| (a.0 - b.0).abs() <= 0.2 * a.2 && (a.1 - b.1).abs() <= 0.2 * a.2)
                 })
             };
+            // Lines that are each a Word paragraph of their own and end
+            // together while starting apart (signers whose titles differ in
+            // length) are set against the end, though two of them may share
+            // a start as well: no block is set with ragged starts.
+            let alone = |l: &BoundLine| {
+                let within = &word_paragraphs[r.field];
+                within.binary_search(&(l.position, l.len)).is_ok()
+            };
+            let flush = |k: usize, a: Extent| {
+                let together = |j: &usize| {
+                    let l = &r.lines[*j];
+                    l.extent.filter(|b| alone(l) && (a.1 - b.1).abs() <= 0.2 * a.2)
+                };
+                let before = (0..k).rev().map_while(|j| together(&j));
+                let after = (k + 1..r.lines.len()).map_while(|j| together(&j));
+                alone(&r.lines[k]) && before.chain(after).any(|b| (a.0 - b.0).abs() > 0.2 * a.2)
+            };
             for (k, (line, c)) in r.lines.iter().zip(columns).enumerate() {
                 let BoundLine { position, extent: s, len, .. } = *line;
                 // A line whose second part is set at the foot of the column
@@ -810,7 +880,7 @@ impl Indents {
                         }
                     }
                 }
-                let block = s.is_some_and(|s| block(k, s, false));
+                let block = s.is_some_and(|s| block(k, s, false) && !flush(k, s));
                 if let (Some((_, end, e, _)), Some(c), false) = (s, *c, block) {
                     if let Some(gap) = short(c, end, e) {
                         out.ends[r.field].insert(position, (gap, len));
@@ -1270,7 +1340,7 @@ mod tests {
     fn analyzed(pdf: &[u8]) -> (Indents, Vec<Document>) {
         let a = crate::analyze(pdf, &[]).unwrap();
         let docs = a.articles.iter().map(|a| Document::from(&a.document)).collect::<Vec<_>>();
-        (Indents::new(&a, &docs), docs)
+        (Indents::new(&a, &docs, &[]), docs)
     }
 
     // Indents a reader of the DOCX sees, at 8 pt (1 em = 160 twips), as
@@ -1345,7 +1415,7 @@ mod tests {
             .iter()
             .map(|a| Document::from(&a.document))
             .collect::<Vec<_>>();
-        let i = Indents::new(&a, &docs);
+        let i = Indents::new(&a, &docs, &[]);
         assert_eq!(
             twips(
                 &i,
@@ -1373,7 +1443,7 @@ mod tests {
             .iter()
             .map(|a| Document::from(&a.document))
             .collect::<Vec<_>>();
-        let i = Indents::new(&a, &docs);
+        let i = Indents::new(&a, &docs, &[]);
         assert_eq!(
             twips(&i, &docs, "２特別法上の引当金は", 1),
             Some((160, format!("{:?}", Some(Hanging(160)))))
@@ -1444,7 +1514,7 @@ mod tests {
         let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf");
         let a = crate::analyze(pdf, &[]).unwrap();
         let mut docs = a.articles.iter().map(|a| Document::from(&a.document)).collect::<Vec<_>>();
-        assert!(!Indents::new(&a, &docs).lines[1].is_empty());
+        assert!(!Indents::new(&a, &docs, &[]).lines[1].is_empty());
         for doc in &mut docs {
             for block in &mut doc.blocks {
                 if let Block::Shinkyu { rows, .. } = block {
@@ -1452,7 +1522,7 @@ mod tests {
                 }
             }
         }
-        let i = Indents::new(&a, &docs);
+        let i = Indents::new(&a, &docs, &[]);
         assert!(i.lines[1].is_empty());
         assert!(!i.lines[2].is_empty(), "the unchanged field keeps its indents");
     }
