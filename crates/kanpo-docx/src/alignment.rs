@@ -180,56 +180,153 @@ fn indented(alignments: &[Option<Alignment>], cells: &[Measured], axis: usize) -
     out
 }
 
+/// A cell whose Words spell it and are all placed by original glyphs: its
+/// bounds, the glyph bounds of its Words in the cell's order, and whether a
+/// Word of it is set with spaces between its letters.
+fn placed(c: &kanpo_parser::trace::TableCell, page: &PageTrace, axis: usize) -> Option<([f32; 4], Vec<[f32; 4]>, bool)> {
+    if c.text.trim().is_empty() {
+        return None;
+    }
+    // Relocated amount signs and synthesized separators may not be owned
+    // by these ordinary cell words. Do not align an entire value using
+    // only the numeric suffix's geometry.
+    let bag = |s: String| {
+        let mut counts = BTreeMap::new();
+        for ch in s.chars().filter(|c| !c.is_whitespace()) {
+            *counts.entry(ch).or_insert(0usize) += 1;
+        }
+        counts
+    };
+    let original = c
+        .words
+        .iter()
+        .map(|&id| page.words.get(id).map(|w| w.text.as_str()))
+        .collect::<Option<Vec<_>>>();
+    if original.is_none_or(|words| bag(words.concat()) != bag(c.text.clone())) {
+        return None;
+    }
+    let words = c
+        .words
+        .iter()
+        .map(|&id| {
+            let w = page.words.get(id)?;
+            (w.id == id && w.status == WordStatus::Used).then_some(())?;
+            page.original_glyph_bounds(id)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // A Word whose glyphs stand further apart than their size is set
+    // with spaces between its letters (「純　資　産　合　計」 spread
+    // across its cell), not solid.
+    let tracked = c.words.iter().zip(&words).any(|(&id, b)| {
+        let n = page.words[id].text.chars().filter(|c| !c.is_whitespace()).count() as f32;
+        let (along, across) = (b[axis + 2] - b[axis], b[3 - axis] - b[1 - axis]);
+        n >= 2. && along > n * across * 1.05
+    });
+    Some(([c.x0, c.y0, c.x1, c.y1], words, tracked))
+}
+
+/// The lines of the cells of `table` that [`source`] gives no alignment
+/// because their lines are anchored differently (a total centred under the
+/// accounts the parser packed into one cell with it): per cell, each line's
+/// text without white space and its own alignment, in the order the cell's
+/// Words read. Only cells with a centred or right-set line are listed. A
+/// line whose Words stand apart has no alignment. A centred line next to a
+/// line of its cell that starts within an em of it may be one step of an
+/// outline instead; such a cell is left out.
+pub(crate) fn source_lines(
+    table: &Table,
+    page: &PageTrace,
+    axis: usize,
+) -> BTreeMap<(usize, usize), Vec<(String, Option<Alignment>)>> {
+    let mut out = BTreeMap::new();
+    if axis > 1 {
+        return out;
+    }
+    let cross = 1 - axis;
+    for c in &table.cells {
+        let Some((bounds, words, _)) = placed(c, page, axis) else { continue };
+        if infer(bounds, &words, axis).is_some() {
+            continue;
+        }
+        let Some((em, _)) = lines(bounds, &words, axis) else { continue };
+        let eps = em * 0.2;
+        // Lines in the order the Words read: a Word off the band of the
+        // line before it starts the next line.
+        let mut found: Vec<(f32, Vec<[f32; 4]>, String)> = vec![];
+        for (&id, b) in c.words.iter().zip(&words) {
+            let text = page.words[id].text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            match found.last_mut().filter(|l| (l.0 - b[cross]).abs() <= eps) {
+                Some(line) => {
+                    line.1.push(*b);
+                    line.2.push_str(&text);
+                }
+                None => found.push((b[cross], vec![*b], text)),
+            }
+        }
+        // Each line stands at its own place across the axis.
+        let mut places = found.iter().map(|l| l.0).collect::<Vec<_>>();
+        places.sort_by(f32::total_cmp);
+        if found.len() < 2 || places.windows(2).any(|w| w[1] - w[0] <= eps) {
+            continue;
+        }
+        // A line whose Words stand apart is several columns read as one
+        // line (the header of a table without rules): it has no anchor.
+        let solid = |words: &[[f32; 4]]| {
+            let mut spans = words.iter().map(|b| (b[axis], b[axis + 2])).collect::<Vec<_>>();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            spans.windows(2).all(|w| w[1].0 - w[0].1 <= eps)
+        };
+        let own = found
+            .iter()
+            .map(|l| infer(bounds, &l.1, axis).filter(|_| solid(&l.1)))
+            .collect::<Vec<_>>();
+        let start = |i: usize| found[i].1.iter().map(|b| b[axis]).fold(f32::INFINITY, f32::min);
+        let stepped = (0..found.len()).any(|i| {
+            own[i] == Some(Alignment::Center)
+                && [i.checked_sub(1), Some(i + 1).filter(|&j| j < found.len())]
+                    .into_iter()
+                    .flatten()
+                    .any(|j| (start(i) - start(j)).abs() <= em + eps)
+        });
+        if stepped || !own.iter().any(|a| matches!(a, Some(Alignment::Center | Alignment::Right))) {
+            continue;
+        }
+        out.insert((c.row, c.col), found.into_iter().map(|l| l.2).zip(own).collect());
+    }
+    out
+}
+
 pub(crate) fn source(
     table: &Table,
     page: &PageTrace,
     axis: usize,
 ) -> BTreeMap<(usize, usize), Alignment> {
+    judged(table, page, axis)
+        .into_iter()
+        .filter_map(|(key, alignment, indented)| Some((key, alignment?)).filter(|_| !indented))
+        .collect()
+}
+
+/// The cells of `table` that look centred but continue the outline of their
+/// column one or more ems in ([`indented`]): `source` gives them no
+/// alignment, and their lines stand on the column's grid.
+pub(crate) fn indented_cells(table: &Table, page: &PageTrace, axis: usize) -> std::collections::BTreeSet<(usize, usize)> {
+    judged(table, page, axis)
+        .into_iter()
+        .filter(|j| j.2)
+        .map(|j| j.0)
+        .collect()
+}
+
+/// Every measured cell of `table`: its (row, column), its own alignment, and
+/// whether it is set at an indent instead ([`indented`]).
+fn judged(table: &Table, page: &PageTrace, axis: usize) -> Vec<((usize, usize), Option<Alignment>, bool)> {
     // Every cell whose glyphs place its lines, with its own alignment, and
     // its bounds, em and lines.
     let mut keys = vec![];
     let mut cells = vec![];
     for c in &table.cells {
-        if c.text.trim().is_empty() {
-            continue;
-        }
-        // Relocated amount signs and synthesized separators may not be owned
-        // by these ordinary cell words. Do not align an entire value using
-        // only the numeric suffix's geometry.
-        let bag = |s: String| {
-            let mut counts = BTreeMap::new();
-            for ch in s.chars().filter(|c| !c.is_whitespace()) {
-                *counts.entry(ch).or_insert(0usize) += 1;
-            }
-            counts
-        };
-        let original = c
-            .words
-            .iter()
-            .map(|&id| page.words.get(id).map(|w| w.text.as_str()))
-            .collect::<Option<Vec<_>>>();
-        if original.is_none_or(|words| bag(words.concat()) != bag(c.text.clone())) {
-            continue;
-        }
-        let words = c
-            .words
-            .iter()
-            .map(|&id| {
-                let w = page.words.get(id)?;
-                (w.id == id && w.status == WordStatus::Used).then_some(())?;
-                page.original_glyph_bounds(id)
-            })
-            .collect::<Option<Vec<_>>>();
-        let bounds = [c.x0, c.y0, c.x1, c.y1];
-        let Some(words) = words else { continue };
-        // A Word whose glyphs stand further apart than their size is set
-        // with spaces between its letters (「純　資　産　合　計」 spread
-        // across its cell), not solid.
-        let tracked = c.words.iter().zip(&words).any(|(&id, b)| {
-            let n = page.words[id].text.chars().filter(|c| !c.is_whitespace()).count() as f32;
-            let (along, across) = (b[axis + 2] - b[axis], b[3 - axis] - b[1 - axis]);
-            n >= 2. && along > n * across * 1.05
-        });
+        let Some((bounds, words, tracked)) = placed(c, page, axis) else { continue };
         if let Some((em, mut lines)) = lines(bounds, &words, axis) {
             if tracked {
                 lines.iter_mut().for_each(|l| l.2 = false);
@@ -240,9 +337,9 @@ pub(crate) fn source(
     }
     let alignments = keys.iter().map(|k| k.1).collect::<Vec<_>>();
     let indented = indented(&alignments, &cells, axis);
-    keys.iter()
+    keys.into_iter()
         .zip(indented)
-        .filter_map(|(&(key, alignment), indented)| Some((key, alignment?)).filter(|_| !indented))
+        .map(|((key, alignment), indented)| (key, alignment, indented))
         .collect()
 }
 

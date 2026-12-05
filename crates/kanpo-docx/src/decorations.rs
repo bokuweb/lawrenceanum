@@ -260,6 +260,24 @@ impl Styles {
             .map(|f| (f.range.clone(), f.size))
             .collect()
     }
+    /// The lines after a table of `field` that end a frame begun inside that
+    /// table, where they are exactly the text being written at their
+    /// positions: (scalar range, stroke size).
+    pub fn frame_tails(&self, field: Field) -> Vec<(std::ops::Range<usize>, u8)> {
+        let Some(state) = &self.fields[index(field)] else {
+            return vec![];
+        };
+        let state = state.borrow();
+        self.borders
+            .tails()
+            .iter()
+            .filter(|f| {
+                f.field == field
+                    && state.expected.chars().skip(f.range.start).take(f.range.len()).eq(f.text.chars())
+            })
+            .map(|f| (f.range.clone(), f.size))
+            .collect()
+    }
     /// Permute source scalars by the same certified cell map as an image table.
     /// This is positional identity, including repeated/identical cell strings.
     pub fn remap_table(

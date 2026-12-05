@@ -42,6 +42,8 @@ struct SourceTable {
 pub(crate) struct Borders {
     tables: Vec<SourceTable>,
     frames: Vec<crate::block_frames::BlockFrame>,
+    /// The lines after a table that a frame starting inside it runs on over.
+    tails: Vec<crate::block_frames::BlockFrame>,
     /// What each page paints (`comparison_rules::paint`).
     paint: Vec<Option<Vec<[f64; 4]>>>,
 }
@@ -722,6 +724,13 @@ fn row_frame_edges(
     }
     out
 }
+/// Whether `frame` gives rows of `t` dashed edges ([`row_frame_edges`]).
+pub(crate) fn frames_rows(t: &Table, words: &[Word], frame: &DashedFrame) -> bool {
+    let (Some(normal), Some(tol)) = (direction(t), tolerance(t, words)) else {
+        return false;
+    };
+    !row_frame_edges(t, words, std::slice::from_ref(frame), normal, tol).is_empty()
+}
 fn plans(
     t: &Table,
     words: &[Word],
@@ -863,8 +872,9 @@ impl Borders {
             })
             .collect();
         let lines = sources.iter().map(|s| dashed_lines(s, true)).collect::<Vec<_>>();
-        let (frames, sides) = crate::block_frames::find(analysis, &lines);
+        let crate::block_frames::Found { frames, rects: sides, tails } = crate::block_frames::find(analysis, &lines);
         out.frames = frames;
+        out.tails = tails;
         for (((source, page), frames), lines) in sources.iter().zip(&analysis.pages).zip(&sides).zip(&lines) {
             let segments = segments(source, lines);
             let rules = kanpo_pdf::page_rules(source.page());
@@ -904,6 +914,11 @@ impl Borders {
     /// The block frames of the 新旧 fields.
     pub fn frames(&self) -> &[crate::block_frames::BlockFrame] {
         &self.frames
+    }
+    /// The lines of the 新旧 fields that end a frame begun inside the table
+    /// before them.
+    pub fn tails(&self) -> &[crate::block_frames::BlockFrame] {
+        &self.tails
     }
     pub fn table(&self, t: &NestedTable, field: Field, physical: bool, framed: bool) -> CellPlan {
         let framed = usize::from(framed);
