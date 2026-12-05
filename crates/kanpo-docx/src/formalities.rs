@@ -203,6 +203,29 @@ fn source_pitch(a: &Source, b: &Source, require_anchor: bool) -> Option<f32> {
     None
 }
 
+/// A line standing between two signers that are aligned with each other, at
+/// the same pitch from each (an acting title over its signer:
+/// 「財務大臣臨時代理／国務大臣　林　芳正」, 20260831g001930004). Its own column
+/// aligns with neither neighbour, so the pair across it anchors it. Returns
+/// the pitches before and after it.
+fn bridged_pitches(a: &Source, x: &Source, c: &Source) -> Option<(f32, f32)> {
+    if !a.role_boundary || !c.role_boundary {
+        return None;
+    }
+    let before = source_pitch(a, x, false)?;
+    let after = source_pitch(x, c, false)?;
+    let along = |s: &Source| (s.bounds[3] - s.bounds[1] > s.bounds[2] - s.bounds[0]) as usize;
+    let axis = along(x);
+    if along(a) != axis || along(c) != axis {
+        return None;
+    }
+    let em = x.bounds[3 - axis] - x.bounds[1 - axis];
+    let overlaps = |s: &Source| s.bounds[axis] < x.bounds[axis + 2] && x.bounds[axis] < s.bounds[axis + 2];
+    let aligned = (a.bounds[axis] - c.bounds[axis]).abs() <= 0.5 * em
+        || (a.bounds[axis + 2] - c.bounds[axis + 2]).abs() <= 0.5 * em;
+    ((before - after).abs() <= 0.1 * em && aligned && overlaps(a) && overlaps(c)).then_some((before, after))
+}
+
 // The paragraph immediately before a signature group may share its original
 // leading too, but only when every complete source line has the same measured
 // pitch through the first signer. Mixed-size/ruby lines cannot authorize exact
@@ -400,34 +423,60 @@ impl Plan {
             .iter()
             .rposition(|l| office_end(&l.text).is_none())
             .map_or(0, |i| i + 1);
-        let closing_sources = lines[closing..].iter().map(|l| sources(analysis, &l.text)).collect::<Vec<_>>();
-        let placed = closing_sources.len() >= 2
-            && closing_sources.windows(2).all(|w| {
-                w[0].iter().flat_map(|a| w[1].iter().filter_map(move |b| signature_pitch(a, b))).count() == 1
-            });
+        //
+        // A signer line follows the line before it when their sources stand
+        // at exactly one aligned pitch, or across a line bridged between two
+        // aligned signers (`bridged_pitches`); the bridged line itself need
+        // not end its role at a Word boundary.
+        let signers = lines
+            .iter()
+            .map(|l| if office_end(&l.text).is_some() { sources(analysis, &l.text) } else { vec![] })
+            .collect::<Vec<_>>();
+        let mut link: Vec<Option<f32>> = (0..lines.len())
+            .map(|i| {
+                let pitches = i
+                    .checked_sub(1)
+                    .map(|p| signers[p].iter().flat_map(|a| signers[i].iter().filter_map(move |b| signature_pitch(a, b))).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                (pitches.len() == 1).then(|| pitches[0])
+            })
+            .collect();
+        let mut bridged = BTreeSet::new();
+        for i in 1..lines.len().saturating_sub(1) {
+            if link[i].is_some() || link[i + 1].is_some() {
+                continue;
+            }
+            let (before, here, after) = (&signers[i - 1], &signers[i], &signers[i + 1]);
+            let found = before
+                .iter()
+                .flat_map(|a| here.iter().flat_map(move |x| after.iter().filter_map(move |c| bridged_pitches(a, x, c))))
+                .collect::<Vec<_>>();
+            if let [(before, after)] = found[..] {
+                (link[i], link[i + 1]) = (Some(before), Some(after));
+                bridged.insert(i);
+            }
+        }
+        let placed = lines.len() - closing >= 2 && (closing + 1..lines.len()).all(|i| link[i].is_some());
         let mut quotes = 0i32;
         let mut lost = false;
-        let mut previous_signatures: Vec<Source> = vec![];
+        let mut previous = false;
         for (i, l) in lines.iter().enumerate() {
-            let signatures = if office_end(&l.text).is_some() {
-                sources(analysis, &l.text)
-            } else { vec![] };
-            let pitches = previous_signatures.iter().flat_map(|a| signatures.iter().filter_map(move |b| signature_pitch(a,b))).collect::<Vec<_>>();
-            let follows = pitches.len() == 1;
+            let signatures = &signers[i];
+            let follows = previous && link[i].is_some();
             if ((quotes == 0 && !lost) || (i >= closing && (quotes <= 0 || placed)))
                 && i > 0
                 && (lines[i - 1].text.ends_with('。') || follows)
-                && !signatures.is_empty() && signatures.iter().all(|s| s.role_boundary)
+                && !signatures.is_empty() && (bridged.contains(&i) || signatures.iter().all(|s| s.role_boundary))
             {
                 plan.line(l, analysis);
-                if follows {
-                    let twips = (pitches[0] * 20.).round() as usize;
+                if let Some(pitch) = link[i].filter(|_| follows) {
+                    let twips = (pitch * 20.).round() as usize;
                     plan.signature_leading.insert(lines[i-1].start, twips);
                     plan.signature_leading.insert(l.start, twips);
                 }
-                previous_signatures = signatures;
+                previous = true;
             } else {
-                previous_signatures.clear();
+                previous = false;
             }
             for c in l.text.chars() {
                 match c {
@@ -677,6 +726,51 @@ mod tests {
         }
         closing_suffix(&source,&moved,&mut quoted);
         assert_eq!(serde_json::to_value(&quoted).unwrap(),before,"quoted officer references are not closing signers");
+    }
+    #[test]
+    fn a_bridged_line_needs_equal_pitches_and_aligned_neighbours() {
+        // Vertical columns 9.96pt apart, as on 20260831g001930004.
+        let column = |x: f32, y0: f32, y1: f32| Source { page: 0, bounds: [x, y0, x + 8., y1], role_boundary: true, spaces: vec![], regular: true };
+        let (a, x, c) = (column(437.3, 676.84, 756.84), column(427.34, 660.84, 724.84), column(417.38, 676.84, 756.84));
+        assert!(!adjacent_signatures(&a, &x) && !adjacent_signatures(&x, &c));
+        let (before, after) = bridged_pitches(&a, &x, &c).unwrap();
+        assert!((before - 9.96).abs() < 0.01 && (after - 9.96).abs() < 0.01);
+        // Off the middle of the two columns.
+        assert!(bridged_pitches(&a, &column(429.34, 660.84, 724.84), &c).is_none());
+        // Neighbours aligned with each other at neither end.
+        assert!(bridged_pitches(&a, &x, &column(417.38, 692.84, 740.84)).is_none());
+        // A neighbour whose role does not end at a Word boundary.
+        assert!(bridged_pitches(&Source { role_boundary: false, ..column(437.3, 676.84, 756.84) }, &x, &c).is_none());
+        // A column clear of the neighbours' band.
+        assert!(bridged_pitches(&a, &column(427.34, 560.84, 624.84), &c).is_none());
+    }
+    #[test]
+    fn an_acting_title_between_aligned_signers_is_its_own_column() {
+        // 「財務大臣臨時代理」 stands in its own column between 「法務大臣　平口　洋」
+        // and 「国務大臣　林　芳正」, aligned with neither; those two are aligned
+        // with each other at twice the column pitch.
+        let a = crate::analyze(include_bytes!("../../kanpo-parser/tests/data/enclosed-warichu/20260831g001930004.pdf"), &[]).unwrap();
+        let mut docs = a.articles.iter().map(|x| Document::from(&x.document)).collect::<Vec<_>>();
+        let leading = apply(&a, &mut docs);
+        let paragraphs = docs
+            .iter()
+            .flat_map(|d| &d.blocks)
+            .filter_map(|b| match b {
+                Block::Paragraph { runs } => Some(runs.iter().filter_map(|r| match r {
+                    Inline::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                }).collect::<String>()),
+                _ => None,
+            })
+            .flat_map(|p| p.split('\n').map(compact).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let from = paragraphs.iter().position(|p| p == "法務大臣平口洋").unwrap();
+        assert_eq!(
+            paragraphs[from..from + 7],
+            ["法務大臣平口洋", "財務大臣臨時代理", "国務大臣林芳正", "厚生労働大臣上野賢一郎", "農林水産大臣鈴木憲和", "経済産業大臣赤澤亮正", "国土交通大臣金子恭之"]
+        );
+        // One column pitch (9.96pt) throughout the group.
+        assert!(leading.iter().flat_map(|l| l.values()).all(|&n| n == 199), "{leading:?}");
     }
     #[test]
     fn dates_are_structural_and_not_tied_to_a_publication_date() {
