@@ -298,3 +298,27 @@ fn open_row_join_keeps_source_scalar_order_or_retains_separate_editable_fragment
         "丙丁"
     );
 }
+
+/// No.4 第３, pages 2–8: the continued cells print running text wrapped at
+/// the cell's right edge, as on page 1. A line set to the edge runs on into
+/// the next; an item (「［５　略］」「６　」) or a line ending short of the
+/// edge starts a new paragraph.
+#[test]
+fn continued_cells_join_lines_wrapped_at_the_cell_edge() {
+    let (_, xhtml, rules) = original();
+    let mut pages = crate::vertical::analyze_pages_with_rules(&xhtml, &rules);
+    restore(&mut pages, &xhtml, &rules);
+    let cell = |page: usize, row: usize| {
+        let t = &pages[page].tables[0];
+        t.cells.iter().find(|c| c.col == 3 && c.row == row).unwrap().text.clone()
+    };
+    let item = cell(1, 0);
+    let paragraphs = item.split('\n').collect::<Vec<_>>();
+    assert!(paragraphs[0].starts_with("４　発信転送を行う機能のみを提供する場合であって、当該発信転送に係る発信元の電気通信番号を"), "{item}");
+    assert!(paragraphs[0].ends_with("は、１及び２の規定は適用しない。"), "{item}");
+    assert_eq!(paragraphs[1], "［５　略］");
+    assert!(paragraphs[2].starts_with("６　") && paragraphs[2].ends_with("当該機能の提供について５の規定は適用しない。"), "{item}");
+    assert_eq!(paragraphs[3], "［７　略］");
+    let first = cell(1, 1);
+    assert!(first.starts_with("第１　重要通信の取扱いについては、次のとおりとする。\n１　利用者が緊急通報を行うことが可能であること。ただし、"), "{first}");
+}
