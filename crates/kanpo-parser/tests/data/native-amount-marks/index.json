@@ -1204,8 +1204,8 @@
       "PDF_sha256": "2cba43770ddac39eac7c3a09dc9bbdc916c8f9f8c8d0c2fe7f2cefc008af7ec8",
       "baseline": "baseline/20260902g001960127.json",
       "expected": "expected/20260902g001960127.json",
-      "baseline_Analysis_sha256": "16a14efa3ba3dc0f19d5a7f27401f32819d19ec2b7e349b9fc99ee5a73296b11",
-      "expected_Analysis_sha256": "109f3803982458a205425969ea2cc84dcfb4a856f8153ea68d32a863c43a3db1",
+      "baseline_Analysis_sha256": "11469cfa53e243431caa3b5459a649571efe06fe4f03908e4548270c3d10be3e",
+      "expected_Analysis_sha256": "72962a60e032c6e6b11d35e96cd510858aa115421d02286027022f68373cf9e8",
       "placements": [
         {
           "page": 0,
