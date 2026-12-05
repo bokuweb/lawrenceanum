@@ -306,6 +306,35 @@ fn line_ids(l: &Line) -> Vec<usize> {
         .copied()
         .collect()
 }
+/// A cell's printed lines (in baseline order) as its text. A line set to
+/// the cell's right edge (within two em, as `horizontal::wrapped` reads the
+/// first page of a table) wraps on into the next, unless it is numeric or
+/// shorter than four characters, or the next line starts an item
+/// (「４　」「（１）」「［略］」) or a labelled field (「所在地：」).
+fn cell_text(pieces: &[(f64, usize, String, Vec<usize>)], right: f32, p: &PageTrace) -> String {
+    let mut out = String::new();
+    for (k, (_, _, text, _)) in pieces.iter().enumerate() {
+        if k > 0 {
+            let (prev, prev_ids) = (&pieces[k - 1].2, &pieces[k - 1].3);
+            let boxes = prev_ids.iter().map(|id| p.words[*id].source_box);
+            let end = boxes.clone().map(|b| b[2]).fold(f32::NEG_INFINITY, f32::max);
+            let em = boxes.map(|b| b[3] - b[1]).fold(f32::INFINITY, f32::min).max(1.);
+            let chars = prev.chars().filter(|c| !c.is_whitespace()).count();
+            let numeric = prev.chars().filter(|c| c.is_ascii_digit()).count() * 2 >= chars;
+            let labelled = text.chars().take(8).any(|c| c == '：' || c == ':');
+            let wrapped = chars >= 4
+                && !numeric
+                && right - end <= em * 2.
+                && !labelled
+                && !crate::vertical::starts_item(text);
+            if !wrapped {
+                out.push('\n');
+            }
+        }
+        out.push_str(text);
+    }
+    out
+}
 fn source_text(ids: &[usize], p: &PageTrace) -> String {
     let mut out = String::new();
     let mut prior: Option<usize> = None;
@@ -513,11 +542,7 @@ fn recover(lines: &[Line], p: &PageTrace, g: &Grid, scene: &Scene) -> Option<(Ve
             y0: b[1],
             x1: b[2],
             y1: b[3],
-            text: pieces[i]
-                .iter()
-                .map(|v| v.2.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
+            text: cell_text(&pieces[i], b[2], p),
             words: pieces[i].iter().flat_map(|v| v.3.iter().copied()).collect(),
         });
     }

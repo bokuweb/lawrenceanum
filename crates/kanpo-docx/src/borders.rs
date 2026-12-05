@@ -20,7 +20,10 @@ enum Edge {
     Top,
     Bottom,
 }
+/// Per edge: 0 for no border (`nil`), [`SOLID`] for an explicit single rule,
+/// otherwise a dashed border of that width in eighths of a point.
 type Edges = BTreeMap<Edge, u8>;
+const SOLID: u8 = u8::MAX;
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct CellPlan(BTreeMap<(usize, usize), Edges>);
 #[derive(Clone)]
@@ -49,6 +52,9 @@ pub(crate) struct Segment {
     pub size: u8,
     /// Bounds of the closed dashed rectangle this side belongs to, if any.
     frame: Option<[f64; 4]>,
+    /// Whether the low and high end (along the line) meet another dashed
+    /// line at a corner of a frame.
+    corners: [bool; 2],
 }
 
 fn canonical(t: &NestedTable) -> NestedTable {
@@ -201,8 +207,48 @@ fn opaque(draw: &kanpo_pdf::PathDraw) -> bool {
     }
     true
 }
-fn segments(source: &kanpo_pdf::XObjectPageSources) -> Vec<Segment> {
-    dashed_lines(source, false)
+/// The dashed lines that can give table cells an edge: the lines of a path
+/// drawing two or more, and a line drawn alone (`lines`) when it is a side of
+/// a frame, meeting another dashed line at a corner or facing a parallel line
+/// of the same span (a frame left open over a page break). A dashed underline
+/// is neither. An end turning a corner may stop short of the cell corner: the
+/// frame runs just outside the rules it follows.
+fn segments(source: &kanpo_pdf::XObjectPageSources, lines: &[Segment]) -> Vec<Segment> {
+    let axis = |s: &Segment| usize::from((s.a[0] - s.b[0]).abs() <= 0.01);
+    let span = |s: &Segment| {
+        let k = axis(s);
+        (s.a[k].min(s.b[k]), s.a[k].max(s.b[k]))
+    };
+    let meets = |p: [f64; 2], s: &Segment| {
+        let u = lines.iter().filter(|u| axis(u) != axis(s) && u.size == s.size);
+        u.into_iter().any(|u| {
+            let k = axis(u);
+            let (lo, hi) = span(u);
+            (p[1 - k] - u.a[1 - k]).abs() <= 1. && p[k] >= lo - 1. && p[k] <= hi + 1.
+        })
+    };
+    let with_corners = |s: Segment| {
+        let k = axis(&s);
+        let (lo, hi) = span(&s);
+        let end = |v: f64| {
+            let mut p = s.a;
+            p[k] = v;
+            meets(p, &s)
+        };
+        Segment {
+            corners: [end(lo), end(hi)],
+            ..s
+        }
+    };
+    let drawn = dashed_lines(source, false).into_iter().map(with_corners).collect::<Vec<_>>();
+    let sides = crate::block_frames::rects(lines);
+    let alone = lines.iter().map(|&s| with_corners(s)).filter(|s| {
+        let line = kanpo_pdf::dashed_frames::DashedLine { a: s.a, b: s.b, size: s.size };
+        let same = |d: &Segment| axis(d) == axis(s) && (d.a[1 - axis(s)] - s.a[1 - axis(s)]).abs() <= 0.01 && span(d) == span(s);
+        !drawn.iter().any(same) && (s.corners.contains(&true) || sides.iter().any(|f| f.has_side(&line)))
+    });
+    let alone = alone.collect::<Vec<_>>();
+    drawn.into_iter().chain(alone).collect()
 }
 /// The page's opaque black dashed lines, joined where drawn in pieces. With
 /// `lone`, a path of a single dashed line counts too: a frame around a block
@@ -283,6 +329,7 @@ pub(crate) fn dashed_lines(source: &kanpo_pdf::XObjectPageSources, lone: bool) -
                         b,
                         size,
                         frame: None,
+                        corners: [false; 2],
                     });
                 }
             }
@@ -370,6 +417,7 @@ fn clip_box(clips: &[kanpo_pdf::ImageSourceClip]) -> Option<Option<[f64; 4]>> {
                 b: p[1],
                 size: 0,
                 frame: None,
+                corners: [false; 2],
             })
             .collect::<Vec<_>>();
         let r = rectangle(&sides)?;
@@ -484,12 +532,13 @@ fn covers(s: Segment, edge: Edge, b: [f64; 4], tol: f64) -> bool {
         Edge::Bottom => (1, b[3], b[0], b[2]),
     };
     let flow = 1 - axis;
-    // Only a validated cell frame may stop short of a cell corner.
-    let slack = if s.frame.is_some() { tol } else { 0.01 };
+    // Only a validated cell frame, or an end turning a frame's corner, may
+    // stop short of a cell corner.
+    let slack = |end: usize| if s.frame.is_some() || s.corners[end] { tol } else { 0.01 };
     (s.a[axis] - s.b[axis]).abs() <= 0.01
         && (s.a[axis] - pos).abs() <= tol
-        && s.a[flow].min(s.b[flow]) <= lo + slack
-        && s.a[flow].max(s.b[flow]) >= hi - slack
+        && s.a[flow].min(s.b[flow]) <= lo + slack(0)
+        && s.a[flow].max(s.b[flow]) >= hi - slack(1)
 }
 /// Rows the parser cut inside one ruled source row (to keep an amount on its
 /// account's line) share that row's frame. The source draws no rule between
@@ -777,7 +826,7 @@ impl Borders {
         let (frames, sides) = crate::block_frames::find(analysis, &lines);
         out.frames = frames;
         for (((source, page), frames), lines) in sources.iter().zip(&analysis.pages).zip(&sides).zip(&lines) {
-            let segments = segments(source);
+            let segments = segments(source, lines);
             let rules = kanpo_pdf::page_rules(source.page());
             let off_frames = |s: &&Segment| !frames.iter().any(|&f| on_side(s, f));
             let unframed = segments.iter().filter(off_frames).copied().collect::<Vec<_>>();
@@ -931,7 +980,7 @@ impl CellPlan {
         for (&(r0, c0), edges) in &self.0 {
             let (_, _, rs, cs) = owner(r0, c0);
             for (&edge, &size) in edges {
-                if size == 0 {
+                if size == 0 || size == SOLID {
                     continue;
                 }
                 let (facing, slots): (Edge, Vec<(usize, usize)>) = match edge {
@@ -950,12 +999,34 @@ impl CellPlan {
                     _ => continue,
                 };
                 for (r, c) in slots {
-                    let (nr, nc, _, _) = owner(r, c);
+                    let (nr, nc, nrs, ncs) = owner(r, c);
                     out.0
                         .entry((nr, nc))
                         .or_default()
                         .entry(facing)
                         .or_insert(0);
+                    // The neighbour's side runs on past the dashed side: the
+                    // cells beside that part keep the rule the neighbour gives
+                    // up, drawn explicitly so the `nil` does not erase it.
+                    let (row, col) = match edge {
+                        Edge::Bottom => (r0 + rs - 1, c0),
+                        Edge::Right => (r0, c0 + cs - 1),
+                        _ => (r0, c0),
+                    };
+                    let beside: Vec<(usize, usize)> = match edge {
+                        Edge::Left | Edge::Right => (nr..nr + nrs)
+                            .filter(|r| !(r0..r0 + rs).contains(r))
+                            .map(|r| (r, col))
+                            .collect(),
+                        Edge::Top | Edge::Bottom => (nc..nc + ncs)
+                            .filter(|c| !(c0..c0 + cs).contains(c))
+                            .map(|c| (row, c))
+                            .collect(),
+                    };
+                    for (r, c) in beside {
+                        let (br, bc, _, _) = owner(r, c);
+                        out.0.entry((br, bc)).or_default().entry(edge).or_insert(SOLID);
+                    }
                 }
             }
         }
@@ -984,6 +1055,8 @@ impl CellPlan {
             };
             borders = borders.set(if size == 0 {
                 TableCellBorder::new(side).border_type(BorderType::Nil)
+            } else if size == SOLID {
+                TableCellBorder::new(side)
             } else {
                 TableCellBorder::new(side)
                     .border_type(BorderType::Dashed)
@@ -1010,6 +1083,7 @@ mod tests {
             b: [8., 80.],
             size: 3,
             frame: None,
+            corners: [false; 2],
         };
         assert!(covers(left, Edge::Left, b, 2.8));
         assert!(!covers(
@@ -1144,7 +1218,7 @@ mod tests {
         let source = kanpo_parser::media::analyze_pdf(pdf).unwrap();
         let pages = kanpo_pdf::extract_pages_with_xobject_sources(pdf).unwrap();
         let page = &source.source_layout.pages[1];
-        let segments = segments(&pages[1]);
+        let segments = segments(&pages[1], &dashed_lines(&pages[1], true));
         let mut bounds = segments.iter().filter_map(|s| s.frame).collect::<Vec<_>>();
         assert_eq!(bounds.len(), 8, "two closed frames of four sides");
         bounds.dedup();
@@ -1193,6 +1267,7 @@ mod tests {
             b,
             size: 2,
             frame: None,
+            corners: [false; 2],
         };
         let square = [
             side([0., 0.], [10., 0.]),
@@ -1351,6 +1426,11 @@ mod tests {
         assert_eq!(side(1, 2, Edge::Left), Some(0));
         assert_eq!(side(2, 1, Edge::Top), Some(2));
         assert_eq!(side(1, 1, Edge::Left), Some(2));
+        // The merged owner gives up its rule along all three rows, but the
+        // dashed side covers only row 1: the cells beside rows 0 and 2 draw
+        // that rule themselves.
+        assert_eq!(side(0, 1, Edge::Left), Some(SOLID));
+        assert_eq!(side(2, 1, Edge::Left), Some(SOLID));
         // The framed cell's own sides and unrelated cells are unchanged.
         assert_eq!(cleared.0.get(&(1, 1)), plan.0.get(&(1, 1)));
         assert!(cleared.0.get(&(0, 2)).is_none());

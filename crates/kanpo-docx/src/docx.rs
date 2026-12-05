@@ -1087,6 +1087,49 @@ mod tests {
         }
     }
 
+    /// No.4 第３ 変更後: the frame around 固定電話番号 widens at the foot of
+    /// the ワイヤレス固定電話 row (p.18) to take in the last two columns. That
+    /// row's third column has the frame's dashed left side and, with the
+    /// fourth, its dashed step at the bottom. Below the step the frame is open
+    /// and the column rule is solid again.
+    #[test]
+    fn a_frame_that_widens_at_a_row_dashes_that_row_s_edges() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-04.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let borders = |needle: &str| {
+            doc.split("<w:tc>")
+                .filter(|c| c.contains(needle) && !c.contains("<w:tbl>"))
+                .map(|c| c.split("</w:tcBorders>").next().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        };
+        let has = |b: &str, side: &str, val: &str| b.contains(&format!("<w:{side} w:val=\"{val}\""));
+        let wireless = borders("ワイヤレス固定電話及び当該役務");
+        assert_eq!(wireless.len(), 2, "one cell per 変更後/変更前 side");
+        assert!(has(&wireless[0], "left", "dashed") && has(&wireless[0], "bottom", "dashed"), "{}", wireless[0]);
+        let mobile = borders("モバイル網固定電話及び当該役務");
+        assert_eq!(mobile.len(), 1);
+        assert!(has(&mobile[0], "top", "dashed") && has(&mobile[0], "left", "single"), "{}", mobile[0]);
+    }
+
+    /// No.9 p.9: the table continued from p.8 starts with a rule across all its
+    /// columns; a dashed frame runs over all but the first. The merged ［略］
+    /// cell above gives up its rule for the frame's side, so the first
+    /// column's cell draws the rule itself.
+    #[test]
+    fn a_rule_beside_a_dashed_side_survives_the_neighbour_giving_it_up() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-09.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let cells = doc
+            .split("<w:tc>")
+            .filter(|c| c.contains("二十　シングルキャリア") && !c.contains("<w:tbl>"))
+            .map(|c| c.split("</w:tcBorders>").next().unwrap_or(""))
+            .collect::<Vec<_>>();
+        assert_eq!(cells.len(), 2, "one cell per 改正後/改正前 side");
+        for b in cells {
+            assert!(b.contains("<w:top w:val=\"single\""), "{b}");
+        }
+    }
+
     /// No.11 table 4: a dashed frame starts in the middle of the table, at the
     /// row 三〇MHz以上…, in both 新旧 fields and runs over the page breaks to
     /// the table's end, then on around the note after it. The table stays one
