@@ -38,6 +38,9 @@ pub enum Inline {
 pub struct Table {
     pub rows: Vec<Vec<Vec<Inline>>>,
     pub merges: Vec<model::CellMerge>,
+    /// See [`model::NestedTable::seams`].
+    #[serde(skip)]
+    pub seams: Vec<usize>,
 }
 impl From<&model::NestedTable> for Table {
     fn from(table: &model::NestedTable) -> Self {
@@ -48,6 +51,7 @@ impl From<&model::NestedTable> for Table {
                 .map(|r| r.iter().map(|c| inlines(c)).collect())
                 .collect(),
             merges: table.merges.clone(),
+            seams: table.seams.clone(),
         }
     }
 }
@@ -288,12 +292,12 @@ pub(super) fn insert_stream(
 // Full table shape/text comparison excludes only annotations and Run grouping.
 // Repeated equal tables are ambiguous and must be rejected by the caller.
 fn same_table(a: &Table, b: &model::NestedTable) -> bool {
-    if a.merges != b.merges || a.rows.len() != b.rows.len() {
+    if a.merges != b.merges || a.seams != b.seams || a.rows.len() != b.rows.len() {
         return false;
     }
     a.rows.iter().zip(&b.rows).all(|(ar,br)|ar.len()==br.len()&&ar.iter().zip(br).all(|(ac,bc)|{
-        let rich=Table{rows:vec![vec![ac.clone()]],merges:vec![]};
-        let plain=Table::from(&model::NestedTable{rows:vec![vec![bc.clone()]],merges:vec![]});
+        let rich=Table{rows:vec![vec![ac.clone()]],merges:vec![],seams:vec![]};
+        let plain=Table::from(&model::NestedTable{rows:vec![vec![bc.clone()]],merges:vec![],seams:vec![]});
         fn shape(table:&Table)->serde_json::Value{
             serde_json::json!({"merges":table.merges,"rows":table.rows.iter().map(|r|r.iter().map(|c|{
                 let mut parts=Vec::new();let mut s=String::new();

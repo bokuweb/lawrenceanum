@@ -60,6 +60,7 @@ pub(crate) struct Segment {
 fn canonical(t: &NestedTable) -> NestedTable {
     NestedTable {
         merges: t.merges.clone(),
+        seams: t.seams.clone(),
         rows: t
             .rows
             .iter()
@@ -1006,6 +1007,15 @@ impl CellPlan {
     /// weight 2) wins over it (MS-OE376 §2.4.63). Give each neighbour facing a
     /// dashed side no border there instead: `nil` loses to any border, while
     /// the neighbour's other cells keep their default rules.
+    /// Whether the cell owned at `here`, set on the row after the cell owned
+    /// at `above`, can join it as one cell without losing a side: no rule
+    /// between the two, and the same sides along the rows.
+    pub fn continues(&self, above: (usize, usize), here: (usize, usize)) -> bool {
+        let edges = |k| self.0.get(&k).cloned().unwrap_or_default();
+        let (a, h) = (edges(above), edges(here));
+        let sides = |e: &Edges| e.iter().filter(|(k, _)| matches!(k, Edge::Left | Edge::Right)).map(|(k, v)| (*k, *v)).collect::<Vec<_>>();
+        above == here || !h.contains_key(&Edge::Top) && !a.contains_key(&Edge::Bottom) && sides(&a) == sides(&h)
+    }
     pub fn clear_neighbours(&self, merges: &[CellMerge], rows: usize, cols: usize) -> Self {
         let owner = |r: usize, c: usize| -> (usize, usize, usize, usize) {
             merges

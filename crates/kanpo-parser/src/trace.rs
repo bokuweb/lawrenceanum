@@ -98,7 +98,7 @@ impl Table {
                 });
             }
         }
-        NestedTable { rows, merges }
+        NestedTable { rows, merges, seams: Vec::new() }
     }
 }
 

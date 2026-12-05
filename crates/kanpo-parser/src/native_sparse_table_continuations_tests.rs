@@ -275,6 +275,7 @@ fn open_row_join_keeps_source_scalar_order_or_retains_separate_editable_fragment
     let table = |texts: [&str; 3]| NestedTable {
         rows: vec![texts.into_iter().map(|s| vec![Run::plain(s)]).collect()],
         merges: vec![],
+        seams: vec![],
     };
     let a = table(["甲", "乙", "丙"]);
     let mut joined = a.clone();

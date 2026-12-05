@@ -543,6 +543,7 @@ fn underline_runs_preserve_nested_tables_all_text_and_existing_styles() {
             table: Some(NestedTable {
                 rows: vec![vec![vec![Run::plain("丙丁")]]],
                 merges: vec![],
+                seams: vec![],
             }),
         },
         Run::plain("戊"),

@@ -82,6 +82,7 @@ fn table_run(n: &str) -> Run {
         table: Some(crate::model::NestedTable {
             rows: vec![vec![vec![Run::plain(n)]]],
             merges: vec![],
+            seams: vec![],
         }),
     }
 }

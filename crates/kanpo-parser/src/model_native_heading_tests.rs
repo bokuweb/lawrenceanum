@@ -8,6 +8,7 @@ fn an_outline_prefix_with_a_typed_table_keeps_its_cell_material() {
     let table = NestedTable {
         rows: vec![vec![vec![run("原本のセル")]]],
         merges: vec![],
+        seams: vec![],
     };
     let mut prefix = row("第一章　表のある欄", "第一章　表のある欄");
     prefix.after_table = Some(table.clone());
