@@ -307,6 +307,104 @@ pub(crate) fn source(
         .collect()
 }
 
+/// The cells of `table` whose lines all start at the cell's inset and leave
+/// more room after them than before: set from the start of the cell, not
+/// in its middle. [`infer`] leaves them undecided where a line fills its
+/// cell (「上限（パー」 over 「セント）」) or the room after is under two ems
+/// (「目的使用」 in a cell of six); a caption written centred by default
+/// needs the answer. A line's lead is at most three quarters of an em, the
+/// leads agree, and one line at least leaves three quarters of an em more
+/// after it than before it. A cell set with spaces between its letters is
+/// not judged.
+pub(crate) fn start_set(table: &Table, page: &PageTrace, axis: usize) -> std::collections::BTreeSet<(usize, usize)> {
+    let mut out = std::collections::BTreeSet::new();
+    for c in &table.cells {
+        let Some((bounds, words, false)) = placed(c, page, axis) else { continue };
+        if infer(bounds, &words, axis).is_some() {
+            continue;
+        }
+        let Some((em, lines)) = lines(bounds, &words, axis) else { continue };
+        let lead = |l: &CellLine| l.0 - bounds[axis];
+        let trail = |l: &CellLine| bounds[axis + 2] - l.1;
+        if lines.iter().all(|l| l.2 && lead(l) <= 0.75 * em && (lead(l) - lead(&lines[0])).abs() <= 0.2 * em)
+            && lines.iter().any(|l| trail(l) - lead(l) >= 0.75 * em)
+        {
+            out.insert((c.row, c.col));
+        }
+    }
+    out
+}
+
+/// Where the lines of a cell stand across its reading axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Across {
+    /// Against the side the lines start from (the top of a horizontal
+    /// table), with room for more lines after them.
+    Start,
+    /// In the middle, with room on both sides.
+    Middle,
+}
+
+/// How the cells of `table` set their lines across the reading axis, where
+/// the page shows it. A cell of one row shows it beside a cell of that row
+/// whose lines take three quarters of an em more room: with no more room
+/// before its lines than that cell keeps it stands at the start, with as
+/// much more before as after in the middle. A cell merged over several rows
+/// stands at the start when it keeps no more room before its lines than the
+/// cells that start in its first row and an em more after them, and in the
+/// middle when it keeps as much room after its lines as before, more than
+/// those cells. A cell that fills its row shows neither.
+pub(crate) fn across(table: &Table, page: &PageTrace, axis: usize) -> BTreeMap<(usize, usize), Across> {
+    if axis > 1 {
+        return BTreeMap::new();
+    }
+    let cross = 1 - axis;
+    // Per measured cell: its row and rows spanned, em, and the room before
+    // and after its lines and the room they take.
+    let mut cells = vec![];
+    for c in &table.cells {
+        let Some((bounds, words, _)) = placed(c, page, axis) else { continue };
+        let Some((em, _)) = lines(bounds, &words, axis) else { continue };
+        let lo = words.iter().map(|b| b[cross]).fold(f32::INFINITY, f32::min);
+        let hi = words.iter().map(|b| b[cross + 2]).fold(f32::NEG_INFINITY, f32::max);
+        // Horizontal lines start from the top of their cell, vertical lines
+        // from its right.
+        let (before, after) = if axis == 0 { (lo - bounds[1], bounds[3] - hi) } else { (bounds[2] - hi, lo - bounds[0]) };
+        cells.push(((c.row, c.col), c.rowspan, em, before, after, hi - lo));
+    }
+    cells
+        .iter()
+        .filter_map(|&(key, rowspan, em, before, after, room)| {
+            let (before, after) = if rowspan > 1 {
+                let inset = cells.iter().filter(|o| o.0 .0 == key.0).map(|o| o.3).fold(f32::INFINITY, f32::min);
+                return if before - inset <= 0.2 * em && after - before >= em {
+                    Some((key, Across::Start))
+                } else if (before - after).abs() <= 0.25 * em && before - inset >= 0.3 * em {
+                    Some((key, Across::Middle))
+                } else {
+                    None
+                };
+            } else {
+                let fullest = cells
+                    .iter()
+                    .filter(|o| o.0 .0 == key.0 && o.1 == 1)
+                    .max_by(|a, b| a.5.total_cmp(&b.5))?;
+                if fullest.5 - room < 0.75 * em {
+                    return None;
+                }
+                (before - fullest.3, after - fullest.4)
+            };
+            if before.abs() <= 0.2 * em && after >= 0.6 * em {
+                Some((key, Across::Start))
+            } else if (before - after).abs() <= 0.25 * em && before >= 0.3 * em {
+                Some((key, Across::Middle))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// The cells of `table` that look centred but continue the outline of their
 /// column one or more ems in ([`indented`]): `source` gives them no
 /// alignment, and their lines stand on the column's grid.

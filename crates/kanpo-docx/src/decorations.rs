@@ -429,7 +429,9 @@ impl Styles {
     /// measured between. Where the text already has full-width spaces there,
     /// they are kept and widened to the source width (「法律第　号」 printed
     /// three characters wide becomes 「法律第　　　号」); any other whitespace
-    /// stays as written.
+    /// stays as written. A blank between two underlined characters is
+    /// underlined as the page's rule runs across it or stops, where the page
+    /// shows that.
     pub fn place_gaps(&self, field: Field, line: Vec<(String, bool)>) -> Vec<(String, bool)> {
         let Some(state) = self.fields[index(field)].as_ref() else {
             return line;
@@ -467,15 +469,42 @@ impl Styles {
                     if let (Some(gap), Some((before, before_style)), Some(written)) =
                         (gaps.get(&(index(field), position)), previous, written)
                     {
+                        // Between two underlined characters the page
+                        // shows whether the rule runs on across the blank
+                        // (`spacing::ruled`): the whole blank, the spaces
+                        // already written too, is then styled as the rule
+                        // runs.
+                        let ruled = gap.ruled.filter(|_| before_style && style);
+                        let restyle = ruled.is_some_and(|r| written > 0 && space_style != Some(r));
                         if before == gap.before
                             && c == gap.after
-                            && written < gap.spaces
+                            && (written < gap.spaces || restyle)
                             && position > 0
                             && expected.get(position - 1) == Some(&gap.before)
                             && expected.get(position) == Some(&gap.after)
                         {
-                            let blank = "\u{3000}".repeat(gap.spaces - written);
-                            let target = space_style.unwrap_or(before_style && style);
+                            let target = ruled.unwrap_or_else(|| space_style.unwrap_or(before_style && style));
+                            let mut n = gap.spaces.saturating_sub(written);
+                            if restyle {
+                                let mut left = written;
+                                while left > 0 && own.ends_with('\u{3000}') {
+                                    own.pop();
+                                    (left, n) = (left - 1, n + 1);
+                                }
+                                while left > 0 {
+                                    match out.last_mut() {
+                                        Some((t, _)) if own.is_empty() && t.ends_with('\u{3000}') => {
+                                            t.pop();
+                                            (left, n) = (left - 1, n + 1);
+                                            if t.is_empty() {
+                                                out.pop();
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                            let blank = "\u{3000}".repeat(n);
                             if target == style {
                                 own.push_str(&blank);
                             } else {
@@ -715,7 +744,7 @@ mod tests {
         let mut source = SourceStyles::default();
         source.fields[0] = Some(SourceField { expected: "甲乙".into(), double: vec![false, false] });
         let styles = source.bind(&[document("甲乙")]);
-        let gap = crate::spacing::LineGap { field: Field::Paragraph, position: 1, spaces: 4, before: '甲', after: '乙' };
+        let gap = crate::spacing::LineGap { field: Field::Paragraph, position: 1, spaces: 4, before: '甲', after: '乙', ruled: None };
         styles.set_gaps(&["甲乙".into(), String::new(), String::new()], vec![gap]);
         assert_eq!(
             styles.place_gaps(Field::Paragraph, vec![("甲".into(), true), ("　".into(), false), ("乙".into(), true)]),
@@ -808,6 +837,39 @@ mod tests {
         assert!(
             missing.finish().is_err(),
             "incomplete cell maps cannot authorize a source permutation"
+        );
+    }
+
+    #[test]
+    fn a_blank_between_underlined_characters_is_underlined_as_the_page_s_rule_runs() {
+        let mut source = SourceStyles::default();
+        source.fields[0] = Some(SourceField { expected: "甲乙".into(), double: vec![false, false] });
+        let styles = source.bind(&[document("甲乙")]);
+        let gap = |ruled| crate::spacing::LineGap { field: Field::Paragraph, position: 1, spaces: 4, before: '甲', after: '乙', ruled };
+        let streams = ["甲乙".to_string(), String::new(), String::new()];
+        let spaced = || vec![("甲".to_string(), true), ("　".to_string(), false), ("乙".to_string(), true)];
+        let solid = || vec![("甲".to_string(), true), ("乙".to_string(), true)];
+        // One rule under both characters and the blank: the space the text
+        // keeps is underlined with the blanks that widen it.
+        styles.set_gaps(&streams, vec![gap(Some(true))]);
+        assert_eq!(styles.place_gaps(Field::Paragraph, spaced()), vec![("甲".into(), true), ("　　　　乙".into(), true)]);
+        assert_eq!(styles.place_gaps(Field::Paragraph, solid()), vec![("甲".into(), true), ("　　　　乙".into(), true)]);
+        // A rule under each character and none under the blank.
+        styles.set_gaps(&streams, vec![gap(Some(false))]);
+        assert_eq!(
+            styles.place_gaps(Field::Paragraph, spaced()),
+            vec![("甲".into(), true), ("　".into(), false), ("　　　".into(), false), ("乙".into(), true)]
+        );
+        assert_eq!(styles.place_gaps(Field::Paragraph, solid()), vec![("甲".into(), true), ("　　　　".into(), false), ("乙".into(), true)]);
+        // A blank already as wide as printed is restyled too.
+        styles.set_gaps(&streams, vec![crate::spacing::LineGap { spaces: 1, ..gap(Some(true)) }]);
+        assert_eq!(styles.place_gaps(Field::Paragraph, spaced()), vec![("甲".into(), true), ("　乙".into(), true)]);
+        // The rule says nothing about a blank beside a character that is
+        // not underlined.
+        styles.set_gaps(&streams, vec![gap(Some(true))]);
+        assert_eq!(
+            styles.place_gaps(Field::Paragraph, vec![("甲".into(), true), ("　".into(), false), ("乙".into(), false)]),
+            vec![("甲".into(), true), ("　".into(), false), ("　　　乙".into(), false)]
         );
     }
 }

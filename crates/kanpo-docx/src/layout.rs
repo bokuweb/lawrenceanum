@@ -2,7 +2,7 @@
 use kanpo_parser::{model::NestedTable, trace::Table};
 #[path = "alignment.rs"]
 mod alignment;
-pub(crate) use alignment::{indented_cells, Alignment};
+pub(crate) use alignment::{indented_cells, Across, Alignment};
 #[path = "column_grid.rs"]
 mod column_grid;
 
@@ -145,6 +145,9 @@ impl<'a> Layout<'a> {
     fn fragments(&self, t: &NestedTable) -> Vec<(usize, &'a Table, &'a kanpo_parser::trace::PageTrace, usize)> {
         let mut out = vec![];
         let mut later = vec![];
+        // The fragments that spell the first rows of `t` and no other rows,
+        // without cut rows of their own.
+        let mut opening = vec![];
         let compact = |s: String| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         for page in self.pages.unwrap_or_default() {
             for source in page
@@ -209,11 +212,23 @@ impl<'a> Layout<'a> {
                     (&[start], axis, partial) if start > 0 && !blank => {
                         later.extend(axis.or(partial).map(|axis| (start, source, page, axis)))
                     }
+                    (&[0], Some(axis), _) if !blank => opening.push((0, source, page, axis)),
                     _ => {}
                 }
             }
         }
         if !out.iter().any(|f| f.1.rows == t.rows.len()) {
+            // A table continued over breaks whose first fragment has ruled
+            // rows: that fragment is read too when it and the later ones
+            // hold every row of `t` once, in order.
+            if let ([first], true) = (&opening[..], out.is_empty()) {
+                let mut rest = later.iter().map(|f| (f.0, f.1.rows)).collect::<Vec<_>>();
+                rest.sort();
+                let mut at = first.1.rows;
+                if !rest.is_empty() && rest.iter().all(|&(start, rows)| start == std::mem::replace(&mut at, start + rows)) && at == t.rows.len() {
+                    out.push(*first);
+                }
+            }
             out.extend(later);
         }
         out
@@ -223,11 +238,34 @@ impl<'a> Layout<'a> {
         &self,
         t: &NestedTable,
     ) -> std::collections::BTreeMap<(usize, usize), Alignment> {
+        // A caption row is written centred unless the page shows another
+        // alignment: there a cell set from its start is aligned so too.
+        let captions = header_rows(t);
         let candidates = self
             .fragments(t)
             .into_iter()
             .map(|(start, source, page, axis)| {
-                let map = alignment::source(source, page, axis);
+                let mut map = alignment::source(source, page, axis);
+                for key in alignment::start_set(source, page, axis) {
+                    if key.0 + start < captions {
+                        map.entry(key).or_insert(Alignment::Left);
+                    }
+                }
+                (start..start + source.rows, map.into_iter().map(|((r, c), v)| ((r + start, c), v)).collect())
+            })
+            .collect::<Vec<_>>();
+        agreed(candidates)
+    }
+
+    /// Where each cell of `t` sets its lines across the reading axis
+    /// ([`alignment::across`]), where every fragment holding the cell's row
+    /// shows the same.
+    pub fn across(&self, t: &NestedTable) -> std::collections::BTreeMap<(usize, usize), Across> {
+        let candidates = self
+            .fragments(t)
+            .into_iter()
+            .map(|(start, source, page, axis)| {
+                let map = alignment::across(source, page, axis);
                 (start..start + source.rows, map.into_iter().map(|((r, c), v)| ((r + start, c), v)).collect())
             })
             .collect::<Vec<_>>();
@@ -276,6 +314,90 @@ impl<'a> Layout<'a> {
         agreed(candidates)
     }
 
+    /// The original table that opens `t`, with its page and reading axis:
+    /// the one table of the document whose rows, not all blank, spell the
+    /// first rows of `t` cell by cell and whose merged cells are those of
+    /// `t` as far as its rows reach (a cell merged over the break that ends
+    /// the fragment goes on in the next one).
+    fn opening(&self, t: &NestedTable) -> Option<(&'a Table, &'a kanpo_parser::trace::PageTrace, usize)> {
+        let compact = |s: String| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let mut found = vec![];
+        for page in self.pages? {
+            for source in page.regions.iter().flat_map(|r| &r.lines).filter_map(|l| l.table.as_ref()) {
+                let own = source.to_nested();
+                let n = own.rows.len();
+                if n == 0 || n > t.rows.len() || source.cells.iter().all(|c| c.text.trim().is_empty()) {
+                    continue;
+                }
+                let merges = t
+                    .merges
+                    .iter()
+                    .filter(|m| m.row < n)
+                    .map(|m| kanpo_parser::model::CellMerge { rowspan: m.rowspan.min(n - m.row), ..*m })
+                    .filter(|m| m.rowspan > 1 || m.colspan > 1)
+                    .collect::<Vec<_>>();
+                if own.merges != merges
+                    || own.rows.iter().zip(&t.rows).any(|(a, b)| {
+                        a.len() != b.len()
+                            || a.iter().zip(b).any(|(a, b)| {
+                                b.iter().any(|r| r.table.is_some())
+                                    || compact(a.iter().map(|r| r.text.as_str()).collect())
+                                        != compact(b.iter().map(|r| r.text.as_str()).collect())
+                            })
+                    })
+                {
+                    continue;
+                }
+                let mut transposed = source.clone();
+                for c in &mut transposed.cells {
+                    c.x0 = c.y0;
+                    c.x1 = c.y1;
+                }
+                let axis = match (column_edges(source).is_some(), column_edges(&transposed).is_some()) {
+                    (true, _) => Some(0),
+                    (false, true) => Some(1),
+                    _ => match (known_edges(source), known_edges(&transposed)) {
+                        (true, false) => Some(0),
+                        (false, true) => Some(1),
+                        _ => None,
+                    },
+                };
+                found.push((source, page, axis));
+            }
+        }
+        match &found[..] {
+            &[(source, page, Some(axis))] => Some((source, page, axis)),
+            _ => None,
+        }
+    }
+
+    /// How far inside its column the page sets table `t`, in ems before
+    /// and after it along the lines of `column`, the original column of the
+    /// text the table is written in: the table's first rule stands one or
+    /// more whole ems (the em of the table's text) past the column's top,
+    /// and its last rule whole ems before the column's end, or level with
+    /// it. `None` unless the original table that opens `t`
+    /// ([`Layout::opening`]) stands on the page and along the axis of
+    /// `column`, or when its first rule is off the em grid or further in
+    /// than a provision is indented.
+    pub fn insets(&self, t: &NestedTable, column: Option<crate::indents::Column>) -> Option<(usize, usize)> {
+        let column = column?;
+        let page = self.pages?.get(column.page)?;
+        let (source, on, axis) = self.opening(t)?;
+        if !std::ptr::eq(on, page) || axis != column.axis {
+            return None;
+        }
+        let (start, far) = if axis == 1 { (source.y0, source.y1) } else { (source.x0, source.x1) };
+        let em = crate::indents::body_em(source.cells.iter().flat_map(|c| &c.words).filter_map(|&id| {
+            let b = page.original_glyph_bounds(id)?;
+            Some(if axis == 1 { (b[2] - b[0], b[3] - b[1]) } else { (b[3] - b[1], b[2] - b[0]) })
+        }))?;
+        let whole = |v: f32| ((v - v.round()).abs() <= 0.25).then_some(v.round());
+        let before = whole((start - column.top) / em).filter(|v| (1. ..=10.).contains(v))?;
+        let after = whole((column.end - far) / em).filter(|v| (0. ..=10.).contains(v)).unwrap_or(0.);
+        Some((before as usize, after as usize))
+    }
+
     pub fn padding(&self, t: &NestedTable, width: usize) -> Option<usize> {
         let mut candidates = Vec::new();
         for page in self.pages? {
@@ -320,12 +442,23 @@ impl<'a> Layout<'a> {
                     } else {
                         (c.y0, c.y1)
                     };
+                    // A line that opens with a bracket set half an em
+                    // back, so that its stroke stands level with the lines
+                    // around it (「（四七〇MHz…」 inside a cell), keeps its
+                    // blank half before the cell's inset: the other lines
+                    // of the cell show the inset.
+                    let starts = words.iter().filter_map(|w| Some((page.original_glyph_bounds(w.id)?, w.text.starts_with(OPENING)))).collect::<Vec<_>>();
+                    let others = starts.iter().filter(|s| !s.1).map(|s| s.0[axis]).fold(f32::INFINITY, f32::min);
                     let mut lo = right;
                     for w in words {
                         let Some(b) = page.original_glyph_bounds(w.id) else {
                             valid = false;
                             break;
                         };
+                        let em = b[3 - axis] - b[1 - axis];
+                        if w.text.starts_with(OPENING) && ((others - b[axis]) / em - 0.5).abs() <= 0.1 {
+                            continue;
+                        }
                         // Hanging end punctuation can extend its em envelope
                         // into/past the trailing inset. It is not evidence of
                         // zero cell padding. Use the authored leading bearing
@@ -465,6 +598,10 @@ impl<'a> Layout<'a> {
             .then_some(first)
     }
 }
+
+/// The brackets that open a passage: at the head of a line their blank
+/// half may be set outside the measure.
+const OPENING: [char; 8] = ['（', '［', '〔', '「', '『', '【', '〈', '《'];
 
 fn column_edges(t: &Table) -> Option<Vec<f32>> {
     let mut edges: Vec<Option<f32>> = vec![None; t.cols + 1];
