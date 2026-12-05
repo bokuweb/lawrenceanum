@@ -127,15 +127,151 @@ fn extent(page: &PageTrace, ids: &[usize], axis: Option<usize>) -> Option<(Exten
     let (w, h) = (u[2] - u[0], u[3] - u[1]);
     let square = (w / h - 1.).abs() <= 0.1 && sizes.len() == 1;
     if h > 1.5 * w || (square && axis == Some(1)) {
-        let em = sizes.iter().map(|s| s.0).reduce(f32::min)?;
+        let em = body_em(sizes.iter().map(|s| (s.0, s.1)))?;
         (em > 0.).then_some(((u[1], u[3], em, [u[0], u[2]]), 1))
     } else if w > 1.5 * h || (square && axis == Some(0)) {
-        let em = sizes.iter().map(|s| s.1).reduce(f32::min)?;
+        let em = body_em(sizes.iter().map(|s| (s.1, s.0)))?;
         (em > 0.).then_some(((u[0], u[2], em, [u[1], u[3]]), 0))
     } else {
         None
     }
 }
+
+/// The em of a line from its Words' (size across the line, length along it):
+/// the size that sets most of the line's length. A super- or subscript
+/// (「10⁻⁶」, 「I₂」) is set smaller over a short run and does not change the
+/// grid the line's body text stands on.
+fn body_em(words: impl Iterator<Item = (f32, f32)>) -> Option<f32> {
+    let words = words.collect::<Vec<_>>();
+    let like = |a: f32, b: f32| (a - b).abs() <= 0.1 * a.max(b);
+    let weight = |s: f32| words.iter().filter(|w| like(w.0, s)).map(|w| w.1).sum::<f32>();
+    let size = words
+        .iter()
+        .map(|w| w.0)
+        .max_by(|a, b| weight(*a).total_cmp(&weight(*b)).then(a.total_cmp(b)))?;
+    words.iter().map(|w| w.0).filter(|s| like(*s, size)).reduce(f32::min)
+}
+
+/// The original lines inside the cells of a table line, as (scalar offset in
+/// the line's compact text, level in em below the top of its cell). The text
+/// follows the order [`kanpo_parser::trace::Table::render`] writes the cells
+/// in. The cells of a table column set their text one inset from the cell's
+/// edge; the inset is the least any cell of the column keeps before its
+/// highest line (a label set at the top of its cell), so a cell continued
+/// from the page before, whose lines all continue an item, is measured from
+/// its own edge too. Columns keep their own inset: a table drawn without
+/// rules has edges the parser places, not the original's. A line off
+/// the em grid has no level. Nothing is measured in a table whose cells do
+/// not spell the line, nor in a cell whose Words do not spell the cell or are
+/// not all measured along the table's axis.
+fn cell_levels(page: &PageTrace, line: &Line) -> Vec<(usize, Option<i32>)> {
+    let Some(table) = &line.table else { return vec![] };
+    let mut order = table.cells.iter().collect::<Vec<_>>();
+    order.sort_by_key(|c| (c.row, c.col));
+    if order.iter().map(|c| compact(&c.text)).collect::<String>() != compact(&line.text) {
+        return vec![];
+    }
+    let cells = order.iter().map(|c| cell_lines(page, &c.words, &c.text)).collect::<Vec<_>>();
+    let mut axes = [0, 0];
+    for (axis, _) in cells.iter().flatten() {
+        axes[*axis] += 1;
+    }
+    let axis = if axes[1] >= axes[0] { 1 } else { 0 };
+    let edge = |c: &kanpo_parser::trace::TableCell| if axis == 1 { c.y0 } else { c.x0 };
+    let far = |c: &kanpo_parser::trace::TableCell| if axis == 1 { c.y1 } else { c.x1 };
+    let mut insets = BTreeMap::<usize, f32>::new();
+    for (c, l) in order.iter().zip(&cells) {
+        let Some((_, lines)) = l.as_ref().filter(|l| l.0 == axis) else { continue };
+        if let Some(s) = lines.iter().filter(|l| l.3.is_some()).map(|l| l.1).reduce(f32::min) {
+            let inset = insets.entry(c.col).or_insert(f32::INFINITY);
+            *inset = inset.min(s - edge(c));
+        }
+    }
+    let mut out = vec![];
+    let mut at = 0;
+    for (cell, lines) in order.iter().zip(&cells) {
+        if let (Some((_, lines)), Some(&inset)) = (lines.as_ref().filter(|l| l.0 == axis), insets.get(&cell.col)) {
+            let top = edge(cell) + inset;
+            let one = lines.len() == 1;
+            out.extend(lines.iter().map(|&(k, s, e, em)| {
+                // A line placed in its cell, not set on the grid: centered
+                // (as far from both edges), or a cell's only line set
+                // against its far edge.
+                let placed = |em: f32| {
+                    let (before, after) = (s - edge(cell), far(cell) - e);
+                    (before - after).abs() <= 0.5 * em || (one && after <= inset + 0.5 * em)
+                };
+                let level = em
+                    .map(|e| (s - top) / e)
+                    .filter(|v| (v - v.round()).abs() <= 0.2 && *v > -0.5)
+                    .map(|v| v.round() as i32)
+                    .filter(|&v| v == 0 || em.is_some_and(|em| !placed(em)));
+                (at + k, level)
+            }));
+        }
+        at += compact(&cell.text).chars().count();
+    }
+    out
+}
+
+/// The lines of one cell for [`cell_levels`]: its axis, and per line its
+/// offset within the cell, start and end along the axis, and em (`None` for a
+/// fragment set smaller than the cell's lines, [`FRAGMENT`]). The Words, in
+/// reading order, start a new line where they leave the band across the
+/// axis of the Word before.
+fn cell_lines(page: &PageTrace, ids: &[usize], text: &str) -> Option<(usize, Vec<(usize, f32, f32, Option<f32>)>)> {
+    if ids.is_empty()
+        || ids.iter().map(|&id| page.words.get(id).map(|w| compact(&w.text))).collect::<Option<String>>()?
+            != compact(text)
+    {
+        return None;
+    }
+    let own = ids.iter().map(|&id| extent(page, &[id], None)).collect::<Vec<_>>();
+    let mut axes = [0, 0];
+    for e in own.iter().flatten() {
+        axes[e.1] += 1;
+    }
+    let axis = if axes[1] >= axes[0] { 1 } else { 0 };
+    let words = ids
+        .iter()
+        .zip(&own)
+        .map(|(&id, e)| match e {
+            Some((e, a)) => (*a == axis).then_some((id, *e)),
+            None => extent(page, &[id], Some(axis)).filter(|e| e.1 == axis).map(|e| (id, e.0)),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut lines: Vec<(usize, f32, f32, Vec<(f32, f32)>)> = vec![];
+    let mut band: Option<[f32; 2]> = None;
+    let mut at = 0;
+    for (id, (s, e, em, cross)) in words {
+        let joins = band.is_some_and(|b| b[0] < cross[1] && cross[0] < b[1]);
+        match lines.last_mut() {
+            Some(l) if joins => {
+                l.1 = l.1.min(s);
+                l.2 = l.2.max(e);
+                l.3.push((em, e - s));
+            }
+            _ => lines.push((at, s, e, vec![(em, e - s)])),
+        }
+        band = Some(cross);
+        at += compact(&page.words[id].text).chars().count();
+    }
+    let ems = lines.iter().map(|l| body_em(l.3.iter().copied())).collect::<Vec<_>>();
+    let typical = body_em(lines.iter().zip(&ems).filter_map(|(l, e)| Some(((*e)?, l.3.iter().map(|w| w.1).sum()))))?;
+    Some((
+        axis,
+        lines
+            .iter()
+            .zip(ems)
+            .map(|(l, e)| (l.0, l.1, l.2, e.filter(|e| *e >= FRAGMENT * typical)))
+            .collect(),
+    ))
+}
+
+/// A line set below this share of the em its region's lines mostly use is
+/// a fragment set beside a line (a subscript the parser reads as a line of
+/// its own), not a line on the region's grid.
+const FRAGMENT: f32 = 0.6;
 
 /// Blanks inside a line are measured up to four characters (`spacing`); a
 /// gap wider than this many em sets two parts of the line apart.
@@ -341,9 +477,17 @@ impl Indents {
             parts: Vec<Option<(usize, Extent, Extent)>>,
             /// The runs that end each line ([`trailing`]).
             trailing: Vec<Vec<(f32, f32)>>,
+            /// The lines inside the cells of each table line ([`cell_levels`]).
+            cells: Vec<Vec<(usize, Option<i32>)>>,
         }
         let mut regions = vec![];
         let mut tops: BTreeMap<(usize, usize), Vec<f32>> = BTreeMap::new();
+        // Per field: the column tops of vertical regions on upright pages,
+        // with the page's height. A page shown turned a quarter (a form set
+        // across the paper) carries the paper's vertical columns as
+        // horizontal lines read from its left edge, which is the paper's
+        // top: those lines stand on the same tops.
+        let mut paper: BTreeMap<usize, Vec<(f32, f32)>> = BTreeMap::new();
         for (pi, page) in analysis.pages.iter().enumerate() {
             for region in &page.regions {
                 let field = field_of(region.role).map(index);
@@ -365,15 +509,24 @@ impl Indents {
                         }
                     })
                     .collect::<Vec<_>>();
+                let typical = body_em(lines.iter().filter_map(|l| l.1.map(|e| (e.2, e.1 - e.0))));
+                let lines = lines
+                    .into_iter()
+                    .map(|(t, e, sq)| (t, e.filter(|e| typical.is_none_or(|em| e.2 >= FRAGMENT * em)), sq))
+                    .collect::<Vec<_>>();
                 let parts = region.lines.iter().map(|line| parts(page, line, axis)).collect::<Vec<_>>();
                 let trailing = region.lines.iter().map(|line| trailing(page, line, axis)).collect::<Vec<_>>();
                 if let Some(field) = field {
                     let measured = lines.iter().map(|l| l.1.filter(|_| !l.2)).collect::<Vec<_>>();
                     for (top, _) in column_tops(&measured, &columns(&measured)).into_values() {
                         tops.entry((field, axis)).or_default().push(top);
+                        if axis == 1 && page.height > page.width {
+                            paper.entry(field).or_default().push((top, page.height));
+                        }
                     }
                 }
-                regions.push(R { page: pi, field, axis, lines, parts, trailing });
+                let cells = region.lines.iter().map(|line| cell_levels(page, line)).collect::<Vec<_>>();
+                regions.push(R { page: pi, field, axis, lines, parts, trailing, cells });
             }
         }
         let fields = [Field::Paragraph, Field::After, Field::Before];
@@ -398,8 +551,10 @@ impl Indents {
             parts: Option<(usize, Extent, Extent)>,
             /// The runs that end the line ([`trailing`]).
             trailing: Vec<(f32, f32)>,
+            /// The lines inside its cells, for a table line ([`cell_levels`]).
+            cells: Vec<(usize, Option<i32>)>,
         }
-        let bind = |at: usize, text: &str, extent: Option<Extent>, square: bool, parts: Option<(usize, Extent, Extent)>, trailing: &Vec<(f32, f32)>| BoundLine {
+        let bind = |at: usize, text: &str, extent: Option<Extent>, square: bool, parts: Option<(usize, Extent, Extent)>, trailing: &Vec<(f32, f32)>, cells: &Vec<(usize, Option<i32>)>| BoundLine {
             position: at,
             extent,
             len: text.chars().count(),
@@ -407,6 +562,7 @@ impl Indents {
             square,
             parts,
             trailing: trailing.clone(),
+            cells: cells.clone(),
         };
         struct Bound {
             page: usize,
@@ -440,11 +596,11 @@ impl Indents {
                     if r.field == Some(i) {
                         own = true;
                         let mut lines = vec![];
-                        for (((text, s, square), parts), trailing) in r.lines.iter().zip(&r.parts).zip(&r.trailing) {
+                        for ((((text, s, square), parts), trailing), cells) in r.lines.iter().zip(&r.parts).zip(&r.trailing).zip(&r.cells) {
                             if !spells(at, text) {
                                 return false;
                             }
-                            lines.push(bind(at, text, *s, *square, *parts, trailing));
+                            lines.push(bind(at, text, *s, *square, *parts, trailing, cells));
                             at += text.chars().count();
                         }
                         out_regions.push(Bound {
@@ -455,9 +611,9 @@ impl Indents {
                         });
                     } else if r.field.is_none() && with_outside && own {
                         let mut lines = vec![];
-                        for (((text, s, square), parts), trailing) in r.lines.iter().zip(&r.parts).zip(&r.trailing) {
+                        for ((((text, s, square), parts), trailing), cells) in r.lines.iter().zip(&r.parts).zip(&r.trailing).zip(&r.cells) {
                             if !text.is_empty() && spells(at, text) {
-                                lines.push(bind(at, text, *s, *square, *parts, trailing));
+                                lines.push(bind(at, text, *s, *square, *parts, trailing, cells));
                                 at += text.chars().count();
                             } else if !lines.is_empty() {
                                 break;
@@ -499,11 +655,24 @@ impl Indents {
                 let column_tops = column_tops(&measured, &columns)
                     .into_iter()
                     .map(|(c, (min, em))| {
+                        let page = &analysis.pages[r.page];
+                        let turned = paper
+                            .get(&r.field)
+                            .into_iter()
+                            .flatten()
+                            .filter(|_| r.axis == 0 && page.width > page.height)
+                            .filter(|(_, h)| (h - page.width).abs() <= 1.)
+                            .map(|(t, _)| *t)
+                            // Only a column with no line at the paper's top
+                            // takes it: the turned frame is not measured to
+                            // a fraction of an em.
+                            .filter(|t| min - t >= 0.5 * em);
                         let top = tops
                             .get(&(r.field, r.axis))
                             .into_iter()
                             .flatten()
                             .copied()
+                            .chain(turned)
                             .filter(|t| *t <= min + 0.25 * em && min - *t <= 4. * em)
                             .reduce(f32::min)
                             .unwrap_or(min);
@@ -646,6 +815,9 @@ impl Indents {
                 // An empty line shares its position with the next line, which
                 // is inserted after it.
                 out.lines[r.field].insert(position, level);
+                for &(k, l) in &line.cells {
+                    out.lines[r.field].insert(position + k, l);
+                }
                 if line.square {
                     out.squares[r.field].insert(position);
                 }
@@ -1202,6 +1374,61 @@ mod tests {
             twips(&i, &docs, "（６）賃貸等不動産の状況", 3),
             Some((320, format!("{:?}", Some(Hanging(160)))))
         );
+    }
+
+    #[test]
+    fn a_line_is_measured_in_the_em_of_its_body_text() {
+        // Two full-size runs around a half-size superscript.
+        assert_eq!(body_em([(8.2, 40.), (4.1, 8.), (8.2, 30.)].into_iter()), Some(8.2));
+        assert_eq!(body_em([(8.0, 10.)].into_iter()), Some(8.0));
+        // case-09 p4: the formulas 「（0.2×f×10⁻⁶＋15）Hz」 stand five em in
+        // from the column, one em past the text of ア; the superscript set at
+        // half size made them ten em deep.
+        let first_only = |l: i32| Some((l, "None".to_string()));
+        let (i, docs) = analyzed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-09.pdf"));
+        assert_eq!(twips_in(&i, &docs, Field::After, "（0.2×f×10", 0), first_only(800));
+        // case-10-listed-3 p1: 「インスリン製剤、…」 starts three em down
+        // and continues two em down; two of its lines carry subscripts
+        // (「Ｉ₂」「Ｈ₂」) whose own lines the parser reads apart.
+        let (i, docs) = analyzed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-3.pdf"));
+        assert_eq!(
+            twips_in(&i, &docs, Field::After, "インスリン製剤", 0),
+            Some((320, format!("{:?}", Some(FirstLine(160)))))
+        );
+    }
+
+    #[test]
+    fn a_page_turned_a_quarter_keeps_the_paper_column_top() {
+        // case-16 p5: a form set across the paper; the 改正文 and the 備考
+        // under it run as horizontal lines from the paper's top, two em and
+        // four em below the column top of the upright pages.
+        let (i, docs) = analyzed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-16.pdf"));
+        assert_eq!(
+            twips(&i, &docs, "第十号様式（その二）中", 0),
+            Some((160, format!("{:?}", Some(FirstLine(160)))))
+        );
+        assert_eq!(
+            twips(&i, &docs, "２国籍等の欄には", 1),
+            Some((800, format!("{:?}", Some(Hanging(160)))))
+        );
+    }
+
+    #[test]
+    fn cells_of_a_table_indent_from_their_ruled_edge() {
+        // case-15 p31–34: items of a table in a 新旧 cell; each label sits at
+        // the top of its cell and its text continues one em down, イ–ハ one
+        // em further. A cell continued on the next page, holding only ロ and
+        // ハ, is measured from its own edge too.
+        let (i, docs) = analyzed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-15.pdf"));
+        let hanging = |l: i32| Some((l, format!("{:?}", Some(Hanging(160)))));
+        assert_eq!(twips_in(&i, &docs, Field::After, "一個人情報の保護に関する法律施行規則（", 1), hanging(160));
+        assert_eq!(twips_in(&i, &docs, Field::After, "三その他参考となる事項", 1), hanging(160));
+        assert_eq!(twips_in(&i, &docs, Field::After, "イ中期計画及び年度計画の実施状況", 1), hanging(320));
+        assert_eq!(twips_in(&i, &docs, Field::After, "ロ業務運営上の課題", 1), hanging(320));
+        // case-12 p1: 「五四人」 is set in the middle of its cell, not on the
+        // em grid of the cell.
+        let (i, docs) = analyzed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-12.pdf"));
+        assert_eq!(twips_in(&i, &docs, Field::Paragraph, "五四人", 0), None);
     }
 
     #[test]
