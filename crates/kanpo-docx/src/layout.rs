@@ -3,6 +3,8 @@ use kanpo_parser::{model::NestedTable, trace::Table};
 #[path = "alignment.rs"]
 mod alignment;
 pub(crate) use alignment::{indented_cells, Across, Alignment};
+#[path = "column_grid.rs"]
+mod column_grid;
 
 pub(crate) fn header_rows(t: &NestedTable) -> usize {
     let end = t
@@ -48,6 +50,8 @@ pub(crate) struct Layout<'a> {
     /// Per field, the start positions of the paragraphs set in the middle of
     /// their column (`Indents::centred`).
     centred: std::cell::RefCell<[std::collections::BTreeSet<usize>; 3]>,
+    /// Per page, the horizontal rules the page draws (`SourceStyles::rules`).
+    rules: std::cell::RefCell<Vec<Vec<kanpo_pdf::rules::HRule>>>,
 }
 
 pub(crate) struct PhysicalImageTable {
@@ -63,6 +67,7 @@ impl<'a> Layout<'a> {
             pages: Some(&analysis.pages),
             derived: Default::default(),
             centred: Default::default(),
+            rules: Default::default(),
             tables: analysis
                 .pages
                 .iter()
@@ -71,6 +76,10 @@ impl<'a> Layout<'a> {
                 .filter_map(|l| l.table.as_ref())
                 .collect(),
         }
+    }
+
+    pub fn set_rules(&self, rules: &[Vec<kanpo_pdf::rules::HRule>]) {
+        *self.rules.borrow_mut() = rules.to_vec();
     }
 
     pub fn set_centred(&self, centred: [std::collections::BTreeSet<usize>; 3]) {
@@ -113,6 +122,11 @@ impl<'a> Layout<'a> {
             .filter(|first| candidates.iter().all(|c| c == *first))
         {
             return first.clone();
+        }
+        if candidates.is_empty() {
+            if let Some(columns) = column_grid::columns(self, t, width) {
+                return columns;
+            }
         }
         // Explicitly declare even a geometry-free grid: an empty Word tblGrid
         // lets applications assign a horizontally merged header to wrong columns.
@@ -703,6 +717,7 @@ mod tests {
                     pages: None,
                     derived: Default::default(),
                     centred: Default::default(),
+                    rules: Default::default(),
                 }
                 .columns(&nested, 1000),
                 vec![100, 200, 200, 500]
@@ -823,6 +838,7 @@ mod tests {
                 pages: None,
                 derived: Default::default(),
                 centred: Default::default(),
+                rules: Default::default(),
             }
             .columns(&model, 1000),
             vec![250; 4]
@@ -835,6 +851,7 @@ mod tests {
                 pages: None,
                 derived: Default::default(),
                 centred: Default::default(),
+                rules: Default::default(),
             }
             .columns(&model, 1000),
             vec![250; 4]
