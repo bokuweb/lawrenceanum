@@ -1749,6 +1749,40 @@ mod tests {
     }
 
     #[test]
+    fn closing_signers_in_adjacent_page_columns_are_separate_paragraphs_despite_open_quote_counts() {
+        // 添付一覧 No.5 p5 / No.14: the body leaves the 「」 count open (2 and
+        // 26), and the closing signers, each printed in its own column at the
+        // foot of the page, were written as one paragraph.
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let cases: [(&[u8], &[&str]); 2] = [
+            (
+                include_bytes!("../../kanpo-parser/tests/data/workbook/case-05.pdf"),
+                &["財務大臣片山さつき", "内閣総理大臣高市早苗"],
+            ),
+            (
+                include_bytes!("../../kanpo-parser/tests/data/workbook/case-14.pdf"),
+                &[
+                    "内閣総理大臣高市早苗",
+                    "総務大臣林芳正",
+                    "財務大臣片山さつき",
+                    "文部科学大臣松本洋平",
+                    "厚生労働大臣上野賢一郎",
+                    "農林水産大臣鈴木憲和",
+                    "経済産業大臣赤澤亮正",
+                    "国土交通大臣金子恭之",
+                    "環境大臣石原宏高",
+                ],
+            ),
+        ];
+        for (pdf, signers) in cases {
+            let doc = xml(&crate::convert(pdf, &[]).unwrap());
+            let paragraphs = rows_and_paragraphs(&doc).1.iter().map(|p| compact(p)).collect::<Vec<_>>();
+            let tail = paragraphs[paragraphs.len() - signers.len()..].iter().map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(tail, signers);
+        }
+    }
+
+    #[test]
     fn a_parenthesized_subdivision_glyph_starts_a_paragraph() {
         // 添付一覧 No.8: 号の細分「⒤」が前の行「（２）…次に掲げる事項」に追い込まれていた。
         let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-08.pdf");
