@@ -255,7 +255,7 @@ fn source_cell_prefixes_need_one_original_unowned_glyph_and_complete_cell_text()
     );
     let cell = &trace.regions[0].lines[3].table.as_ref().unwrap().cells[3];
     let tokens = projection.cell(cell, trace).unwrap();
-    assert_eq!(value(&tokens), "△×");
+    assert_eq!(value(&tokens), "△××");
     let Origin::RelocatedWord {
         word, target_word, ..
     } = tokens[0].origin
