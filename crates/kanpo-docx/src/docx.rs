@@ -64,6 +64,7 @@ pub(crate) fn write_documents(
         );
     }
     let layout = Layout::new(analysis);
+    layout.set_rules(source_styles.rules());
     let mut docx = Docx::new()
         .default_fonts(RunFonts::new().ascii(FONT).east_asia(FONT).hi_ansi(FONT))
         .default_size(source_styles.default_font());
@@ -3770,5 +3771,60 @@ mod tests {
         let row = doc.split("<w:tr>").find(|r| r.contains("法第六条の二第三項前段に")).unwrap();
         assert!(row.contains("（新設）"));
         assert!(row.split("<w:tc>").skip(1).all(|c| before(c.split("</w:p>").next().unwrap()).is_none()));
+    }
+
+    /// The grid of every table of the converted document, in document order.
+    fn grids(pdf: &[u8]) -> Vec<Vec<usize>> {
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        doc.split("<w:tblGrid>")
+            .skip(1)
+            .map(|t| {
+                t.split("</w:tblGrid>").next().unwrap().split("w:w=\"").skip(1).map(|w| w.split('"').next().unwrap().parse().unwrap()).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tables_set_in_vertical_writing_take_their_columns_from_the_rules_the_page_draws() {
+        let count = |grids: &[Vec<usize>], grid: &[usize]| grids.iter().filter(|g| g.as_slice() == grid).count();
+        // Audit 4-c row 4, case 13 pp13-16: the three 読替 tables draw their
+        // column rules 87pt, 128pt and 128pt apart (y 69.5, 156.5, 284.5,
+        // 412.5 in the upper tier, the same widths in the lower one).
+        let case13 = grids(include_bytes!("../../kanpo-parser/tests/data/workbook/case-13.pdf"));
+        assert_eq!(count(&case13, &[2157, 3173, 3174]), 3, "{case13:?}");
+        assert_eq!(count(&case13, &[2834, 2835, 2835]), 0, "{case13:?}");
+        // The boxes quoted inside its amendment sentences (pp8, 20) draw
+        // theirs 112pt and 143pt apart.
+        assert_eq!(count(&case13, &[3735, 4769]) + count(&case13, &[3718, 4786]), 6, "{case13:?}");
+        // The two boxes of p8 cut at the foot of the tier have no rule at
+        // the cut, and the cells of four other boxes give no one set of
+        // column bounds: these keep the equal split.
+        assert_eq!(count(&case13, &[4252, 4252]), 6, "{case13:?}");
+        // Case 14 pp9, 10, 12: rules 71pt, 112pt and 152pt apart in four
+        // tables, 79pt, 112pt and 144pt in the one of p10.
+        let case14 = grids(include_bytes!("../../kanpo-parser/tests/data/workbook/case-14.pdf"));
+        assert_eq!(
+            case14,
+            [[1802, 2843, 3859], [1802, 2843, 3859], [2005, 2844, 3655], [1802, 2843, 3859], [1802, 2843, 3859]]
+        );
+        // Audit 4-c row 3, case 15 pp31-34: the two tables inside the
+        // comparison cell draw their rules 112pt and 216pt apart on every
+        // page they run over.
+        let case15 = grids(include_bytes!("../../kanpo-parser/tests/data/workbook/case-15.pdf"));
+        assert_eq!(count(&case15, &[1377, 2655]), 2, "{case15:?}");
+        assert_eq!(count(&case15, &[2016, 2016]), 0, "{case15:?}");
+    }
+
+    #[test]
+    fn printed_shares_that_would_lengthen_a_table_set_narrower_than_the_page_keep_the_equal_split() {
+        // The two tables inside the comparison cells draw their rules 104pt
+        // and 224pt apart. Word gives them 201pt against the printed 328pt,
+        // so the first column would hold seven characters to the line where
+        // the page sets twelve: the rows would take 14 lines against the
+        // 10 of equal columns, which still hold every printed line.
+        let grids = grids(include_bytes!(
+            "../../kanpo-parser/tests/data/source-outline-partial-claims/20260729g001690092.pdf"
+        ));
+        assert_eq!(grids, [vec![4252, 4252], vec![2016, 2016], vec![2016, 2016]]);
     }
 }
