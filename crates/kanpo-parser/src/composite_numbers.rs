@@ -2,7 +2,7 @@
 use crate::normalize::word_text;
 type Raw = (f32, f32, f32, f32, String);
 /// Left components (opening parenthesis and tens digit) of the overlaid numbers: U+EAC1–U+EAC9
-/// are tens 1–9. Tens 5 and 7 (U+EAC5, U+EAC7) have no printed pair in the test pages and stay unknown.
+/// are tens 1–9. Tens 5 (U+EAC5) has no printed pair in the test pages and stays unknown.
 fn left_half(c: char) -> Option<&'static str> {
     match c {
         '\u{EAC1}' => Some("（１"),
@@ -12,6 +12,8 @@ fn left_half(c: char) -> Option<&'static str> {
         '\u{EAC3}' => Some("（３"),
         '\u{EAC4}' => Some("（４"),
         '\u{EAC6}' => Some("（６"),
+        // CID 26147: the same outline as tens 6 and 8 with the digit 7.
+        '\u{EAC7}' => Some("（７"),
         '\u{EAC8}' => Some("（８"),
         '\u{EAC9}' => Some("（９"),
         _ => None,
@@ -148,6 +150,15 @@ mod tests {
         }
     }
     #[test]
+    fn a_range_ending_in_the_seventies_restores_both_numbers() {
+        // 「（６４）〜（７６）」 set down a vertical line: U+EAC6 U+EACE, then 〜 U+EAC7 with U+EAD0 on its last cell.
+        let v = |y: f32, h: f32, t: &str| -> Raw { (47., y, 55.184, y + h, t.into()) };
+        assert_eq!(
+            overlaid_private_numbers(&[v(459., 8., "\u{EAC6}"), v(459., 8., "\u{EACE}"), v(467., 16., "〜\u{EAC7}"), v(475., 8., "\u{EAD0}")]),
+            vec![Some("（６".into()), Some("４）".into()), Some("〜（７".into()), Some("６）".into())]
+        );
+    }
+    #[test]
     fn a_prefix_keeps_its_text_and_both_source_ids() {
         assert_eq!(
             overlaid_private_numbers(&[r(12., 30., 16., "［\u{EAC1}"), r(20., 30., 8., "\u{EACC}")]),
@@ -160,7 +171,7 @@ mod tests {
             ("\u{EAC1}", "\u{EAD5}"),
             ("\u{EAC2}", "\u{EACA}"),
             ("\u{EAC5}", "\u{EAD4}"),
-            ("\u{EAC7}", "\u{EACB}"),
+            ("\u{EAC5}", "\u{EACB}"),
             ("\u{EAC1}", "\u{EACB}\u{EACC}"),
         ] {
             assert!(

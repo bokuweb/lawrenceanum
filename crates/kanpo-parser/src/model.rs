@@ -146,7 +146,14 @@ fn join_wrapped_lines(lines: &[&str]) -> String {
             let wrapped_number = fills_column(&lines, idx)
                 && (continues_number(line, lines[idx + 1]) || starts_reference(lines[idx + 1]) || continues_parenthetical(line, lines[idx + 1]) || continues_enclosed_reference(line, lines[idx + 1]));
             let reference = indices[idx].checked_add(1) == Some(indices[idx+1]) && reference_breaks.contains(&indices[idx]);
-            if ends_sentence || around_table || after_note || (starts_structural_marker(lines[idx + 1]) && !mid_word && !wrapped_number && !reference) {
+            // A column set to its end inside a parenthesis that is still open: the label at the head of the next
+            // column is a reference inside that parenthesis (「…往復（④ハ」＋「（ロ）に定める…場合を含む）し、」).
+            let paragraph = out.rsplit('\n').next().unwrap_or("");
+            let inside_parenthesis = fills_column(&lines, idx)
+                && !line.ends_with(['）', '、'])
+                && lines[idx + 1].starts_with('（')
+                && paragraph.matches('（').count() > paragraph.matches('）').count();
+            if ends_sentence || around_table || after_note || (starts_structural_marker(lines[idx + 1]) && !mid_word && !wrapped_number && !reference && !inside_parenthesis) {
                 out.push('\n');
             } else if latin_prose_wrap(line, lines[idx + 1]) {
                 out.push(' ');
@@ -3088,6 +3095,21 @@ mod tests {
         // 列末まで組んだ行の参照から折り返した番号（2026-10-09 号外223号 3 ページ）は続き。
         let text = join_wrapped_lines(&["別表第二の三第二号の二（４０）（vii）中「部分品」の下に「並びにその他のガスタービン」を加え、同号（４０）", "⒳中「及び換気用」を「、換気用」に改め、「フード」の下に「及び密閉形の生物学的安全キャビネッ"]);
         assert!(!text.contains('\n'), "{text}");
+    }
+
+    #[test]
+    fn a_label_wrapped_inside_an_open_parenthesis_continues_the_sentence() {
+        // 2026-07-31 号外173号 71 ページ: the column ends at 「（④ハ」 and the reference goes on with 「（ロ）」.
+        let lines = [
+            "④イの各項に定める発着エリア内のインターチェンジから④ロ（イ）に定める周遊エリア内のイ",
+            "ンターチェンジまで、④ハ（イ）に定めるインターチェンジのうちいずれかを経由して往復（④ハ",
+            "（ロ）に定めるインターチェンジ間を乗り継ぐ場合を含む）し、④ロ（イ）に定める周遊エリア内を通",
+            "行するＥＴＣ車",
+        ];
+        assert!(!join_wrapped_lines(&lines).contains('\n'));
+        // A closed parenthesis, or a short column, before the label still starts the item.
+        assert!(join_wrapped_lines(&["金融商品取引業に含めることとする。（第二条第八項関係）", "（ロ）暗号資産取引業を行う金融商品取引業者に対し"]).contains('\n'));
+        assert!(join_wrapped_lines(&["次に掲げる者（④ハ", "（ロ）暗号資産取引業を行う金融商品取引業者に対し、金融商品取引業及び金融商品取引法"]).contains('\n'));
     }
 
     #[test]

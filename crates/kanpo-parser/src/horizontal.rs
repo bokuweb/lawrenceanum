@@ -5274,8 +5274,10 @@ fn latin_word_break(prev: &str, next: &str) -> bool {
     let (Some(p), Some(n)) = (prev.chars().last(), next.chars().next()) else {
         return false;
     };
-    let p_ok = p.is_ascii_alphabetic() || matches!(p, ';' | ',' | '.' | ':');
-    let n_ok = n.is_ascii_alphabetic() || (n.is_ascii_digit() && p.is_ascii_alphabetic());
+    // A capital Roman numeral set as one glyph is a word of the Latin line (「Article ⅩⅢ 1.」).
+    let roman = |c: char| ('Ⅰ'..='Ⅿ').contains(&c);
+    let p_ok = p.is_ascii_alphabetic() || roman(p) || matches!(p, ';' | ',' | '.' | ':');
+    let n_ok = n.is_ascii_alphabetic() || roman(n) || (n.is_ascii_digit() && (p.is_ascii_alphabetic() || roman(p)));
     p_ok && n_ok && !(p.is_ascii_punctuation() && n.is_ascii_digit())
 }
 
@@ -5452,6 +5454,10 @@ mod tests {
         // 欧文の語は半角空白で区切る。表の金額の桁で割れた語や、和文の欄の境目は従来どおり。
         let line = vec![w(81.0, 104.0, 47.0, "Zavod"), w(108.0, 127.0, 47.0, "Iskra;"), w(131.0, 145.0, 47.0, "JSC")];
         assert_eq!(render_line(&line), "Zavod Iskra; JSC");
+        // A Roman numeral glyph between Latin words keeps the printed word spaces.
+        let line = vec![w(191.5, 217.2, 47.0, "Article"), w(220.1, 228.1, 47.0, "ⅩⅢ"), w(231.0, 237.0, 47.0, "1.")];
+        assert_eq!(render_line(&line), "Article ⅩⅢ 1.");
+        assert_eq!(render_line(&[w(81.0, 97.0, 47.0, "別表"), w(99.5, 107.5, 47.0, "Ⅱ"), w(110.0, 126.0, 47.0, "の項")]), "別表Ⅱの項");
         assert_eq!(render_line(&[w(81.0, 101.0, 47.0, "3,415,"), w(104.0, 116.0, 47.0, "549")]), "3,415,549");
         assert_eq!(render_line(&[w(81.0, 97.0, 47.0, "〇30"), w(99.0, 108.0, 47.0, "by"), w(110.0, 126.0, 47.0, "30目標")]), "〇30by30目標");
         assert_eq!(render_line(&[w(81.0, 161.0, 47.0, "(31日現在)"), w(170.0, 230.0, 47.0, "(単位：千円)")]), "(31日現在)\u{3000}(単位：千円)");
