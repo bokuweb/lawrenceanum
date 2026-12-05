@@ -113,10 +113,16 @@ pub(crate) fn write_documents(
     styles.set_indents(indents);
     let unruled = crate::comparison_rules::unruled(analysis, &documents, styles.paint());
     let notes = crate::comparison_notes::find(analysis, &documents, styles.paint());
+    // The writer parts articles with an empty paragraph, except where the
+    // page sets the next article on the very next line.
+    let next_line_starts = crate::comparison_geometry::next_line_starts(analysis, &documents);
+    let mark_drops = crate::comparison_geometry::mark_drops(analysis, &documents);
+    let mut article_start = 0usize;
     for (k, (article, document)) in analysis.articles.iter().zip(&documents).enumerate() {
-        if k > 0 {
+        if k > 0 && !next_line_starts.contains(&article_start) {
             docx = docx.add_paragraph(Paragraph::new());
         }
+        article_start += document.field_text(Field::Paragraph).chars().count();
         let mut first = true;
         let mut paragraph_cursor = 0usize;
         let source_heading = article
@@ -253,6 +259,14 @@ pub(crate) fn write_documents(
                     for (ri, row) in rows.iter().enumerate() {
                         // Whether the original draws no rule above this row.
                         let mut open = unruled.contains(&(k, bi, ri));
+                        // A lone mark the page sets lines below the row's top.
+                        let dropped = |mut cell: TableCell, fi: usize| {
+                            if let (Some(&pt), Some(TableCellContent::Paragraph(p))) = (mark_drops.get(&(k, bi, ri, fi)), cell.children.first_mut()) {
+                                let spacing = p.property.line_spacing.take().unwrap_or_default();
+                                p.property.line_spacing = Some(spacing.before((pt * 20.).round() as u32));
+                            }
+                            cell
+                        };
                         let side = |runs: &[Inline], t: Option<&MediaTable>, field: Field| {
                             let mut runs = runs.to_vec();
                             if let Some(t) = t {
@@ -309,8 +323,8 @@ pub(crate) fn write_documents(
                             }
                         } else {
                             trs.push((vec![
-                                side(&row.after, row.after_table.as_ref(), Field::After),
-                                side(&row.before, row.before_table.as_ref(), Field::Before),
+                                dropped(side(&row.after, row.after_table.as_ref(), Field::After), 0),
+                                dropped(side(&row.before, row.before_table.as_ref(), Field::Before), 1),
                             ], open));
                         }
                     }
@@ -1763,15 +1777,19 @@ mod tests {
             &no13,
             "急傾斜地崩壊危険区域、土砂災害特別警戒区域又は浸水被害防止区域と重複していない区域"
         ));
-        // 括弧の外の「。」で列が終わると、続きの字下げにある後段も別の段落のまま
-        // （同じ位置に組まれる日付や「なお、」の段落と字形では見分けられない）。
-        assert!(starts(
+        // 括弧の外の「。」で列が終わっても、続きの字下げにある後段が列末まで届き、
+        // その次の行も同じ字下げで続くなら、段落は続く（D16。原本 p12）。
+        assert!(has(
+            &no13,
+            "雑所得の金額の合計額とする。この場合において、これらの金額の計算上生じた損失"
+        ));
+        assert!(!starts(
             &no13,
             "この場合において、これらの金額の計算上生じた損失"
         ));
         // 加える項（「14」）は、改正文の続きの字下げに立っても別の段落。
         assert!(starts(&no13, "14第九項及び第十一項に規定する基準日とは"));
-        // 次の号の細分（イ）は別の段落。
+        // 後段が1行だけで、次の行が号の細分（イ）なら、一意に決まらないので別の段落のまま。
         let no14 = paragraphs(include_bytes!(
             "../../kanpo-parser/tests/data/workbook/case-14.pdf"
         ));
@@ -3523,5 +3541,94 @@ mod tests {
             assert_eq!(found, notes);
             assert!(!body.split("</w:tbl>").last().unwrap().contains("備考"));
         }
+    }
+
+    /// The top-level paragraphs of a document in order, empty ones included.
+    fn top_level_paragraphs(doc: &str) -> Vec<String> {
+        let mut outside = String::new();
+        let mut rest = doc.split_once("<w:body>").unwrap().1;
+        while let Some(start) = rest.find("<w:tbl>") {
+            outside.push_str(&rest[..start]);
+            // Skip the table with the tables nested in it.
+            let (mut depth, mut i) = (0, start);
+            loop {
+                if rest[i..].starts_with("<w:tbl>") {
+                    depth += 1;
+                } else if rest[i..].starts_with("</w:tbl>") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                i += rest[i..].chars().next().unwrap().len_utf8();
+            }
+            rest = &rest[i + "</w:tbl>".len()..];
+        }
+        outside.push_str(rest);
+        let mut paragraphs = outside
+            .split("</w:p>")
+            .map(|p| {
+                p.split("<w:t xml:space=\"preserve\">")
+                    .skip(1)
+                    .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        // What follows the last paragraph is the section, not a paragraph.
+        paragraphs.pop();
+        paragraphs
+    }
+
+    #[test]
+    fn notices_set_on_the_next_line_follow_without_an_empty_paragraph() {
+        // Audit 3-b N3・N10: the writer put an empty paragraph before every
+        // article. The page sets the contents entries of a listed page one
+        // line pitch apart (13.6pt), and a notice on the line after the end
+        // of the notice before it (10.9pt), with no blank line.
+        let paragraphs = |pdf: &[u8]| top_level_paragraphs(&xml(&crate::convert(pdf, &[]).unwrap()));
+        let at = |ps: &[String], prefix: &str| {
+            ps.iter().position(|p| p.starts_with(prefix)).unwrap_or_else(|| panic!("{prefix}: {ps:?}"))
+        };
+        let listed1 = paragraphs(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-1.pdf"));
+        let first = at(&listed1, "〇使用薬剤の薬価");
+        // The heading stands a blank line above the first entry on the page.
+        assert_eq!(listed1[first - 1], "");
+        assert!(listed1[first + 1].starts_with("〇療担規則及び薬担規則"), "{:?}", &listed1[first..first + 3]);
+        let third = at(&listed1, "〇厚生労働大臣が定める傷病名");
+        assert!(listed1[third - 1].starts_with("（同三七四）"), "{:?}", listed1[third - 1]);
+        // The body of the page starts a new tier: the empty paragraph stays.
+        let body = at(&listed1, "法規的告示");
+        assert_eq!(listed1[body - 1], "");
+        let listed3 = paragraphs(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-3.pdf"));
+        let notice = at(&listed3, "〇厚生労働省告示第三百七十四号");
+        assert_eq!(listed3[notice - 1], "この告示は、令和八年十月十四日から適用する。");
+    }
+
+    #[test]
+    fn a_new_article_mark_stands_level_with_the_article_not_with_its_caption() {
+        // Audit 3-a row 2: the page sets 「（新設）」 on the printed line of the
+        // facing article 「第一条の二の三」, one line (12.29pt) after the line of
+        // its caption. Word starts both cells at the row's top, so the mark
+        // takes the printed distance as space before it.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf"), &[]).unwrap());
+        let before = |p: &str| {
+            p.split_once("<w:spacing w:before=\"").and_then(|(_, s)| s.split_once('"')).map(|(n, _)| n.parse::<u32>().unwrap())
+        };
+        let row = doc
+            .split("<w:tr>")
+            .find(|r| r.contains("（都道府県による非常災害廃棄物の処理に関する協定において定める事項）"))
+            .unwrap();
+        let cells = row.split("<w:tc>").skip(1).collect::<Vec<_>>();
+        let [after, mark] = cells[..] else { panic!("{} cells", cells.len()) };
+        // The caption starts its cell at the top of the row.
+        assert_eq!(before(after.split("</w:p>").next().unwrap()), None);
+        assert!(mark.contains("（新設）"));
+        let space = before(mark.split("</w:p>").next().unwrap()).expect("space before the mark");
+        assert!((236..=256).contains(&space), "{space} twips");
+        // A mark printed level with the first line of the facing cell (the
+        // new item 「一の二」) starts at the top like it.
+        let row = doc.split("<w:tr>").find(|r| r.contains("法第六条の二第三項前段に")).unwrap();
+        assert!(row.contains("（新設）"));
+        assert!(row.split("<w:tc>").skip(1).all(|c| before(c.split("</w:p>").next().unwrap()).is_none()));
     }
 }
