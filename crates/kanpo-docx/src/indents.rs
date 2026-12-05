@@ -47,6 +47,10 @@ pub(crate) struct Indents {
     /// Every column of a bound region: field, axis, top and its certified
     /// end.
     frames: Vec<(usize, usize, f32, Option<f32>)>,
+    /// Per field: start positions of the lines of a run set against the end
+    /// of their column ([`Indents::end_indent`]) though some of them start no
+    /// deeper than a provision.
+    flush: [std::collections::BTreeSet<usize>; 3],
 }
 
 /// A column of a field on one page: the page, axis, the center across the
@@ -188,28 +192,47 @@ fn cell_levels(page: &PageTrace, line: &Line) -> Vec<(usize, Option<i32>)> {
             *inset = inset.min(s - edge(c));
         }
     }
+    // A line placed in its cell rather than set on the grid: centered (as
+    // far from both edges), or a cell's only line set against its far edge.
+    // A centered line still keeps to the grid after a line of its cell that
+    // reaches the far edge (it continues that line's paragraph, one em in
+    // and one em short), and so does one that starts where such a line, or
+    // a line not centered, of its cell starts (the items of a list at one
+    // depth, the first of them included).
+    let measured = order
+        .iter()
+        .zip(&cells)
+        .map(|(cell, lines)| {
+            let (Some((_, lines)), Some(&inset)) = (lines.as_ref().filter(|l| l.0 == axis), insets.get(&cell.col)) else {
+                return vec![];
+            };
+            let top = edge(cell) + inset;
+            let reaches = |l: &(usize, f32, f32, Option<f32>)| l.3.is_some_and(|em| far(cell) - l.2 <= inset + 0.5 * em);
+            let centred = |l: &(usize, f32, f32, Option<f32>)| {
+                l.3.is_some_and(|em| ((l.1 - edge(cell)) - (far(cell) - l.2)).abs() <= 0.5 * em)
+            };
+            let wraps = |j: usize| j.checked_sub(1).is_some_and(|i| reaches(&lines[i]));
+            let gridded = (0..lines.len()).filter(|&j| !centred(&lines[j]) || wraps(j)).map(|j| lines[j].1).collect::<Vec<_>>();
+            let one = lines.len() == 1;
+            lines
+                .iter()
+                .enumerate()
+                .map(|(j, l @ &(k, s, _, em))| {
+                    let level = em
+                        .map(|em| (s - top) / em)
+                        .filter(|v| (v - v.round()).abs() <= 0.2 && *v > -0.5)
+                        .map(|v| v.round() as i32);
+                    let set = wraps(j) || gridded.iter().any(|g| em.is_some_and(|em| (g - s).abs() <= 0.2 * em));
+                    let placed = (centred(l) && !set) || (one && reaches(l));
+                    (k, level.filter(|&v| v == 0 || !placed))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
     let mut out = vec![];
     let mut at = 0;
-    for (cell, lines) in order.iter().zip(&cells) {
-        if let (Some((_, lines)), Some(&inset)) = (lines.as_ref().filter(|l| l.0 == axis), insets.get(&cell.col)) {
-            let top = edge(cell) + inset;
-            let one = lines.len() == 1;
-            out.extend(lines.iter().map(|&(k, s, e, em)| {
-                // A line placed in its cell, not set on the grid: centered
-                // (as far from both edges), or a cell's only line set
-                // against its far edge.
-                let placed = |em: f32| {
-                    let (before, after) = (s - edge(cell), far(cell) - e);
-                    (before - after).abs() <= 0.5 * em || (one && after <= inset + 0.5 * em)
-                };
-                let level = em
-                    .map(|e| (s - top) / e)
-                    .filter(|v| (v - v.round()).abs() <= 0.2 && *v > -0.5)
-                    .map(|v| v.round() as i32)
-                    .filter(|&v| v == 0 || em.is_some_and(|em| !placed(em)));
-                (at + k, level)
-            }));
-        }
+    for (cell, lines) in order.iter().zip(&measured) {
+        out.extend(lines.iter().map(|&(k, level)| (at + k, level)));
         at += compact(&cell.text).chars().count();
     }
     out
@@ -233,25 +256,41 @@ fn cell_lines(page: &PageTrace, ids: &[usize], text: &str) -> Option<(usize, Vec
         axes[e.1] += 1;
     }
     let axis = if axes[1] >= axes[0] { 1 } else { 0 };
+    // A Word of no shape of its own along either axis (「））」, two
+    // half-width glyphs as long as they are wide), in a cell whose other
+    // Words show its axis and at least as long along it as it is wide, is
+    // measured along that axis only inside a line:
+    // it continues the band of the Word before and so starts no line.
     let words = ids
         .iter()
         .zip(&own)
         .map(|(&id, e)| match e {
-            Some((e, a)) => (*a == axis).then_some((id, *e)),
-            None => extent(page, &[id], Some(axis)).filter(|e| e.1 == axis).map(|e| (id, e.0)),
+            Some((e, a)) => (*a == axis).then_some((id, *e, false)),
+            None => match extent(page, &[id], Some(axis)) {
+                Some((e, a)) => (a == axis).then_some((id, e, false)),
+                None => along(page, id, axis).filter(|e| axes[axis] > 0 && e.1 - e.0 >= e.2).map(|e| (id, e, true)),
+            },
         })
         .collect::<Option<Vec<_>>>()?;
     let mut lines: Vec<(usize, f32, f32, Vec<(f32, f32)>)> = vec![];
     let mut band: Option<[f32; 2]> = None;
     let mut at = 0;
-    for (id, (s, e, em, cross)) in words {
-        let joins = band.is_some_and(|b| b[0] < cross[1] && cross[0] < b[1]);
+    for (id, (s, e, em, cross), loose) in words {
+        // Lines set solid (their pitch the em) touch across the axis by a
+        // sliver of their glyph bounds; a Word of the same line shares
+        // most of its band.
+        let joins = band.is_some_and(|b| {
+            b[1].min(cross[1]) - b[0].max(cross[0]) > SAME_LINE * (b[1] - b[0]).min(cross[1] - cross[0])
+        });
         match lines.last_mut() {
             Some(l) if joins => {
                 l.1 = l.1.min(s);
                 l.2 = l.2.max(e);
-                l.3.push((em, e - s));
+                if !loose {
+                    l.3.push((em, e - s));
+                }
             }
+            _ if loose => return None,
             _ => lines.push((at, s, e, vec![(em, e - s)])),
         }
         band = Some(cross);
@@ -267,6 +306,19 @@ fn cell_lines(page: &PageTrace, ids: &[usize], text: &str) -> Option<(usize, Vec
             .map(|(l, e)| (l.0, l.1, l.2, e.filter(|e| *e >= FRAGMENT * typical)))
             .collect(),
     ))
+}
+
+/// The share of the narrower band across the reading axis two Words must
+/// overlap by to stand in one line of a cell.
+const SAME_LINE: f32 = 0.25;
+
+/// The [`Extent`] of the used Word `id` along `axis`, whatever its shape.
+fn along(page: &PageTrace, id: usize, axis: usize) -> Option<Extent> {
+    if page.words.get(id)?.status != WordStatus::Used {
+        return None;
+    }
+    let b = page.original_glyph_bounds(id)?;
+    Some(if axis == 1 { (b[1], b[3], b[2] - b[0], [b[0], b[2]]) } else { (b[0], b[2], b[3] - b[1], [b[1], b[3]]) })
 }
 
 /// A line set below this share of the em its region's lines mostly use is
@@ -385,6 +437,21 @@ fn columns(lines: &[Option<Extent>]) -> Vec<Option<usize>> {
             }
         }
     }
+    // A single line that starts where the column before it ends, with no
+    // gutter between them, in rows of its own (「（単位：百万円）」 set flush
+    // after a title, in the row below it), belongs to that column, though it
+    // shares a row with a column further on.
+    for c in 1..=column {
+        let mine = (0..lines.len()).filter(|&i| out[i] == Some(c)).collect::<Vec<_>>();
+        let [i] = mine[..] else { continue };
+        let Some((s, _, em, x)) = lines[i] else { continue };
+        let Some(d) = out.iter().flatten().copied().filter(|&d| d < c).max() else { continue };
+        let before = (0..lines.len()).filter(|&j| out[j] == Some(d)).filter_map(|j| lines[j]).collect::<Vec<_>>();
+        let end = before.iter().map(|l| l.1).fold(f32::NEG_INFINITY, f32::max);
+        if s - end < GUTTER * em && !before.iter().any(|l| overlap(x, l.3)) {
+            out[i] = Some(d);
+        }
+    }
     let used = out.iter().flatten().copied().collect::<std::collections::BTreeSet<_>>();
     let bands = used
         .iter()
@@ -400,13 +467,35 @@ fn columns(lines: &[Option<Extent>]) -> Vec<Option<usize>> {
             .enumerate()
             .all(|(b, y)| a == b || (x[0] < y[1] && y[0] < x[1]))
     });
-    if !side_by_side {
+    // Columns of one measure (the two 段 of a page, one holding a table
+    // the lines here do not measure beside the other's notes) stand side by
+    // side though their measured lines share no band: each holds a line as
+    // long as the longest of every other, over most of its own extent.
+    let measure = used
+        .iter()
+        .map(|&c| {
+            let own = lines.iter().zip(&out).filter(|(_, o)| **o == Some(c)).filter_map(|(l, _)| *l).collect::<Vec<_>>();
+            let longest = own.iter().map(|l| l.1 - l.0).fold(0., f32::max);
+            let em = own.iter().map(|l| l.2).fold(f32::INFINITY, f32::min);
+            (longest, em, own.len())
+        })
+        .collect::<Vec<_>>();
+    let one_measure = measure.len() >= 2
+        && measure.iter().all(|m| m.2 >= 2 && m.0 >= MEASURE * m.1 && (m.0 - measure[0].0).abs() <= 0.5 * m.1);
+    if !side_by_side && !one_measure {
         for o in out.iter_mut().flatten() {
             *o = 0;
         }
     }
     out
 }
+
+/// The least length, in em, of the longest line of each of two columns of
+/// one measure ([`columns`]): the measure of a 段, not of a short signature.
+const MEASURE: f32 = 20.;
+
+/// The least gutter, in em, between columns set side by side.
+const GUTTER: f32 = 0.5;
 
 /// The end of every column of `lines`, by column number: the end most
 /// provision lines (starting at most [`MAX_LEVEL`] em below `tops`) reach,
@@ -857,6 +946,47 @@ impl Indents {
                 let after = (k + 1..r.lines.len()).map_while(|j| together(&j));
                 alone(&r.lines[k]) && before.chain(after).any(|b| (a.0 - b.0).abs() > 0.2 * a.2)
             };
+            // Consecutive lines, each a Word paragraph of its own in one
+            // column, that end together while starting apart, the first and
+            // at least one other deeper than any provision (signers whose
+            // titles differ in length, set against the end): every one of
+            // them is set against the end, however long its title. A run
+            // opened by a shallower line (a date the signer shares a line
+            // with, a title) is not taken.
+            let mut k = 0;
+            while k < r.lines.len() {
+                let run_end = |a: Extent| {
+                    (k..r.lines.len())
+                        .take_while(|&j| {
+                            let l = &r.lines[j];
+                            columns[j] == columns[k]
+                                && alone(l)
+                                && !l.square
+                                && l.extent.is_some_and(|b| (a.1 - b.1).abs() <= 0.2 * a.2)
+                        })
+                        .count()
+                };
+                let n = match (r.lines[k].extent, columns[k]) {
+                    (Some(a), Some(_)) if alone(&r.lines[k]) && !r.lines[k].square => run_end(a),
+                    _ => 0,
+                };
+                let run = &r.lines[k..k + n];
+                let starts = run.iter().filter_map(|l| l.extent.map(|e| (e.0, e.2))).collect::<Vec<_>>();
+                let ragged = starts.iter().any(|a| starts.iter().any(|b| (a.0 - b.0).abs() > 0.2 * a.1));
+                let deep = run
+                    .iter()
+                    .zip(&columns[k..k + n])
+                    .map(|(l, c)| {
+                        matches!((l.extent, c), (Some((s, _, e, _)), Some(c)) if level(*c, s, e).is_some_and(|v| v > MAX_LEVEL))
+                    })
+                    .collect::<Vec<_>>();
+                if ragged && deep.first() == Some(&true) && deep.iter().filter(|d| **d).count() >= 2 {
+                    out.flush[r.field].extend(run.iter().map(|l| l.position));
+                    k += n;
+                } else {
+                    k += 1;
+                }
+            }
             for (k, (line, c)) in r.lines.iter().zip(columns).enumerate() {
                 let BoundLine { position, extent: s, len, .. } = *line;
                 // A line whose second part is set at the foot of the column
@@ -989,7 +1119,8 @@ impl Indents {
     }
 
     /// A paragraph whose original lines all start deeper than any provision
-    /// (past [`MAX_LEVEL`]) and end the same whole number of em before the
+    /// (past [`MAX_LEVEL`]), or belong to a run of lines set against the end
+    /// with one that does, and end the same whole number of em before the
     /// end of their column: a signature or a note set toward the foot. It is
     /// aligned to the end, that many em short of it (in `size` half-points).
     pub(crate) fn end_indent(&self, field: Field, position: usize, text: &str, size: usize) -> Option<i32> {
@@ -997,7 +1128,9 @@ impl Indents {
         let n = compact(text).chars().count();
         let starts = self.lines[fi].range(position..position + n).collect::<Vec<_>>();
         if starts.first().map(|(p, _)| **p) != Some(position)
-            || starts.iter().any(|(p, l)| self.squares[fi].contains(p) || !l.is_some_and(|l| l > MAX_LEVEL))
+            || starts.iter().any(|(p, l)| {
+                self.squares[fi].contains(p) || !l.is_some_and(|l| l > MAX_LEVEL || self.flush[fi].contains(p))
+            })
         {
             return None;
         }
@@ -1065,7 +1198,7 @@ fn one_line_rest(first: i32, text: &str) -> i32 {
 }
 
 /// A paragraph opening with a label set off by a space (「一　」「第二条の二　」
-/// 「イ　」「（１）　」): the shape the original sets with a hanging indent.
+/// 「イ　」「（１）　」「⒤　」): the shape the original sets with a hanging indent.
 fn label(text: &str) -> bool {
     let t = text.trim_start();
     let Some(k) = t.chars().position(char::is_whitespace).filter(|k| (1..=12).contains(k)) else {
@@ -1078,6 +1211,9 @@ fn label(text: &str) -> bool {
             .contains(c)
             || c.is_ascii_digit()
             || ('０'..='９').contains(&c)
+            // One glyph of a number or letter in a circle or parentheses
+            // (「①」「⑴」「⒤」).
+            || ('\u{2460}'..='\u{24FF}').contains(&c)
     })
 }
 
@@ -1452,6 +1588,31 @@ mod tests {
             twips(&i, &docs, "（６）賃貸等不動産の状況", 3),
             Some((320, format!("{:?}", Some(Hanging(160)))))
         );
+        let hanging = |l: i32| Some((l, format!("{:?}", Some(Hanging(160)))));
+        // case-17 p2: the notes fill the right column; the left one holds
+        // the title and 「（単位：百万円）」, set flush after the title in the
+        // row below it, then a table. The notes keep the right column's top.
+        assert_eq!(twips(&i, &docs, "１次の事項を注記すること。", 1), hanging(160));
+        assert_eq!(twips(&i, &docs, "（１）継続企業の前提", 3), hanging(320));
+        // case-17 p9: the same notes under a table that runs on from the
+        // left column into the right one, with no measured line beside them.
+        assert_eq!(twips(&i, &docs, "１顧客との契約に基づく義務", 1), hanging(160));
+        assert_eq!(twips(&i, &docs, "（１）当該連結会計年度に認識した収益", 3), hanging(320));
+    }
+
+    #[test]
+    fn a_column_of_lines_beside_the_body_and_the_body_keep_their_tops() {
+        // A title column (one line touching the next one along the axis in
+        // a row of its own) beside a column of notes.
+        let l = |s: f32, e: f32, y: f32| Some((s, e, 8., [y, y + 8.]));
+        let lines = [l(61., 149., 0.), l(133., 349., 10.), l(349., 413., 20.), l(429., 789., 20.), l(437., 789., 30.)];
+        assert_eq!(columns(&lines), vec![Some(0), Some(0), Some(0), Some(2), Some(2)]);
+        // Two columns of one measure whose measured lines share no band.
+        let lines = [l(61., 421., 0.), l(69., 421., 10.), l(429., 789., 300.), l(437., 789., 310.)];
+        assert_eq!(columns(&lines), vec![Some(0), Some(0), Some(1), Some(1)]);
+        // A short signature in a band of its own is no column.
+        let lines = [l(61., 421., 0.), l(69., 421., 10.), l(429., 509., 300.), l(429., 489., 310.)];
+        assert_eq!(columns(&lines), vec![Some(0); 4]);
     }
 
     #[test]
@@ -1507,6 +1668,49 @@ mod tests {
         // em grid of the cell.
         let (i, docs) = analyzed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-12.pdf"));
         assert_eq!(twips_in(&i, &docs, Field::Paragraph, "五四人", 0), None);
+    }
+
+    #[test]
+    fn lines_set_solid_and_closing_brackets_keep_their_cell_lines() {
+        // case-17 p5: the items of the cash flow statement stand one em in
+        // under 「営業活動によるキャッシュ・フロー」; the cell's 「（△））」
+        // ends in two half-width brackets that are as long as they are wide.
+        let (i, docs) = analyzed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"));
+        let left = |l: i32| Some((l, "None".to_string()));
+        assert_eq!(twips(&i, &docs, "当期純利益（又は当期純損失（△））", 0), left(160));
+        assert_eq!(twips(&i, &docs, "減価償却費", 0), left(160));
+        // 株主資本等変動計算書: a label wrapped onto three lines set solid
+        // (8 pt apart in 8 pt type) one em in from 「当期首残高」.
+        assert_eq!(twips(&i, &docs, "株主資本以外の項目の当期変動額（純額）", 0), left(160));
+        // A total centred in a cell the parser joined with two labels at
+        // its top stays unindented.
+        assert_eq!(twips(&i, &docs, "純資産の部合計", 0), None);
+    }
+
+    #[test]
+    fn a_wrapped_line_one_em_in_and_one_em_short_is_not_centred() {
+        // 20260729g00169 p98: 「一　変更前及び変更後の…」 wraps onto a line
+        // one em in that ends one em before the cell's far edge, as far from
+        // both edges; it hangs like 「二」 below it.
+        let (i, docs) = analyzed(include_bytes!(
+            "../../kanpo-parser/tests/data/source-inserted-structure/20260729g001690098.pdf"
+        ));
+        let hanging = |l: i32| Some((l, format!("{:?}", Some(Hanging(160)))));
+        assert_eq!(twips_in(&i, &docs, Field::After, "一変更前及び変更後の登録", 1), hanging(160));
+        assert_eq!(twips_in(&i, &docs, Field::After, "二変更した年月日", 1), hanging(160));
+    }
+
+    #[test]
+    fn an_item_numbered_in_one_glyph_hangs() {
+        // case-08 p1: the one-line 「⒤」 item under 「（２）」 hangs one em
+        // like the wrapped 「⒤」 of the next 号.
+        assert!(label("⒤　その一年の対面により"));
+        assert!(label("①　申請"));
+        let (i, docs) = analyzed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-08.pdf"));
+        assert_eq!(
+            twips(&i, &docs, "⒤その一年の対面により行う授業", 1),
+            Some((800, format!("{:?}", Some(Hanging(160)))))
+        );
     }
 
     #[test]
