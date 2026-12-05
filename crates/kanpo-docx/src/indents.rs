@@ -409,7 +409,8 @@ fn columns(lines: &[Option<Extent>]) -> Vec<Option<usize>> {
 
 /// The end of every column of `lines`, by column number: the end most
 /// provision lines (starting at most [`MAX_LEVEL`] em below `tops`) reach,
-/// when at least two do. A line ending in hanging punctuation (ぶら下げ)
+/// when at least two do, unless every wrapped line ends past it at one
+/// furthest end. A line ending in hanging punctuation (ぶら下げ)
 /// runs past the end and is no evidence of it. A line its paragraph
 /// continues after (it wraps) is set to the end of its column: it alone
 /// shows the end when no provision line reaches past it. Without that
@@ -435,10 +436,17 @@ fn column_ends(
                 .iter()
                 .map(|e| e.0)
                 .max_by(|a, b| count(*a).cmp(&count(*b)).then(a.total_cmp(b)))?;
-            if count(end) >= 2 {
-                return Some((c, end));
-            }
             let last = ends.iter().map(|e| e.0).reduce(f32::max)?;
+            if count(end) >= 2 {
+                // A column cannot end before a line that wraps inside it.
+                // Short items (「［同左］」) may share an end no wrapped line
+                // reaches. When every wrapped line ends past it, at the
+                // column's furthest end, the column ends there.
+                let mut wrapped = ends.iter().filter(|e| e.2).peekable();
+                let short = wrapped.peek().is_some()
+                    && wrapped.all(|e| e.0 > end + 0.1 * em && (e.0 - last).abs() <= 0.1 * em);
+                return Some((c, if short { last } else { end }));
+            }
             ends.iter()
                 .any(|e| e.2 && (e.0 - last).abs() <= 0.1 * em)
                 .then_some((c, last))

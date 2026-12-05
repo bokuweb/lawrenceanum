@@ -126,6 +126,24 @@ fn original_confirmed_source_change_label_words_are_header_labels() {
     }
 }
 
+/// No.4 p1 prints 「変　更　後」「変　更　前」 letter-spaced on one ruled
+/// caption band. Every letter of both captions is a caption glyph, as the
+/// 改　正　後 letters are, so the writer can print the whole caption.
+#[test]
+fn letter_spaced_horizontal_change_captions_are_header_labels() {
+    let pdf = include_bytes!("data/workbook/case-04.pdf");
+    let a = kanpo_parser::analyze_item(&kanpo_parser::page_inputs(pdf).unwrap());
+    let mut labels = a.pages[0]
+        .words
+        .iter()
+        .map(|w| serde_json::to_value(w).unwrap())
+        .filter(|w| w["status"] == "header_label")
+        .map(|w| (w["x0"].as_f64().unwrap(), w["text"].as_str().unwrap().to_owned()))
+        .collect::<Vec<_>>();
+    labels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(labels.into_iter().map(|l| l.1).collect::<String>(), "変更後変更前");
+}
+
 #[test]
 fn preexisting_preamble_table_is_retained_as_one_exact_native_table() {
     let pdf = include_bytes!("data/source-comparison-labels/20260924g002110029.pdf");

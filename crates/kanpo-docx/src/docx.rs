@@ -1087,6 +1087,23 @@ mod tests {
         }
     }
 
+    /// No.4 p.14 prints 「変　更　後」「変　更　前」 letter-spaced and centred
+    /// over the two fields. The 変更前 field opens with short 「［同左］」
+    /// items; its column still ends where its wrapped lines end, so both
+    /// captions keep the page's blanks and centring.
+    #[test]
+    fn letter_spaced_change_captions_are_centred_with_their_blanks() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-04.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        for caption in ["変　　　　更　　　　後", "変　　　　更　　　　前"] {
+            let cell = doc
+                .split("<w:tc>")
+                .find(|c| c.contains(&format!(">{caption}<")))
+                .unwrap_or_else(|| panic!("caption cell {caption}"));
+            assert!(cell.contains("<w:jc w:val=\"center\""), "centred {caption}: {cell}");
+        }
+    }
+
     /// No.4 第３ 変更後: the frame around 固定電話番号 widens at the foot of
     /// the ワイヤレス固定電話 row (p.18) to take in the last two columns. That
     /// row's third column has the frame's dashed left side and, with the
