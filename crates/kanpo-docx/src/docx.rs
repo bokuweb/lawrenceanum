@@ -133,7 +133,7 @@ pub(crate) fn write_documents(
         let line_paragraphs = |line: Vec<(String, bool)>, first: &mut bool, paragraph_cursor: &mut usize| {
             let mut out = vec![];
             for line in split_source_heading(line, if *first { source_heading } else { None }) {
-                let line = source_label_spaces(line, &layout, true);
+                let line = source_label_spaces(line, &layout, true, Field::Paragraph);
                 let line = styles.place_gaps(Field::Paragraph, line);
                 let mut p = Paragraph::new();
                 if let Some(&twips) = signature_leading[k].get(paragraph_cursor) {
@@ -423,9 +423,10 @@ fn source_label_spaces(
     line: Vec<(String, bool)>,
     layout: &Layout<'_>,
     prose: bool,
+    field: Field,
 ) -> Vec<(String, bool)> {
     let text = line.iter().map(|(s, _)| s.as_str()).collect::<String>();
-    let gaps = layout.label_gaps(&text, prose);
+    let gaps = layout.label_gaps(&text, prose, field);
     if gaps.is_empty() {
         return line;
     }
@@ -683,7 +684,7 @@ fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], wid
 }
 
 fn cell_line(line: Vec<(String, bool)>, header: bool, prose: bool, layout: &Layout<'_>, styles: &Styles, field: Field, scale: f32) -> Paragraph {
-    let line = source_label_spaces(line, layout, prose);
+    let line = source_label_spaces(line, layout, prose, field);
     let line = styles.place_gaps(field, line);
     let mut p = Paragraph::new();
     let size=styles.paragraph_font(field,&line.iter().map(|r|r.0.as_str()).collect::<String>()).unwrap_or_else(||styles.default_font());p=p.size((size as f32*scale).round().max(1.) as usize);
@@ -1815,6 +1816,40 @@ mod tests {
             "{items:?}"
         );
         assert_eq!(paragraphs.iter().filter(|p| p.starts_with('⒤')).count(), 2);
+    }
+
+    #[test]
+    fn a_blank_set_at_a_line_end_stays_between_item_and_description() {
+        // case-08 p2: 「三　…に規定する一般課程」 stops one em short of the
+        // column end and 「次に掲げる事項」 goes on at the next line's head.
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-08.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let (_, paragraphs) = rows_and_paragraphs(&doc);
+        let item = paragraphs
+            .iter()
+            .find(|p| p.starts_with("三　学校教育法第百二十四条"))
+            .expect("item 三");
+        assert!(item.ends_with("一般課程　次に掲げる事項"), "{item}");
+        // A line wrapped at the column end gets no blank.
+        let wrapped = paragraphs
+            .iter()
+            .find(|p| p.starts_with("（ii）　その修業期間を通ずる単位数"))
+            .expect("（ii）");
+        assert!(wrapped.contains("十三単位以上であり、かつ、その修業期間"), "{wrapped}");
+        assert_eq!(wrapped.matches('\u{3000}').count(), 1, "{wrapped}");
+    }
+
+    #[test]
+    fn a_contents_entry_keeps_its_letters_together_where_the_heading_is_spaced() {
+        // case-02 p1: the contents in both comparison cells end with 「附則」
+        // set together; the 府令's own heading on p10 is 「附　則」.
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-02.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let (rows, paragraphs) = rows_and_paragraphs(&doc);
+        let cells = rows.iter().flat_map(|(a, b)| a.iter().chain(b)).collect::<Vec<_>>();
+        assert_eq!(cells.iter().filter(|p| p.as_str() == "附則").count(), 2, "{cells:?}");
+        assert!(!cells.iter().any(|p| p.as_str() == "附　則"));
+        assert!(paragraphs.iter().any(|p| p == "附　則"), "{paragraphs:?}");
     }
 
     fn xml(bytes: &[u8]) -> String {

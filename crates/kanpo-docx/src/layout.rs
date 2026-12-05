@@ -53,8 +53,8 @@ impl<'a> Layout<'a> {
         }
     }
 
-    pub fn label_gaps(&self, text: &str, prose: bool) -> Vec<(usize, usize)> {
-        self.spacing.gaps(text, prose)
+    pub fn label_gaps(&self, text: &str, prose: bool, field: kanpo_parser::media::Field) -> Vec<(usize, usize)> {
+        self.spacing.gaps_in(text, prose, field)
     }
 
     pub fn columns(&self, t: &NestedTable, width: usize) -> Vec<usize> {
