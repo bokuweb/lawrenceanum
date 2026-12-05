@@ -29,20 +29,50 @@ fn line_boxes(
     line: &Line,
     counts: &BTreeMap<usize, usize>,
 ) -> Option<Vec<[f32; 4]>> {
+    Some(line_words(page, line, counts)?.into_iter().map(|(_, b)| b).collect())
+}
+
+/// The Words of a line, bound to it exactly once, with their original boxes,
+/// in the order that spells its text: the order the line lists them in, or,
+/// where it lists one out of place (a circled number read in after layout
+/// comes last, 「その他採用…」「⑪」), their order along the line, when only
+/// one direction of reading spells the text.
+fn line_words(
+    page: &PageTrace,
+    line: &Line,
+    counts: &BTreeMap<usize, usize>,
+) -> Option<Vec<(usize, [f32; 4])>> {
     if line.table.is_some() || line.words.is_empty() {
         return None;
     }
-    let mut text = String::new();
-    let mut boxes = vec![];
+    let mut words = vec![];
     for &id in &line.words {
         let w = page.words.get(id)?;
         if w.id != id || w.status != WordStatus::Used || counts.get(&id) != Some(&1) {
             return None;
         }
-        text.push_str(&compact(&w.text));
-        boxes.push(page.original_glyph_bounds(id)?);
+        words.push((id, page.original_glyph_bounds(id)?));
     }
-    (text == compact(&line.text)).then_some(boxes)
+    let text = compact(&line.text);
+    let spells = |words: &[(usize, [f32; 4])]| {
+        words.iter().map(|&(id, _)| compact(&page.words[id].text)).collect::<String>() == text
+    };
+    if spells(&words) {
+        return Some(words);
+    }
+    let mut orders = [0, 1].map(|axis| {
+        let mut order = words.clone();
+        order.sort_by(|a, b| a.1[axis].total_cmp(&b.1[axis]));
+        order
+    });
+    match orders.each_ref().map(|o| spells(o)) {
+        [true, false] => Some(std::mem::take(&mut orders[0])),
+        [false, true] => Some(std::mem::take(&mut orders[1])),
+        [true, true] if orders[0].iter().map(|w| w.0).eq(orders[1].iter().map(|w| w.0)) => {
+            Some(std::mem::take(&mut orders[0]))
+        }
+        _ => None,
+    }
 }
 
 /// The geometry of the leading words of a line, up to the first word that
@@ -100,10 +130,11 @@ pub(crate) fn lead_extent(
     line: &Line,
     counts: &BTreeMap<usize, usize>,
 ) -> Option<f32> {
-    let boxes = line_boxes(page, line, counts)?;
+    let words = line_words(page, line, counts)?;
+    let boxes = words.iter().map(|w| w.1).collect::<Vec<_>>();
     let head = (1..=boxes.len()).rev().find_map(|n| flow(&boxes[..n]))?;
     let extent = boxes[0][head.axis + 2] - boxes[0][head.axis];
-    let chars = compact(&page.words[line.words[0]].text)
+    let chars = compact(&page.words[words[0].0].text)
         .chars()
         .count()
         .max(1);
@@ -132,7 +163,8 @@ pub(crate) fn first_gap(
     line: &Line,
     counts: &BTreeMap<usize, usize>,
 ) -> Option<LineGap> {
-    let boxes = line_boxes(page, line, counts)?;
+    let words = line_words(page, line, counts)?;
+    let boxes = words.iter().map(|w| w.1).collect::<Vec<_>>();
     let (n, head) = (1..=boxes.len())
         .rev()
         .find_map(|n| flow(&boxes[..n]).map(|g| (n, g)))?;
@@ -146,7 +178,7 @@ pub(crate) fn first_gap(
     };
     let mut seen = 0;
     let measured = boxes[..n].windows(2).enumerate().find_map(|(k, w)| {
-        seen += compact(&page.words[line.words[k]].text).chars().count();
+        seen += compact(&page.words[words[k].0].text).chars().count();
         (w[1][axis] - w[0][axis + 2] >= 0.5 * head.em).then_some(LineGap {
             at: seen,
             label_end: Some(w[0][axis + 2]),

@@ -631,13 +631,24 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
     // column end, the paragraph the parser made runs a line of its own (in
     // `a`'s region) further, `b`'s first Word would have fitted after `a`,
     // and no bracket is open. Nothing forced `a` to stop short.
-    let stops_short = |a: usize, b: usize, ids: &[usize], starts: &BTreeSet<usize>| {
+    //
+    // `new` is `Some(begins)` when the end is measured in `a`'s column of a
+    // page whose region holds several: there, a line kept whole (`kept`)
+    // does not end the paragraph, and where `a` begins a paragraph with a
+    // label and its space and `b` starts level with it, no wrap sets `b`
+    // there (it would stand one em off, or under the label's end), so `a`
+    // needs no longer line beside it.
+    let stops_short = |a: usize, b: usize, ids: &[usize], starts: &BTreeSet<usize>, new: Option<bool>| {
         let (Some(ga), Some(end)) = (measured[a], ends[a]) else { return false };
         let axis = ga.axis;
         let room = end - ga.bounds[axis + 2];
         let start = starts.range(..=src[a].pos).next_back().copied().unwrap_or(0);
         let next = starts.range(src[b].pos..).next().copied().unwrap_or(usize::MAX);
-        let wide = ids.iter().map(|&i| &src[i]).any(|s| {
+        let first = body
+            && new == Some(true)
+            && src[a].gap.is_some_and(|g| g.at <= LABEL)
+            && measured[b].is_some_and(|gb| gb.axis == axis && (gb.bounds[axis] - ga.bounds[axis]).abs() <= 0.25 * ga.em);
+        let wide = first || ids.iter().map(|&i| &src[i]).any(|s| {
             s.pos != src[a].pos
                 && (start..next).contains(&s.pos)
                 && s.span.is_some_and(|g| g.bounds[axis + 2] - ga.bounds[axis + 2] >= 2. * ga.em)
@@ -695,9 +706,26 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
         let measure = measured[b].is_some_and(|gb| {
             gb.axis == axis && (gb.bounds[axis + 2] - ga.bounds[axis + 2]).abs() <= 0.25 * ga.em
         });
+        // A next line starting level with `a` that would not fit whole in
+        // the room after it, and runs to the column end itself or stands in
+        // a block set two ems or more into the column, may be the rest of a
+        // unit set unbroken (a name wrapped at its word space, an address
+        // before its building, a form label wrapped at a phrase): `a`
+        // stopped short to keep it whole. Only a label and its space whose
+        // head fits in the room shows the next item (「①　…」 after
+        // 「…の合計額」).
+        let kept = measured[b].is_some_and(|gb| {
+            let head = |g: LineGap| g.label_end.map_or(g.at as f32 * gb.em, |end| end - gb.bounds[axis]);
+            gb.axis == axis
+                && (gb.bounds[axis] - ga.bounds[axis]).abs() <= 0.25 * ga.em
+                && gb.bounds[axis + 2] - gb.bounds[axis] > room
+                && (full(&gb, end, ga.em) || columns[a].is_some_and(|(from, _)| ga.bounds[axis] - from >= 2. * ga.em))
+                && !src[b].gap.is_some_and(|g| g.at <= LABEL && head(g) + ga.em <= room)
+        });
         room >= 2. * ga.em
             && !column
             && !measure
+            && !(new.is_some() && kept)
             && wide
             && lead.is_some_and(|lead| lead + ga.em <= room)
             && !open
@@ -753,7 +781,7 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
         // after a line that stops short.
         let region_break = (src[a].page, src[a].region) != (src[b].page, src[b].region)
             && measured[a].zip(measured[b]).is_some_and(|(ga, gb)| similar(&ga, &gb))
-            && stops_short(a, b, &by_region[&(src[a].page, src[a].region)], &starts);
+            && stops_short(a, b, &by_region[&(src[a].page, src[a].region)], &starts, None);
         if turns || row && !open() || region_break {
             cuts.insert(src[b].pos);
         }
@@ -776,8 +804,72 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
                 continue;
             }
             if !starts.contains(&b.pos) {
-                if measured[w[0]].zip(measured[w[1]]).is_some_and(|(ga, gb)| ends_paragraph(&ga, &gb, &region))
-                    && stops_short(w[0], w[1], ids, &starts)
+                // In body text a region may hold columns of the page side by
+                // side: only the lines of `a`'s column share its lanes.
+                let column = |ga: &Geometry| {
+                    let axis = ga.axis;
+                    region
+                        .iter()
+                        .copied()
+                        .filter(|g| {
+                            !body
+                                || g.axis == axis
+                                    && columns[w[0]].is_some_and(|(from, to)| g.bounds[axis] < to && from < g.bounds[axis + 2])
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let begins = |i: usize| starts.contains(&src[i].pos) || cuts.contains(&src[i].pos);
+                // A body line that returns to the first line's indent of its
+                // paragraph, after continuation lines set at another, starts
+                // the next paragraph: no wrap leaves the continuation indent.
+                let outdent = || {
+                    let (Some(ga), Some(gb)) = (measured[w[0]], measured[w[1]]) else { return false };
+                    let axis = ga.axis;
+                    let em = ga.em.min(gb.em);
+                    let Some(j) = (0..=k).rev().find(|&j| begins(ids[j])) else { return false };
+                    let Some(lines) = ids[j..=k]
+                        .iter()
+                        .map(|&i| measured[i].filter(|g| similar(g, &ga)))
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        return false;
+                    };
+                    let at = |g: &Geometry, x: f32| (g.bounds[axis] - x).abs() <= 0.25 * em;
+                    let first = lines[0].bounds[axis];
+                    // The lines before `a` wrapped: each runs to its column end
+                    // (not names set flush to the foot under one another).
+                    let wrapped = ids[j..k]
+                        .iter()
+                        .zip(&lines)
+                        .all(|(&i, g)| ends[i].is_some_and(|end| full(g, end, em)));
+                    // A first line set out of its continuation lines hangs a
+                    // label with its space (「①　…」 over lines one em in); a
+                    // title read into the paragraph before its text has none.
+                    let hangs = lines.len() >= 2 && first < lines[1].bounds[axis];
+                    // Each line is one run of text: a line that sets a second
+                    // run apart (a name at the foot of a 任免 entry, a line of
+                    // the next column read into it) has no indent to return to.
+                    let single = ids[j..=k + 1]
+                        .iter()
+                        .all(|&i| src[i].pieces.as_ref().is_some_and(|p| p.runs.len() == 1));
+                    lines.len() >= 2
+                        && single
+                        && wrapped
+                        && (!hangs || src[ids[j]].gap.is_some_and(|g| g.at <= LABEL))
+                        && adjacent(&ga, &gb)
+                        && lines[1..].iter().all(|g| at(g, lines[1].bounds[axis]))
+                        && (first - lines[1].bounds[axis]).abs() >= 0.75 * em
+                        && at(&gb, first)
+                        && open_bracket(&stream[src[ids[j]].pos..b.pos].iter().collect::<String>()).is_none()
+                };
+                // The page ends a paragraph after `a` as measured in the whole
+                // region, or, in body text, in `a`'s column of the page.
+                let pair = measured[w[0]].zip(measured[w[1]]);
+                if pair.is_some_and(|(ga, gb)| ends_paragraph(&ga, &gb, &region)) && stops_short(w[0], w[1], ids, &starts, None)
+                    || body
+                        && pair.is_some_and(|(ga, gb)| ends_paragraph(&ga, &gb, &column(&ga)))
+                        && stops_short(w[0], w[1], ids, &starts, Some(begins(w[0])))
+                    || body && outdent()
                 {
                     cuts.insert(b.pos);
                 }
@@ -2307,6 +2399,37 @@ mod tests {
             "{body:#?}"
         );
         assert!(has("同条第二十項の表第二百五十八条第一項第三号の項中「<表>"), "{body:#?}");
+    }
+
+    #[test]
+    fn note_items_start_the_printed_lines_they_start() {
+        // No.17 記載上の注意 (PDF pp. 2, 3, 6, 7, 11): each item starts a
+        // printed line after a line that stops short of its column (「…と。）」
+        // before ⑪, 「…合計額」 before ①, 「（記載上の注意）」 before 「監査役…」,
+        // each beside lines of the page's other column), at the first line's
+        // indent after the item before it wrapped one em in (② after ①'s full
+        // second line), or level with a labelled first line that stops short
+        // (④ after ③). ⑪ and ⑫ are listed after their text among the line's
+        // Words.
+        let body = workbook_body(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"));
+        let count = |prefix: &str| body.iter().filter(|p| starts(p, prefix)).count();
+        for (prefix, n) in [
+            ("⑪　その他採用した重要な会計方針", 2),
+            ("⑫　子会社等が採用した会計方針", 1),
+            ("②　当該事業年度に係る財務諸表の①に掲げる項目に計上した額", 1),
+            ("①　破産更生債権", 2),
+            ("②　危険債権", 2),
+            ("③　３カ月以上延滞債権", 2),
+            ("④　貸出条件緩和債権", 2),
+            ("⑤　正常債権", 2),
+            ("④　のれんの償却に関する事項", 1),
+            ("監査役（監査等委員会設置会社", 1),
+        ] {
+            assert_eq!(count(prefix), n, "{prefix}: {body:#?}");
+        }
+        assert!(body.iter().any(|p| p == "③　連結される子会社の事業年度等に関する事項"), "{body:#?}");
+        // The heading stands alone wherever it is printed.
+        assert!(body.iter().all(|p| !starts(p, "（記載上の注意）") || p.trim() == "（記載上の注意）"), "{body:#?}");
     }
 
     fn starts(text: &str, prefix: &str) -> bool {
