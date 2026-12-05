@@ -2543,6 +2543,31 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_bracket_around_two_stacked_rows_of_a_title_is_written() {
+        // 様式の題名「第　期（年　月　日から／年　月　日まで）損益計算書」: 縦に長い括弧の4つの半分は
+        // 私用の字形で、2段の行を囲む。括弧を書き、見出しの割注など欄の書式は保つ。
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let text = |s: &str| {
+            s.split("<w:t xml:space=\"preserve\">")
+                .skip(1)
+                .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                .collect::<String>()
+        };
+        let titles = doc
+            .split("<w:p ")
+            .map(|p| text(p.split_once("</w:p>").map_or(p, |(p, _)| p)))
+            .filter(|t| t.contains("日まで") && t.ends_with("計算書"))
+            .collect::<Vec<_>>();
+        assert_eq!(titles.len(), 7, "{titles:?}");
+        assert_eq!(titles[0], "第期　（年月　日から年月　日まで）損益計算書");
+        for title in &titles {
+            assert!(title.contains("（年月") && title.contains("日まで）"), "{title}");
+        }
+        assert_eq!(doc.matches("w:combine").count(), 1);
+    }
+
+    #[test]
     fn a_side_by_side_statement_form_keeps_its_two_account_columns_apart() {
         // 別表の貸借対照表の様式: 科目｜金額｜科目｜金額。資産と負債の科目が 1 行ずつ交互につながらず、同じ行の別のセルに入る。
         let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf");
