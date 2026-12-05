@@ -258,8 +258,8 @@ pub(crate) fn prepare_source(
             .position(|f| *f == field)
             .is_some_and(|i| matched[i])
     };
+    let order = image_order(&source.documents);
     if docs.len() == 1 {
-        let order = image_order(&source.documents);
         for asset in &order {
             if !allowed.contains(asset) {
                 continue;
@@ -285,15 +285,16 @@ pub(crate) fn prepare_source(
                 }
             }
         }
-        for asset in order.into_iter().rev() {
-            if !allowed.contains(&asset) {
-                continue;
-            }
-            if let Some(plan) = source.placements.iter().find(|p| p.asset == asset) {
-                if let Target::Stream { field, offset } = plan.target {
-                    if field_ok(field) {
-                        docs[0].insert_image(field, offset, asset);
-                    }
+    }
+    // Stream offsets run across all articles; the parser certified one owner.
+    for asset in order.into_iter().rev() {
+        if !allowed.contains(&asset) {
+            continue;
+        }
+        if let Some(plan) = source.placements.iter().find(|p| p.asset == asset) {
+            if let Target::Stream { field, offset } = plan.target {
+                if field_ok(field) {
+                    media::insert_image(&mut docs, field, offset, asset);
                 }
             }
         }

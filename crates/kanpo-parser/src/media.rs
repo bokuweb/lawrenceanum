@@ -25,7 +25,7 @@ pub mod baseline_shifts;
 pub mod fonts;
 #[path = "media_raster.rs"]
 pub mod raster;
-pub use model::{Block, Document, Inline, Row, Table};
+pub use model::{insert_image, Block, Document, Inline, Row, Table};
 type Rect = [f64; 4];
 
 #[derive(Debug, Clone, Serialize)]
@@ -705,6 +705,7 @@ fn analyze(pdf: &[u8], report: Option<serde_json::Value>) -> Result<MediaAnalysi
     let mut unresolved = Vec::new();
     let mut plans = Vec::new();
     let mut page_placements = Vec::new();
+    let mut free = BTreeSet::new();
     let mut inherited = false;
     for (pi, source) in sources.iter().enumerate() {
         if !source.capture_gaps().is_empty() {
@@ -754,6 +755,20 @@ fn analyze(pdf: &[u8], report: Option<serde_json::Value>) -> Result<MediaAnalysi
             }
             let plan = if documents.len() == 1 {
                 target(&asset, base, &layouts[pi], source, inherited)
+            } else if page_kind.is_some() {
+                // A free-standing draw on a page of several articles (the
+                // masthead beside the first page's contents) takes its place
+                // in the reading order when one article owns that offset.
+                match target(&asset, base, &layouts[pi], source, inherited) {
+                    Ok(Target::Stream { field, offset })
+                        if matched[index(field)]
+                            && model::stream_owner(&documents, field, offset).is_some() =>
+                    {
+                        free.insert(id);
+                        Ok(Target::Stream { field, offset })
+                    }
+                    _ => Err(anyhow::anyhow!("no one article owns the image offset")),
+                }
             } else {
                 Err(anyhow::anyhow!(
                     "image ownership needs one native instrument article"
@@ -795,10 +810,20 @@ fn analyze(pdf: &[u8], report: Option<serde_json::Value>) -> Result<MediaAnalysi
     }
     // Same-source-page overlaps require a compositor/group, never two duplicate
     // crops or a draw-order guess. Preserve both source payloads unresolved.
+    // A page surface painted before a draw lies under it: the draw needs no
+    // compositing with the surface, which stays at page scope.
+    let surfaces = page_placements
+        .iter()
+        .filter(|p| matches!(p.kind, PageImageKind::PageSurface))
+        .map(|p| p.asset)
+        .collect::<BTreeSet<_>>();
+    let under = |a: &Asset, b: &Asset| surfaces.contains(&a.id) && a.draw < b.draw;
     let mut rejected = BTreeSet::new();
     for (a, left) in assets.iter().enumerate() {
         for right in &assets[a + 1..] {
             if left.page == right.page
+                && !under(left, right)
+                && !under(right, left)
                 && left
                     .bounds
                     .zip(right.bounds)
@@ -894,7 +919,7 @@ fn analyze(pdf: &[u8], report: Option<serde_json::Value>) -> Result<MediaAnalysi
     for plan in plans {
         let applied = match plan.target {
             Target::Stream { field, offset } => {
-                model::insert_stream(&mut documents[0], field, offset, plan.asset)
+                model::insert_image(&mut documents, field, offset, plan.asset)
             }
             Target::Cell {
                 field,
@@ -923,6 +948,15 @@ fn analyze(pdf: &[u8], report: Option<serde_json::Value>) -> Result<MediaAnalysi
         }
     }
     placements.sort_by_key(|p| p.asset);
+    // A free-standing draw that found no place in the flow keeps its page.
+    unresolved.retain(|u| match u.asset {
+        Some(asset) if free.contains(&asset) => {
+            page_placements.push(PagePlacement { asset, page: u.page, kind: PageImageKind::IndependentGraphic });
+            false
+        }
+        _ => true,
+    });
+    page_placements.sort_by_key(|p| p.asset);
     unresolved.sort_by_key(|u| (u.page, u.asset));
     let ruby = ruby::analyze(base, &documents, &sources);
     let (parallel_bindings,unresolved_parallel)=underline_styles::bind(&styled.parallel_underlines,&styled.native,&documents,&styled.applied_fields,&sources);

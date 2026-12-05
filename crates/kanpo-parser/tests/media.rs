@@ -396,19 +396,30 @@ fn painted_glyph_readings_are_available_in_the_same_image_aware_document() {
 }
 
 #[test]
-fn original_supplement_keeps_full_page_surfaces_and_separate_graphic_at_page_scope() {
+fn original_supplement_keeps_full_page_surfaces_and_places_the_masthead_at_its_source_position() {
     use kanpo_parser::media::PageImageKind;
-    for (pdf, expected) in [
-        (include_bytes!("data/workbook/case-10-listed-1.pdf").as_slice(), 2),
-        (include_bytes!("data/workbook/case-10-listed-2.pdf").as_slice(), 1),
-        (include_bytes!("data/workbook/case-10-listed-3.pdf").as_slice(), 1),
+    // D7: the masthead 「官報」 is drawn at the top right of the first page,
+    // over the page surface and before every line of the contents in the
+    // vertical reading order, so it opens the first article's paragraph field.
+    for (pdf, masthead) in [
+        (include_bytes!("data/workbook/case-10-listed-1.pdf").as_slice(), true),
+        (include_bytes!("data/workbook/case-10-listed-2.pdf").as_slice(), false),
+        (include_bytes!("data/workbook/case-10-listed-3.pdf").as_slice(), false),
     ] {
         let result=analyze_pdf(pdf).unwrap();
         assert!(result.unresolved.is_empty(),"{:?}",result.unresolved);
-        assert_eq!(result.page_placements.len(),expected);
-        assert!(result.placements.is_empty());
+        assert_eq!(result.page_placements.len(),1);
         assert!(matches!(result.page_placements[0].kind,PageImageKind::PageSurface));
-        if expected==2 {assert!(matches!(result.page_placements[1].kind,PageImageKind::IndependentGraphic));}
+        if masthead {
+            assert_eq!(result.placements.len(),1);
+            let placement=&result.placements[0];
+            assert!(matches!(placement.target,Target::Stream{field:Field::Paragraph,offset:0}));
+            assert_ne!(placement.asset,result.page_placements[0].asset);
+            let Block::Paragraph{runs}=&result.documents[0].blocks[0] else {panic!("first block")};
+            assert!(matches!(runs.first(),Some(Inline::Image{asset}) if *asset==placement.asset));
+        } else {
+            assert!(result.placements.is_empty());
+        }
         for placement in &result.page_placements {
             let asset=&result.assets[placement.asset];
             assert_eq!(asset.page,placement.page);

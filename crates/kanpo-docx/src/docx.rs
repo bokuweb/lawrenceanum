@@ -2696,6 +2696,21 @@ mod tests {
     }
 
     #[test]
+    fn masthead_opens_the_first_page_before_its_contents() {
+        // The page draws the masthead 「官報」 at its top right, before the
+        // first column 「（号外）発行　内閣府」 of the vertical reading order.
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-1.pdf");
+        let files = zip_raw(&crate::convert(pdf, &[]).unwrap());
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        assert_eq!(doc.matches("<w:drawing>").count(), 1);
+        let image = doc.find("<w:drawing>").unwrap();
+        let text = ["<w:t>", "<w:t "].iter().filter_map(|t| doc.find(t)).min().unwrap();
+        assert!(image < text, "no text before the masthead");
+        assert!(doc[image..].contains("内閣府"));
+        assert!(!doc.contains("原本1ページの画像"), "the masthead is not an appendix image");
+    }
+
+    #[test]
     fn original_table_figure_keeps_its_physical_merged_cell_in_both_ocr_modes() {
         struct NeverOcr;
         impl crate::OcrEngine for NeverOcr {
