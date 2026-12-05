@@ -51,6 +51,13 @@ pub(crate) struct Indents {
     /// of their column ([`Indents::end_indent`]) though some of them start no
     /// deeper than a provision.
     flush: [std::collections::BTreeSet<usize>; 3],
+    /// Per field: start positions of the lines that start deeper than any
+    /// provision below the top of a column the region's tables show
+    /// ([`columns_beside`]), on the em grid or off it: a horizontal line is
+    /// measured in the height of its glyphs, a little more than its pitch,
+    /// so far down a column it may stand off the grid from one top and on
+    /// it from another.
+    deep: [std::collections::BTreeSet<usize>; 3],
     /// Per field: start positions of the lines set in the middle of their
     /// column ([`Indents::centred`]).
     centred: [std::collections::BTreeSet<usize>; 3],
@@ -202,7 +209,7 @@ fn extent(page: &PageTrace, ids: &[usize], axis: Option<usize>) -> Option<(Exten
 /// the size that sets most of the line's length. A super- or subscript
 /// (「10⁻⁶」, 「I₂」) is set smaller over a short run and does not change the
 /// grid the line's body text stands on.
-fn body_em(words: impl Iterator<Item = (f32, f32)>) -> Option<f32> {
+pub(crate) fn body_em(words: impl Iterator<Item = (f32, f32)>) -> Option<f32> {
     let words = words.collect::<Vec<_>>();
     let like = |a: f32, b: f32| (a - b).abs() <= 0.1 * a.max(b);
     let weight = |s: f32| words.iter().filter(|w| like(w.0, s)).map(|w| w.1).sum::<f32>();
@@ -288,6 +295,37 @@ fn cell_levels(page: &PageTrace, line: &Line) -> Vec<(usize, Option<i32>)> {
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
+    // A cell's only line that fills its cell from one or more ems in to the
+    // far edge is set at that indent, not against the far edge, when a label
+    // of its column that stops short of the far edge keeps the same indent
+    // (「剰余金の配当」 under 「新株の発行」): lines set against the far
+    // edge start together only when they are as long.
+    let only = |i: usize| {
+        let (cell, (_, lines)) = (order[i], cells[i].as_ref().filter(|l| l.0 == axis)?);
+        let (&[(_, s, e, Some(em))], Some(&inset)) = (&lines[..], insets.get(&cell.col)) else { return None };
+        let v = (s - edge(cell) - inset) / em;
+        ((v - v.round()).abs() <= 0.2).then_some((cell, s, em, v.round() as i32, far(cell) - e <= inset + 0.5 * em))
+    };
+    let mut measured = measured;
+    for i in 0..order.len() {
+        let Some((cell, s, em, level, true)) = only(i) else { continue };
+        let label = (0..order.len()).filter(|&j| j != i).filter_map(|j| Some((only(j)?, measured[j].first()?.1))).any(
+            |((other, o_s, o_em, o_level, o_reaches), kept)| {
+                other.col == cell.col
+                    && (other.colspan, other.rowspan) == (cell.colspan, cell.rowspan)
+                    && (edge(other) - edge(cell)).abs() <= 0.5
+                    && (far(other) - far(cell)).abs() <= 0.5
+                    && !o_reaches
+                    && kept == Some(o_level)
+                    && o_level == level
+                    && (o_s - s).abs() <= 0.2 * em
+                    && (o_em - em).abs() <= 0.1 * em
+            },
+        );
+        if level >= 1 && label {
+            measured[i][0].1 = Some(level);
+        }
+    }
     let mut out = vec![];
     let mut at = 0;
     for (cell, lines) in order.iter().zip(&measured) {
@@ -303,12 +341,15 @@ fn cell_levels(page: &PageTrace, line: &Line) -> Vec<(usize, Option<i32>)> {
 /// reading order, start a new line where they leave the band across the
 /// axis of the Word before.
 fn cell_lines(page: &PageTrace, ids: &[usize], text: &str) -> Option<(usize, Vec<(usize, f32, f32, Option<f32>)>)> {
-    if ids.is_empty()
-        || ids.iter().map(|&id| page.words.get(id).map(|w| compact(&w.text))).collect::<Option<String>>()?
-            != compact(text)
-    {
+    if ids.is_empty() {
         return None;
     }
+    // The Words spell the cell as listed, or line by line once the Words of
+    // each line are read along it (checked below): the parser lists a Word
+    // set across its line (「MHz」 in one em of a vertical line) after the
+    // other Words of that line.
+    let listed = ids.iter().map(|&id| page.words.get(id).map(|w| compact(&w.text))).collect::<Option<String>>()?
+        == compact(text);
     let own = ids.iter().map(|&id| extent(page, &[id], None)).collect::<Vec<_>>();
     let mut axes = [0, 0];
     for e in own.iter().flatten() {
@@ -324,36 +365,57 @@ fn cell_lines(page: &PageTrace, ids: &[usize], text: &str) -> Option<(usize, Vec
         .iter()
         .zip(&own)
         .map(|(&id, e)| match e {
-            Some((e, a)) => (*a == axis).then_some((id, *e, false)),
+            Some((e, a)) if *a == axis => Some((id, *e, false, false)),
+            // A Word shaped along the other axis (「MHz」 set across one em
+            // of a vertical line) is measured only inside a line too, and
+            // leaves the line its own band.
+            Some(_) => along(page, id, axis).filter(|_| axes[axis] > 0).map(|e| (id, e, true, true)),
             None => match extent(page, &[id], Some(axis)) {
-                Some((e, a)) => (a == axis).then_some((id, e, false)),
-                None => along(page, id, axis).filter(|e| axes[axis] > 0 && e.1 - e.0 >= e.2).map(|e| (id, e, true)),
+                Some((e, a)) => (a == axis).then_some((id, e, false, false)),
+                None => along(page, id, axis).filter(|e| axes[axis] > 0 && e.1 - e.0 >= e.2).map(|e| (id, e, true, false)),
             },
         })
         .collect::<Option<Vec<_>>>()?;
     let mut lines: Vec<(usize, f32, f32, Vec<(f32, f32)>)> = vec![];
+    let mut read: Vec<Vec<(f32, usize)>> = vec![];
     let mut band: Option<[f32; 2]> = None;
     let mut at = 0;
-    for (id, (s, e, em, cross), loose) in words {
+    for (id, (s, e, em, cross), loose, across) in words {
         // Lines set solid (their pitch the em) touch across the axis by a
         // sliver of their glyph bounds; a Word of the same line shares
         // most of its band.
         let joins = band.is_some_and(|b| {
             b[1].min(cross[1]) - b[0].max(cross[0]) > SAME_LINE * (b[1] - b[0]).min(cross[1] - cross[0])
         });
-        match lines.last_mut() {
-            Some(l) if joins => {
+        match (lines.last_mut(), read.last_mut()) {
+            (Some(l), Some(r)) if joins => {
                 l.1 = l.1.min(s);
                 l.2 = l.2.max(e);
                 if !loose {
                     l.3.push((em, e - s));
                 }
+                r.push((s, id));
             }
             _ if loose => return None,
-            _ => lines.push((at, s, e, vec![(em, e - s)])),
+            _ => {
+                lines.push((at, s, e, vec![(em, e - s)]));
+                read.push(vec![(s, id)]);
+            }
         }
-        band = Some(cross);
+        if !across {
+            band = Some(cross);
+        }
         at += compact(&page.words[id].text).chars().count();
+    }
+    if !listed {
+        let mut spelled = String::new();
+        for line in &mut read {
+            line.sort_by(|a, b| a.0.total_cmp(&b.0));
+            spelled.extend(line.iter().map(|&(_, id)| compact(&page.words[id].text)));
+        }
+        if spelled != compact(text) {
+            return None;
+        }
     }
     let ems = lines.iter().map(|l| body_em(l.3.iter().copied())).collect::<Vec<_>>();
     let typical = body_em(lines.iter().zip(&ems).filter_map(|(l, e)| Some(((*e)?, l.3.iter().map(|w| w.1).sum()))))?;
@@ -443,7 +505,23 @@ fn trailing(page: &PageTrace, line: &Line, axis: usize) -> Vec<(f32, f32)> {
 /// the lines of one other column, sharing a row with none of them (a
 /// signature at the foot of a column of short lines): it belongs to that
 /// column, for lines of columns set side by side stand in the same rows.
+#[cfg(test)]
 fn columns(lines: &[Option<Extent>]) -> Vec<Option<usize>> {
+    columns_beside(lines, &[]).0
+}
+
+/// A table of a region along its reading axis: start, end, and its span
+/// across the axis.
+type Beside = (f32, f32, [f32; 2]);
+
+/// [`columns`] of the lines of a region that also holds `tables`. Columns
+/// whose lines share no band stand side by side all the same when each
+/// holds a table inside its own extent and, with those tables, shares a
+/// band with every other (a 段 that opens with the end of a statement and
+/// sets its next heading below, beside the 段 holding the heading of the
+/// first): a line set apart at the foot of a column holds no table. The
+/// flag tells whether the tables showed the columns.
+fn columns_beside(lines: &[Option<Extent>], tables: &[Beside]) -> (Vec<Option<usize>>, bool) {
     let mut order = (0..lines.len())
         .filter(|&i| lines[i].is_some())
         .collect::<Vec<_>>();
@@ -542,11 +620,48 @@ fn columns(lines: &[Option<Extent>]) -> Vec<Option<usize>> {
     let one_measure = measure.len() >= 2
         && measure.iter().all(|m| m.2 >= 2 && m.0 >= MEASURE * m.1 && (m.0 - measure[0].0).abs() <= 0.5 * m.1);
     if !side_by_side && !one_measure {
-        for o in out.iter_mut().flatten() {
-            *o = 0;
+        match tabled(lines, tables) {
+            Some(columns) => return (columns, true),
+            None => out.iter_mut().flatten().for_each(|o| *o = 0),
         }
     }
-    out
+    (out, false)
+}
+
+/// The columns the lines and tables of a region show together, when its
+/// lines alone show none ([`columns_beside`]): lines and tables whose extents
+/// along the reading axis overlap share a column. `None` unless there are
+/// two or more, each holds a line and a table, and each shares a band across
+/// the axis with every other.
+fn tabled(lines: &[Option<Extent>], tables: &[Beside]) -> Option<Vec<Option<usize>>> {
+    let mut all = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| l.map(|l| (l.0, l.1, l.3, Some(i))))
+        .chain(tables.iter().map(|t| (t.0, t.1, t.2, None)))
+        .collect::<Vec<_>>();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = vec![None; lines.len()];
+    // Per column: its band, and whether it holds a line and a table.
+    let mut found: Vec<([f32; 2], bool, bool)> = vec![];
+    let mut end = f32::NEG_INFINITY;
+    for (s, e, band, line) in all {
+        if found.is_empty() || s >= end {
+            found.push((band, false, false));
+            end = e;
+        }
+        end = end.max(e);
+        let column = found.len() - 1;
+        let f = &mut found[column];
+        *f = ([f.0[0].min(band[0]), f.0[1].max(band[1])], f.1 || line.is_some(), f.2 || line.is_none());
+        if let Some(i) = line {
+            out[i] = Some(column);
+        }
+    }
+    let beside = found.iter().enumerate().all(|(a, x)| {
+        found.iter().enumerate().all(|(b, y)| a == b || (x.0[0] < y.0[1] && y.0[0] < x.0[1]))
+    });
+    (found.len() >= 2 && found.iter().all(|f| f.1 && f.2) && beside).then_some(out)
 }
 
 /// The least length, in em, of the longest line of each of two columns of
@@ -736,6 +851,8 @@ impl Indents {
             trailing: Vec<Vec<(f32, f32)>>,
             /// The lines inside the cells of each table line ([`cell_levels`]).
             cells: Vec<Vec<(usize, Option<i32>)>>,
+            /// The tables of the region along its axis.
+            tables: Vec<Beside>,
         }
         let mut regions = vec![];
         let mut tops: BTreeMap<(usize, usize), Vec<f32>> = BTreeMap::new();
@@ -773,9 +890,16 @@ impl Indents {
                     .collect::<Vec<_>>();
                 let parts = region.lines.iter().map(|line| parts(page, line, axis)).collect::<Vec<_>>();
                 let trailing = region.lines.iter().map(|line| trailing(page, line, axis)).collect::<Vec<_>>();
+                let tables = region
+                    .lines
+                    .iter()
+                    .filter_map(|l| l.table.as_ref())
+                    .map(|t| if axis == 1 { (t.y0, t.y1, [t.x0, t.x1]) } else { (t.x0, t.x1, [t.y0, t.y1]) })
+                    .filter(|t| t.0 < t.1 && t.2[0] < t.2[1])
+                    .collect::<Vec<Beside>>();
                 if let Some(field) = field {
                     let measured = lines.iter().map(|l| l.1.filter(|_| !l.2)).collect::<Vec<_>>();
-                    for (top, _) in column_tops(&measured, &columns(&measured)).into_values() {
+                    for (top, _) in column_tops(&measured, &columns_beside(&measured, &tables).0).into_values() {
                         tops.entry((field, axis)).or_default().push(top);
                         if axis == 1 && page.height > page.width {
                             paper.entry(field).or_default().push((top, page.height));
@@ -783,7 +907,7 @@ impl Indents {
                     }
                 }
                 let cells = region.lines.iter().map(|line| cell_levels(page, line)).collect::<Vec<_>>();
-                regions.push(R { page: pi, field, axis, lines, parts, trailing, cells });
+                regions.push(R { page: pi, field, axis, lines, parts, trailing, cells, tables });
             }
         }
         let fields = [Field::Paragraph, Field::After, Field::Before];
@@ -826,6 +950,8 @@ impl Indents {
             field: usize,
             axis: usize,
             lines: Vec<BoundLine>,
+            /// The tables of the region, when all its lines are bound.
+            tables: Vec<Beside>,
         }
         let mut bound: Vec<Bound> = vec![];
         for (i, &f) in fields.iter().enumerate() {
@@ -865,6 +991,7 @@ impl Indents {
                             field: i,
                             axis: r.axis,
                             lines,
+                            tables: r.tables.clone(),
                         });
                     } else if r.field.is_none() && with_outside && own {
                         let mut lines = vec![];
@@ -882,6 +1009,7 @@ impl Indents {
                                 field: i,
                                 axis: r.axis,
                                 lines,
+                                tables: vec![],
                             });
                         }
                     }
@@ -903,7 +1031,7 @@ impl Indents {
                 // A one-glyph line takes a level but no part in the columns,
                 // their tops or ends (a lone page number 「三」 is no top).
                 let measured = r.lines.iter().map(|l| l.extent.filter(|_| !l.square)).collect::<Vec<_>>();
-                let mut columns = columns(&measured);
+                let (mut columns, tabled) = columns_beside(&measured, &r.tables);
                 for k in 0..columns.len() {
                     if r.lines[k].square {
                         columns[k] = columns[..k].iter().rev().chain(&columns[k + 1..]).find_map(|c| *c);
@@ -959,7 +1087,7 @@ impl Indents {
                     &column_tops,
                     feet[r.page].filter(|_| r.field == 0 && r.axis == 1).map(|f| f - FOOT_GAP),
                 );
-                (columns, column_tops, ends)
+                (columns, column_tops, ends, tabled)
             })
             .collect::<Vec<_>>();
         // A region of one line has no top of its own. Set within a column of
@@ -973,7 +1101,7 @@ impl Indents {
             let lone = r.lines.iter().filter(|l| l.extent.is_some() && !l.square).collect::<Vec<_>>();
             let [line] = lone[..] else { continue };
             let Some((s, end, e, _)) = line.extent else { continue };
-            let mut found = bound.iter().zip(&plans).enumerate().filter(|(j, (o, _))| *j != i && o.page == r.page && o.field == r.field && o.axis == r.axis).flat_map(|(_, (_, (_, tops, ends)))| {
+            let mut found = bound.iter().zip(&plans).enumerate().filter(|(j, (o, _))| *j != i && o.page == r.page && o.field == r.field && o.axis == r.axis).flat_map(|(_, (_, (_, tops, ends, _)))| {
                 ends.iter().filter_map(|(c, b)| Some((tops.get(c).copied()?, *b)))
             }).filter(|&(t, b)| (s - t) / e > MAX_LEVEL as f32 + 0.5 && end <= b + 0.25 * e && b - end <= 4.25 * e);
             let (Some((top, _)), None) = (found.next(), found.next()) else { continue };
@@ -985,14 +1113,14 @@ impl Indents {
         // without its own evidence (a signature set alone at the foot) ends
         // at the nearest of them at most four em past its line.
         let mut certified = BTreeMap::<(usize, usize), Vec<f32>>::new();
-        for (r, (_, _, ends)) in bound.iter().zip(&plans) {
+        for (r, (_, _, ends, _)) in bound.iter().zip(&plans) {
             certified.entry((r.field, r.axis)).or_default().extend(ends.values());
         }
         // Every measured line, and the headings in larger type on a half
         // em step with their depth in half ems.
         let mut placed: Vec<Placed> = vec![];
         let mut steps: Vec<(Placed, i32)> = vec![];
-        for (ri, (r, (columns, column_tops, column_ends))) in bound.iter().zip(&plans).enumerate() {
+        for (ri, (r, (columns, column_tops, column_ends, tabled))) in bound.iter().zip(&plans).enumerate() {
             for (c, top) in column_tops {
                 out.frames.push((r.field, r.axis, *top, column_ends.get(c).copied()));
             }
@@ -1161,6 +1289,11 @@ impl Indents {
                 // An empty line shares its position with the next line, which
                 // is inserted after it.
                 out.lines[r.field].insert(position, level);
+                if let (Some((start, _, e, _)), Some(c), false, true) = (s, *c, line.square, *tabled) {
+                    if (start - column_tops[&c]) / e > MAX_LEVEL as f32 + 0.5 {
+                        out.deep[r.field].insert(position);
+                    }
+                }
                 // A line no rule above places (off the em grid, or deeper
                 // than any provision and not set against the end), that is
                 // a Word paragraph of its own.
@@ -1435,7 +1568,8 @@ impl Indents {
         let starts = self.lines[fi].range(position..position + n).collect::<Vec<_>>();
         if starts.first().map(|(p, _)| **p) != Some(position)
             || starts.iter().any(|(p, l)| {
-                self.squares[fi].contains(p) || !l.is_some_and(|l| l > MAX_LEVEL || self.flush[fi].contains(p))
+                self.squares[fi].contains(p)
+                    || !(l.is_some_and(|l| l > MAX_LEVEL || self.flush[fi].contains(p)) || (l.is_none() && self.deep[fi].contains(p)))
             })
         {
             return None;
@@ -2064,5 +2198,34 @@ mod tests {
         assert_eq!(i.end_indent(Field::After, 4, "円", 16), Some(200));
         assert_eq!(shown(&i, 4, "円"), None);
         assert_eq!(list().end_indent(Field::After, 4, "円", 16), Some(200));
+    }
+
+    #[test]
+    fn columns_that_each_hold_a_table_stand_side_by_side_though_their_lines_share_no_band() {
+        let l = |s: f32, e: f32, y: f32| Some((s, e, 8., [y, y + 8.]));
+        // Two 段 of a turned page (case 17 p.12): the first sets a heading
+        // over its table, the second the end of that table and then the
+        // next heading, so the lines of the two share no row. The unit line
+        // of the second 段 starts where its title ends.
+        let lines = [
+            l(61., 165., 46.),
+            l(69., 141., 70.),
+            l(125., 357., 82.),
+            l(349., 413., 94.),
+            l(437., 509., 230.),
+            l(509., 709., 241.),
+            l(717., 781., 260.),
+        ];
+        let tables = [(69.5, 412.5, [105.6, 549.]), (437.5, 780.5, [46., 226.8]), (437.5, 780.5, [270., 549.])];
+        assert_eq!(columns(&lines), vec![Some(0); 7]);
+        let (c, tabled) = columns_beside(&lines, &tables);
+        assert_eq!(c, vec![Some(0), Some(0), Some(0), Some(0), Some(1), Some(1), Some(1)]);
+        assert!(tabled);
+        assert_eq!(column_tops(&lines, &c)[&1].0, 437.);
+        // A table across both 段 joins them, and a line set apart at the
+        // foot of a column holds no table: one column, as without tables.
+        assert_eq!(columns_beside(&lines, &[(69.5, 780.5, [105.6, 549.])]), (vec![Some(0); 7], false));
+        let foot = [l(0., 300., 0.), l(8., 280., 10.), l(320., 400., 20.), l(300., 400., 30.)];
+        assert_eq!(columns_beside(&foot, &[(0., 290., [40., 200.])]), (vec![Some(0); 4], false));
     }
 }

@@ -660,6 +660,17 @@ fn align_source_cell(mut cell: TableCell, alignment: Option<crate::layout::Align
     cell
 }
 
+/// Set `cell` where its original lines stand across their cell: in the
+/// middle, or at the start in a caption row, which is written in the middle
+/// otherwise.
+fn set_across(cell: TableCell, across: Option<crate::layout::Across>, caption: bool) -> TableCell {
+    match across {
+        Some(crate::layout::Across::Middle) => cell.vertical_align(VAlignType::Center),
+        Some(crate::layout::Across::Start) if caption => cell.vertical_align(VAlignType::Top),
+        _ => cell,
+    }
+}
+
 /// セルの字（行ごとの段落）。字が無くても段落を 1 つ持つ（Word はセルに段落を要する）。
 fn cell_runs(
     runs: &[Inline],
@@ -714,7 +725,14 @@ fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], tai
                     any = true;
                     continue;
                 }
-                Item::Table(t) => table_in_canvas(t, width, layout, pictures, styles, field, scale),
+                Item::Table(t) => {
+                    // A table the page sets inside its column starts and ends as many ems in.
+                    let em = (styles.default_font() as f32 * scale * 10.).round() as usize;
+                    match layout.insets(&plain_table(t), styles.column(field)).filter(|i| (i.0 + i.1) * em < width / 2) {
+                        Some((before, after)) => table_in_canvas(t, width - (before + after) * em, layout, pictures, styles, field, scale).indent((before * em) as i32),
+                        None => table_in_canvas(t, width, layout, pictures, styles, field, scale),
+                    }
+                }
                 Item::Image(asset) => {
                     if let Some(p) = pictures.paragraph(asset, width, 500.) {
                         cell = cell.add_paragraph(p);
@@ -955,6 +973,7 @@ fn table_in_canvas(t:&MediaTable,width:usize,layout:&Layout<'_>,pictures:&Pictur
     let borders = styles.table_borders(&plain, field, plan.is_some());
     let alignments=if !contains_images(t) {layout.alignments(&plain)} else {Default::default()};
     let paragraph_alignments = if !contains_images(t) { layout.paragraph_alignments(&plain) } else { Default::default() };
+    let across = if !contains_images(t) { layout.across(&plain) } else { Default::default() };
     let font_scale=plan.as_ref().map_or(canvas_scale,|p|p.scale);
     let physical = plan.as_ref().map(|_| physical_image_table(t));
     if let Some((physical, map)) = &physical {
@@ -1065,6 +1084,7 @@ fn table_in_canvas(t:&MediaTable,width:usize,layout:&Layout<'_>,pictures:&Pictur
                     }
                     cell = borders.apply(cell, first.row, first.col, top, bottom);
                     if m.row == fr {cell = align_source_cell(cell,alignments.get(&(first.row,first.col)).copied(),paragraph_alignments.get(&(first.row,first.col)).filter(|_| sources.len() == 1));}
+                    if m.row == fr && sources.len() == 1 { cell = set_across(cell, across.get(&(first.row, first.col)).copied(), r < heading_rows); }
                     if r == 0 && t.rows.len() > 1 && plan.is_none() {
                         cell = keep_opening_cell_with_next(cell);
                     }
@@ -1080,6 +1100,7 @@ fn table_in_canvas(t:&MediaTable,width:usize,layout:&Layout<'_>,pictures:&Pictur
                     }
                     cell = borders.apply(cell, first.row, first.col, top, bottom);
                     cell = align_source_cell(cell,alignments.get(&(first.row,first.col)).copied(),paragraph_alignments.get(&(first.row,first.col)).filter(|_| sources.len() == 1));
+                    if sources.len() == 1 { cell = set_across(cell, across.get(&(first.row, first.col)).copied(), r < heading_rows); }
                     if r == 0 && t.rows.len() > 1 && plan.is_none() {
                         cell = keep_opening_cell_with_next(cell);
                     }
@@ -3786,59 +3807,175 @@ mod tests {
         assert!(row.split("<w:tc>").skip(1).all(|c| before(c.split("</w:p>").next().unwrap()).is_none()));
     }
 
-    /// The grid of every table of the converted document, in document order.
-    fn grids(pdf: &[u8]) -> Vec<Vec<usize>> {
-        let doc = xml(&crate::convert(pdf, &[]).unwrap());
-        doc.split("<w:tblGrid>")
-            .skip(1)
-            .map(|t| {
-                t.split("</w:tblGrid>").next().unwrap().split("w:w=\"").skip(1).map(|w| w.split('"').next().unwrap().parse().unwrap()).collect()
+    /// The paragraphs of `doc` as (properties, runs), a run being its text
+    /// and whether it is underlined, with neighbours of one style joined.
+    fn underlined_runs(doc: &str) -> Vec<(String, Vec<(String, bool)>)> {
+        doc.split("</w:p>")
+            .filter_map(|p| {
+                let p = &p[p.rfind("<w:p>").or_else(|| p.rfind("<w:p "))?..];
+                let props = p.split_once("<w:pPr>").and_then(|(_, r)| r.split_once("</w:pPr>")).map_or(String::new(), |(r, _)| r.to_string());
+                let mut runs: Vec<(String, bool)> = vec![];
+                for r in p.split("<w:r>").skip(1) {
+                    let text = r.split("<w:t xml:space=\"preserve\">").skip(1).filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s)).collect::<String>();
+                    let underlined = r.contains("<w:u w:val=\"single\"");
+                    match runs.last_mut().filter(|l| l.1 == underlined) {
+                        Some(last) => last.0.push_str(&text),
+                        None => runs.push((text, underlined)),
+                    }
+                }
+                Some((props, runs))
             })
             .collect()
     }
 
     #[test]
-    fn tables_set_in_vertical_writing_take_their_columns_from_the_rules_the_page_draws() {
-        let count = |grids: &[Vec<usize>], grid: &[usize]| grids.iter().filter(|g| g.as_slice() == grid).count();
-        // Audit 4-c row 4, case 13 pp13-16: the three 読替 tables draw their
-        // column rules 87pt, 128pt and 128pt apart (y 69.5, 156.5, 284.5,
-        // 412.5 in the upper tier, the same widths in the lower one).
-        let case13 = grids(include_bytes!("../../kanpo-parser/tests/data/workbook/case-13.pdf"));
-        assert_eq!(count(&case13, &[2157, 3173, 3174]), 3, "{case13:?}");
-        assert_eq!(count(&case13, &[2834, 2835, 2835]), 0, "{case13:?}");
-        // The boxes quoted inside its amendment sentences (pp8, 20) draw
-        // theirs 112pt and 143pt apart.
-        assert_eq!(count(&case13, &[3735, 4769]) + count(&case13, &[3718, 4786]), 6, "{case13:?}");
-        // The two boxes of p8 cut at the foot of the tier have no rule at
-        // the cut, and the cells of four other boxes give no one set of
-        // column bounds: these keep the equal split.
-        assert_eq!(count(&case13, &[4252, 4252]), 6, "{case13:?}");
-        // Case 14 pp9, 10, 12: rules 71pt, 112pt and 152pt apart in four
-        // tables, 79pt, 112pt and 144pt in the one of p10.
-        let case14 = grids(include_bytes!("../../kanpo-parser/tests/data/workbook/case-14.pdf"));
-        assert_eq!(
-            case14,
-            [[1802, 2843, 3859], [1802, 2843, 3859], [2005, 2844, 3655], [1802, 2843, 3859], [1802, 2843, 3859]]
-        );
-        // Audit 4-c row 3, case 15 pp31-34: the two tables inside the
-        // comparison cell draw their rules 112pt and 216pt apart on every
-        // page they run over.
-        let case15 = grids(include_bytes!("../../kanpo-parser/tests/data/workbook/case-15.pdf"));
-        assert_eq!(count(&case15, &[1377, 2655]), 2, "{case15:?}");
-        assert_eq!(count(&case15, &[2016, 2016]), 0, "{case15:?}");
+    fn items_and_formulas_inside_a_cell_keep_their_printed_indents() {
+        // Audit 4-b row 7 (case 11 pp.3-9): in the value cells of the nested
+        // tables the items 「１　…」「２　…」 start at the cell's inset (207.1pt)
+        // and wrap one character in (215.1pt); the formulas and their
+        // 「Δfは、…」 lines start one character in (255.2 against 247.1pt).
+        // Their lines hold 「MHz」「kHz」 set across one em, which the parser
+        // lists after the other Words of the line.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf"), &[]).unwrap());
+        let paragraphs = all_paragraphs(&doc);
+        let with = |head: &str| paragraphs.iter().filter(|(_, t)| t.starts_with(head)).map(|(p, _)| p.as_str()).collect::<Vec<_>>();
+        let hanging = "<w:ind w:left=\"160\" w:right=\"0\" w:hanging=\"160\" />";
+        for (head, cells) in [("１　七一五MHzを超え七一八MHz以下", 10), ("１　一、九二〇MHzを超え", 1), ("２　１に掲げる以外のもの", 11)] {
+            let found = with(head);
+            assert_eq!(found.len(), cells, "{head}");
+            assert!(found.iter().all(|p| p.contains(hanging)), "{head}: {found:?}");
+        }
+        for head in ["27.5−（31／100）", "−3.5−（３／50）", "−6.5−（７／50）", "−27.5−（３／100）"] {
+            let found = with(head);
+            assert_eq!(found.len(), 1, "{head}");
+            assert!(found[0].contains("<w:ind w:left=\"160\" w:right=\"0\" />"), "{head}: {found:?}");
+        }
+        let notes = with("Δfは、離調周波数");
+        assert_eq!(notes.len(), 4);
+        assert!(notes.iter().all(|p| p.contains("<w:ind w:left=\"0\" w:right=\"0\" w:firstLine=\"160\" />")), "{notes:?}");
     }
 
     #[test]
-    fn printed_shares_that_would_lengthen_a_table_set_narrower_than_the_page_keep_the_equal_split() {
-        // The two tables inside the comparison cells draw their rules 104pt
-        // and 224pt apart. Word gives them 201pt against the printed 328pt,
-        // so the first column would hold seven characters to the line where
-        // the page sets twelve: the rows would take 14 lines against the
-        // 10 of equal columns, which still hold every printed line.
-        let grids = grids(include_bytes!(
-            "../../kanpo-parser/tests/data/source-outline-partial-claims/20260729g001690092.pdf"
-        ));
-        assert_eq!(grids, [vec![4252, 4252], vec![2016, 2016], vec![2016, 2016]]);
+    fn a_label_filling_its_cell_and_a_heading_beside_a_table_keep_their_indents() {
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"), &[]).unwrap());
+        let paragraphs = all_paragraphs(&doc);
+        // Audit 4-c row 1 (p.10): 「剰余金の配当」 fills its cell from one
+        // character in (79.0 to 127.0 in a cell ending at 128.5), level with
+        // 「新株の発行」 (79.0 to 119.0) above it.
+        let labels = paragraphs.iter().filter(|(_, t)| t == "剰余金の配当").collect::<Vec<_>>();
+        assert_eq!(labels.len(), 1);
+        assert!(labels.iter().all(|(p, _)| p.contains("<w:ind w:left=\"160\" w:right=\"0\" />") && !p.contains("<w:jc ")), "{labels:?}");
+        // Audit 4-c row 2 (p.12): 「⑵　連結損益計算書」 heads the second 段
+        // under the end of the first statement, one character in (437.0, the
+        // 段 starting at 429.0) like 「⑴　連結貸借対照表」 in the first; the
+        // tables of the two 段 show them side by side. The unit line under
+        // it still ends one character before the end of its 段.
+        for head in ["（１）　連結貸借対照表", "（２）　連結損益計算書"] {
+            let found = paragraphs.iter().filter(|(_, t)| t == head).collect::<Vec<_>>();
+            assert!(!found.is_empty(), "{head}");
+            assert!(found.iter().all(|(p, _)| p.contains("<w:ind w:left=\"320\" w:right=\"0\" w:hanging=\"160\" />")), "{head}: {found:?}");
+        }
+        let at = paragraphs.iter().position(|(_, t)| t == "（２）　連結損益計算書").unwrap();
+        let unit = paragraphs[at..].iter().find(|(_, t)| t == "（単位：百万円）").unwrap();
+        assert!(unit.0.contains("<w:jc w:val=\"right\" />") && unit.0.contains("<w:ind w:left=\"0\" w:right=\"160\" />"), "{unit:?}");
+    }
+
+    #[test]
+    fn captions_stand_where_the_page_sets_them_in_their_cells() {
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"), &[]).unwrap());
+        // The caption cells holding exactly `label`: (cell properties,
+        // paragraph properties).
+        let captions = |label: &str| {
+            doc.match_indices(&format!(">{label}<"))
+                .map(|(at, _)| &doc[doc[..at].rfind("<w:tc>").unwrap()..at])
+                .filter(|c| c.contains("<w:keepLines />") && c.matches("<w:p ").count() == 1)
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+        };
+        // Audit 4-c row 5 (pp.5, 10, 11): the page sets these captions at
+        // the top left of their cells. 「資本金」 wraps after two characters
+        // in a cell of two (lead 2pt, 「金」 leaves 10pt), 「評価・換算差額
+        // 等」 wraps onto 「等」, 「目的使用」 leaves 12pt after a lead of 4pt.
+        for (label, cells) in [("評価・換算差額等", 2), ("資本金", 2), ("目的使用", 1), ("その他", 1), ("区分", 1)] {
+            let found = captions(label);
+            assert_eq!(found.len(), cells, "{label}");
+            assert!(found.iter().all(|c| c.contains("<w:jc w:val=\"left\" />")), "{label}: {found:?}");
+        }
+        // 「資本金」 spans three caption rows and stands at their top.
+        assert!(captions("資本金").iter().all(|c| c.contains("<w:vAlign w:val=\"top\" />")));
+        // A caption printed in the middle of its cell stays there.
+        let centred = captions("その他利益剰余金");
+        assert_eq!(centred.len(), 1);
+        assert!(centred[0].contains("<w:jc w:val=\"center\" />"), "{centred:?}");
+        // Audit 4-c row 6 (p.12): both statements print 「科目」「調整額」
+        // 「合計」 in the middle of a caption row three lines tall, across and
+        // along. The second statement continues over the 段 and the page
+        // from a fragment with ruled rows.
+        for label in ["調整額", "合計"] {
+            let cells = doc
+                .match_indices(&format!(">{label}<"))
+                .map(|(at, _)| &doc[doc[..at].rfind("<w:tc>").unwrap()..at])
+                .filter(|c| c.matches("<w:p ").count() == 1 && c.contains("<w:keepNext />"))
+                .collect::<Vec<_>>();
+            assert_eq!(cells.len(), 2, "{label}");
+            assert!(
+                cells.iter().all(|c| c.contains("<w:jc w:val=\"center\" />") && c.contains("<w:vAlign w:val=\"center\" />")),
+                "{label}: {cells:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_set_inside_its_column_keeps_its_indent_and_its_text_clear_of_the_rules() {
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf"), &[]).unwrap());
+        // Audit 4-b row 9 (pp.2-9): the tables of ⑴ and ⑵ start at 99.2pt
+        // and tables 3 and 4 at 90.8pt in a column that starts at 75.1pt:
+        // three and two characters in, on both sides of the comparison.
+        let indents = |w: u32| doc.matches(&format!("<w:tblInd w:w=\"{w}\" w:type=\"dxa\" />")).count();
+        assert_eq!((indents(480), indents(320)), (4, 4));
+        assert_eq!(doc.matches("<w:tblInd ").count(), 8);
+        // Audit 4-b row 8 (pp.5-9): the text of table 4 stands 4pt from its
+        // rules like that of the other tables. One line of it opens with a
+        // bracket set half a character back (「（四七〇MHz…」 at 91.1pt in a
+        // cell starting at 90.8pt), which is not the cell's inset.
+        let margins = doc
+            .split("<w:tblCellMar>")
+            .skip(1)
+            .map(|m| m.split_once("<w:left w:w=\"").unwrap().1.split('"').next().unwrap().parse::<u32>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(margins.len(), 8);
+        assert!(margins.iter().all(|m| (60..=80).contains(m)), "{margins:?}");
+    }
+
+    #[test]
+    fn blanks_between_one_cell_words_follow_the_line_and_take_its_underline() {
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-2.pdf"), &[]).unwrap());
+        let paragraphs = underlined_runs(&doc);
+        let runs = |head: &str| {
+            paragraphs.iter().filter(|(_, r)| r.first().is_some_and(|r| r.0.starts_with(head))).map(|(_, r)| r.clone()).collect::<Vec<_>>()
+        };
+        // Audit 4-b row 5: 「第11部」「追」「補」「⑺」 stand four characters
+        // apart (199.3 to 231.3, 239.3 to 271.3, 279.3 to 311.3) over one
+        // rule from 175.3 to 319.3.
+        assert_eq!(runs("第11部"), [vec![("第11部　　　　追　　　　補　　　　（７）".to_string(), true)]]);
+        assert_eq!(runs("内"), [vec![("内　　　　用　　　　薬".to_string(), true)]]);
+        // Audit 4-b row 6: the rule runs from 「品」 to 「名」 (115.3 to 235.3)
+        // and from 「規」 to 「位」 (283.3 to 363.3), with none between 「名」 and
+        // 「規」 or before 「薬」.
+        let heads = runs("品");
+        assert_eq!(heads.len(), 3);
+        for head in heads {
+            assert_eq!(
+                head,
+                [
+                    ("品　　　　名".to_string(), true),
+                    ("　　　　".to_string(), false),
+                    ("規　　格　　単　　位".to_string(), true),
+                    ("　　　　".to_string(), false),
+                    ("薬　価".to_string(), true),
+                ]
+            );
+        }
     }
 
     #[test]
@@ -3945,6 +4082,67 @@ mod tests {
         for start in ["（実施体制図）", "（取組に関する情報を適切に管理するための体制の整備状況）"] {
             ruled(&boxed, at(&boxed, start), start);
         }
+    }
+
+    /// The grid of every table of the converted document, in document order.
+    fn grids(pdf: &[u8]) -> Vec<Vec<usize>> {
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        doc.split("<w:tblGrid>")
+            .skip(1)
+            .map(|t| {
+                t.split("</w:tblGrid>").next().unwrap().split("w:w=\"").skip(1).map(|w| w.split('"').next().unwrap().parse().unwrap()).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tables_set_in_vertical_writing_take_their_columns_from_the_rules_the_page_draws() {
+        let count = |grids: &[Vec<usize>], grid: &[usize]| grids.iter().filter(|g| g.as_slice() == grid).count();
+        // Audit 4-c row 4, case 13 pp13-16: the three 読替 tables draw their
+        // column rules 87pt, 128pt and 128pt apart (y 69.5, 156.5, 284.5,
+        // 412.5 in the upper tier, the same widths in the lower one).
+        let case13 = grids(include_bytes!("../../kanpo-parser/tests/data/workbook/case-13.pdf"));
+        assert_eq!(count(&case13, &[2157, 3173, 3174]), 3, "{case13:?}");
+        assert_eq!(count(&case13, &[2834, 2835, 2835]), 0, "{case13:?}");
+        // The boxes quoted inside its amendment sentences (pp8, 20) draw
+        // theirs 112pt and 143pt apart.
+        assert_eq!(count(&case13, &[3735, 4769]) + count(&case13, &[3718, 4786]), 6, "{case13:?}");
+        // The two boxes of p8 cut at the foot of the tier have no rule at
+        // the cut, and the cells of four other boxes give no one set of
+        // column bounds: these keep the equal split.
+        assert_eq!(count(&case13, &[4252, 4252]), 6, "{case13:?}");
+        // Case 14 pp9, 10, 12: rules 71pt, 112pt and 152pt apart in four
+        // tables, 79pt, 112pt and 144pt in the one of p10.
+        let case14 = grids(include_bytes!("../../kanpo-parser/tests/data/workbook/case-14.pdf"));
+        assert_eq!(
+            case14,
+            [[1802, 2843, 3859], [1802, 2843, 3859], [2005, 2844, 3655], [1802, 2843, 3859], [1802, 2843, 3859]]
+        );
+        // Audit 4-c row 3, case 15 pp31-34: the two tables inside the
+        // comparison cell draw their rules 112pt and 216pt apart on every
+        // page they run over.
+        let case15 = grids(include_bytes!("../../kanpo-parser/tests/data/workbook/case-15.pdf"));
+        // A table the page sets in from its cell is narrower by that inset;
+        // its columns keep the printed shares.
+        let shares = |g: &Vec<usize>| g.len() == 2 && g[0] + g[1] < 4252 * 2 && (g[0] * 1000 / (g[0] + g[1])).abs_diff(341) <= 2;
+        assert_eq!(case15.iter().filter(|g| shares(g)).count(), 2, "{case15:?}");
+        assert!(!case15.iter().any(|g| g.len() == 2 && g[0] + g[1] < 4252 * 2 && g[0] == g[1]), "{case15:?}");
+    }
+
+    #[test]
+    fn printed_shares_that_would_lengthen_a_table_set_narrower_than_the_page_keep_the_equal_split() {
+        // The two tables inside the comparison cells draw their rules 104pt
+        // and 224pt apart. Word gives them 201pt against the printed 328pt,
+        // so the first column would hold seven characters to the line where
+        // the page sets twelve: the rows would take 14 lines against the
+        // 10 of equal columns, which still hold every printed line.
+        let grids = grids(include_bytes!(
+            "../../kanpo-parser/tests/data/source-outline-partial-claims/20260729g001690092.pdf"
+        ));
+        // (A table set in from its cell is narrower by that inset.)
+        assert_eq!(grids.len(), 3, "{grids:?}");
+        assert_eq!(grids[0], [4252, 4252]);
+        assert!(grids[1..].iter().all(|g| g.len() == 2 && g[0] == g[1] && g[0] <= 2016), "{grids:?}");
     }
 
     #[test]
