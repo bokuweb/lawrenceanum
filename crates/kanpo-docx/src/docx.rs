@@ -600,12 +600,23 @@ fn first_paragraph(table: &mut Table) -> Option<&mut Paragraph> {
     }
 }
 
-fn align_source_cell(mut cell: TableCell, alignment: Option<crate::layout::Alignment>) -> TableCell {
-    if let Some(alignment)=alignment {
-        for child in &mut cell.children {
-            if let TableCellContent::Paragraph(p)=child {
-                p.property.alignment=Some(docx_rs::Justification::new(alignment.value()));
-            }
+/// Align the paragraphs of `cell` as its original lines stand: all alike
+/// (`alignment`), or each as its own line (`paragraphs`, one entry per
+/// paragraph with text).
+fn align_source_cell(mut cell: TableCell, alignment: Option<crate::layout::Alignment>, paragraphs: Option<&Vec<Option<crate::layout::Alignment>>>) -> TableCell {
+    let own = cell
+        .children
+        .iter_mut()
+        .filter_map(|child| if let TableCellContent::Paragraph(p) = child { Some(p) } else { None })
+        .collect::<Vec<_>>();
+    let each = match (alignment, paragraphs) {
+        (Some(alignment), _) => vec![Some(alignment); own.len()],
+        (None, Some(paragraphs)) if paragraphs.len() == own.len() => paragraphs.clone(),
+        _ => return cell,
+    };
+    for (p, alignment) in own.into_iter().zip(each) {
+        if let Some(alignment) = alignment {
+            p.property.alignment = Some(docx_rs::Justification::new(alignment.value()));
         }
     }
     cell
@@ -626,8 +637,8 @@ fn cell_runs(
 }
 fn cell_runs_in_canvas(runs:&[Inline],width:usize,header:bool,prose:bool,layout:&Layout<'_>,pictures:&Pictures,styles:&Styles,field:Field,scale:f32)->TableCell{
     let items = paragraph_items(runs);
-    let frames = framed_items(&items, styles, field);
-    let (mut cell, any) = cell_items(items, &frames, width, header, prose, layout, pictures, styles, field, scale);
+    let (frames, tails) = framed_items(&items, styles, field);
+    let (mut cell, any) = cell_items(items, &frames, &tails, width, header, prose, layout, pictures, styles, field, scale);
     if !any {
         cell = cell.add_paragraph(Paragraph::new());
     }
@@ -639,7 +650,7 @@ fn cell_runs_in_canvas(runs:&[Inline],width:usize,header:bool,prose:bool,layout:
 
 /// A cell holding `items`, the runs `frames` names boxed in their block
 /// frames, and whether it holds anything.
-fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], width: usize, header: bool, prose: bool, layout: &Layout<'_>, pictures: &Pictures, styles: &Styles, field: Field, scale: f32) -> (TableCell, bool) {
+fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], tails: &[(std::ops::Range<usize>, u8)], width: usize, header: bool, prose: bool, layout: &Layout<'_>, pictures: &Pictures, styles: &Styles, field: Field, scale: f32) -> (TableCell, bool) {
     let mut cell = TableCell::new();
     let mut any = false;
     // Word needs a paragraph between two tables and at the end of a cell, but
@@ -657,7 +668,11 @@ fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], wid
             match item {
                 Item::Line(line) => {
                     after_table = false;
-                    cell = cell.add_paragraph(cell_line(line, header, prose, layout, styles, field, scale));
+                    let mut p = cell_line(line, header, prose, layout, styles, field, scale);
+                    if let Some((span, size)) = tails.iter().find(|(span, _)| span.contains(&i)) {
+                        p = frame_tail(p, *size, i + 1 == span.end);
+                    }
+                    cell = cell.add_paragraph(p);
                     any = true;
                     continue;
                 }
@@ -707,12 +722,15 @@ fn cell_line(line: Vec<(String, bool)>, header: bool, prose: bool, layout: &Layo
 }
 
 /// The items of a cell that a source block frame encloses, as runs of item
-/// indices with the frame's stroke size. A frame applies only when it begins
+/// indices with the frame's stroke size, and the items that end a frame
+/// begun inside the table before them. A frame applies only when it begins
 /// and ends at item boundaries, and when it holds more than tables alone: a
-/// dashed frame around a table is drawn on the table's own edges.
-fn framed_items(items: &[Item<'_>], styles: &Styles, field: Field) -> Vec<(std::ops::Range<usize>, u8)> {
+/// dashed frame around a table is drawn on the table's own edges. The end of
+/// a frame is lines only, right after a table.
+type Framed = Vec<(std::ops::Range<usize>, u8)>;
+fn framed_items(items: &[Item<'_>], styles: &Styles, field: Field) -> (Framed, Framed) {
     let Some(mut at) = styles.position(field) else {
-        return vec![];
+        return (vec![], vec![]);
     };
     let ranges = items
         .iter()
@@ -730,23 +748,61 @@ fn framed_items(items: &[Item<'_>], styles: &Styles, field: Field) -> Vec<(std::
             at - n..at
         })
         .collect::<Vec<_>>();
-    styles
+    let span = |frame: &std::ops::Range<usize>| {
+        let first = ranges.iter().position(|r| !r.is_empty() && r.start == frame.start)?;
+        let last = ranges.iter().rposition(|r| !r.is_empty() && r.end == frame.end)?;
+        (first <= last).then_some(first..last + 1)
+    };
+    let frames = styles
         .block_frames(field)
         .into_iter()
         .filter_map(|(frame, size)| {
-            let first = ranges.iter().position(|r| !r.is_empty() && r.start == frame.start)?;
-            let last = ranges.iter().rposition(|r| !r.is_empty() && r.end == frame.end)?;
-            (first <= last && items[first..=last].iter().any(|i| !matches!(i, Item::Table(_))))
-                .then_some((first..last + 1, size))
+            let span = span(&frame)?;
+            items[span.clone()].iter().any(|i| !matches!(i, Item::Table(_))).then_some((span, size))
         })
-        .collect()
+        .collect();
+    let tails = styles
+        .frame_tails(field)
+        .into_iter()
+        .filter_map(|(frame, size)| {
+            let span = span(&frame)?;
+            (items[span.clone()].iter().all(|i| matches!(i, Item::Line(_)))
+                && matches!(items.get(span.start.checked_sub(1)?), Some(Item::Table(_))))
+            .then_some((span, size))
+        })
+        .collect();
+    (frames, tails)
+}
+
+/// The dashed sides of a frame that runs on from the table before `p`, and
+/// its closing side under the `last` paragraph. Word draws a paragraph's
+/// borders around its text, so the left one is set as far out as the text
+/// stands in (up to the 31 points Word allows), on the edge the table's
+/// rows are dashed at.
+fn frame_tail(p: Paragraph, size: u8, last: bool) -> Paragraph {
+    use docx_rs::{BorderType, ParagraphBorder, ParagraphBorderPosition as Side, ParagraphBorders, SpecialIndentType};
+    let indent = p.property.indent.as_ref();
+    let start = indent.and_then(|i| i.start).unwrap_or(0);
+    let hanging = match indent.and_then(|i| i.special_indent) {
+        Some(SpecialIndentType::Hanging(v)) => v,
+        _ => 0,
+    };
+    let out = ((start - hanging).max(0) as usize / 20).min(31);
+    let dashed = |side| ParagraphBorder::new(side).val(BorderType::Dashed).size(size as usize);
+    let mut borders = ParagraphBorders::with_empty().set(dashed(Side::Left).space(out)).set(dashed(Side::Right));
+    if last {
+        borders = borders.set(dashed(Side::Bottom));
+    }
+    let mut p = p;
+    p.property = p.property.set_borders(borders);
+    p
 }
 
 /// A one-cell table with dashed sides around `items`: Word splits it at a
 /// page break as the source frame continues on the next page.
 fn block_frame(items: Vec<Item<'_>>, width: usize, size: u8, header: bool, prose: bool, layout: &Layout<'_>, pictures: &Pictures, styles: &Styles, field: Field, scale: f32) -> Table {
     let inner = width.saturating_sub(SHINKYU_CELL_MARGINS);
-    let (cell, _) = cell_items(items, &[], inner, header, prose, layout, pictures, styles, field, scale);
+    let (cell, _) = cell_items(items, &[], &[], inner, header, prose, layout, pictures, styles, field, scale);
     let dashed = |side| {
         docx_rs::TableCellBorder::new(side)
             .border_type(docx_rs::BorderType::Dashed)
@@ -858,6 +914,7 @@ fn table_in_canvas(t:&MediaTable,width:usize,layout:&Layout<'_>,pictures:&Pictur
         .flatten();
     let borders = styles.table_borders(&plain, field, plan.is_some());
     let alignments=if !contains_images(t) {layout.alignments(&plain)} else {Default::default()};
+    let paragraph_alignments = if !contains_images(t) { layout.paragraph_alignments(&plain) } else { Default::default() };
     let font_scale=plan.as_ref().map_or(canvas_scale,|p|p.scale);
     let physical = plan.as_ref().map(|_| physical_image_table(t));
     if let Some((physical, map)) = &physical {
@@ -967,7 +1024,7 @@ fn table_in_canvas(t:&MediaTable,width:usize,layout:&Layout<'_>,pictures:&Pictur
                         cell = physical_cell(cell, runs);
                     }
                     cell = borders.apply(cell, first.row, first.col, top, bottom);
-                    if m.row == fr {cell = align_source_cell(cell,alignments.get(&(first.row,first.col)).copied());}
+                    if m.row == fr {cell = align_source_cell(cell,alignments.get(&(first.row,first.col)).copied(),paragraph_alignments.get(&(first.row,first.col)).filter(|_| sources.len() == 1));}
                     if r == 0 && t.rows.len() > 1 && plan.is_none() {
                         cell = keep_opening_cell_with_next(cell);
                     }
@@ -982,7 +1039,7 @@ fn table_in_canvas(t:&MediaTable,width:usize,layout:&Layout<'_>,pictures:&Pictur
                         cell = physical_cell(cell, runs);
                     }
                     cell = borders.apply(cell, first.row, first.col, top, bottom);
-                    cell = align_source_cell(cell,alignments.get(&(first.row,first.col)).copied());
+                    cell = align_source_cell(cell,alignments.get(&(first.row,first.col)).copied(),paragraph_alignments.get(&(first.row,first.col)).filter(|_| sources.len() == 1));
                     if r == 0 && t.rows.len() > 1 && plan.is_none() {
                         cell = keep_opening_cell_with_next(cell);
                     }
@@ -1326,6 +1383,115 @@ mod tests {
         let note = last + doc[last..].find("注　七一〇").unwrap();
         assert_eq!(doc[last..note].matches("</w:tbl>").count(), 1);
         assert!(!doc[last..note].contains("<w:tbl>"));
+    }
+
+    /// No.17 p.5, p.10 and p.12–13: row labels printed one character in
+    /// (新株の発行, 準備金繰入, 国庫納付金, 当期純利益) or two (コールローン利息,
+    /// 貸倒引当金戻入益 …) stand as far from both edges of their cell,
+    /// because the column is two characters wider than they are. They
+    /// continue their column's outline, so every occurrence keeps the
+    /// indent of the labels beside it and none is centred.
+    #[test]
+    fn labels_as_far_from_both_cell_edges_keep_their_column_s_indent() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        // (label, cells with the label alone, how many of them are indented,
+        // by how much): 当期純利益 is also a row of other statements, set
+        // at the edge of its column there.
+        for (label, cells, indented, left) in [
+            ("新株の発行", 2, 2, 160),
+            ("準備金繰入", 1, 1, 160),
+            ("国庫納付金", 2, 2, 160),
+            ("当期純利益", 5, 1, 160),
+            ("コールローン利息", 4, 4, 320),
+            ("その他の受入利息", 4, 4, 320),
+            ("貸倒引当金戻入益", 4, 4, 320),
+            ("その他の経常収益", 4, 4, 320),
+            ("コールマネー利息", 4, 4, 320),
+            ("その他の支払利息", 4, 4, 320),
+            ("貸倒引当金繰入額", 4, 4, 320),
+            ("その他の経常費用", 4, 4, 320),
+        ] {
+            let found = doc
+                .match_indices(&format!(">{label}<"))
+                .map(|(at, _)| &doc[doc[..at].rfind("<w:p ").unwrap()..at])
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), cells, "{label}");
+            let at_indent = found
+                .iter()
+                .filter(|p| p.contains(&format!("<w:ind w:left=\"{left}\" w:right=\"0\" />")) && !p.contains("<w:jc "))
+                .count();
+            assert_eq!(at_indent, indented, "{label}: {found:?}");
+        }
+    }
+
+    /// No.17 p.6 and p.12 balance sheets: 「負債の部合計」 and
+    /// 「純資産の部合計」 are printed centred under accounts the parser packs
+    /// into one cell with them, and 「（純資産の部）」 centred at the head of
+    /// the part of the table continued in the next column. Each total is
+    /// centred as its own paragraph; the accounts of its cell stay at the
+    /// left.
+    #[test]
+    fn a_total_centred_under_the_accounts_of_its_cell_is_centred_alone() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let alignments = |label: &str| {
+            doc.match_indices(&format!(">{label}<"))
+                .map(|(at, _)| {
+                    let p = &doc[doc[..at].rfind("<w:p ").unwrap()..at];
+                    p.split_once("<w:jc w:val=\"").and_then(|(_, v)| v.split('"').next()).unwrap_or("")
+                })
+                .collect::<Vec<_>>()
+        };
+        // p.3, p.6 and p.12, in that order.
+        assert_eq!(alignments("負債の部合計"), ["center"; 3]);
+        assert_eq!(alignments("純資産の部合計"), ["center"; 3]);
+        assert_eq!(alignments("（純資産の部）"), ["center"; 3]);
+        // The accounts packed with the totals on p.12.
+        for account in ["繰延税金負債", "支払承諾"] {
+            assert!(alignments(account).iter().all(|a| *a == "left"), "{account}: {:?}", alignments(account));
+        }
+    }
+
+    /// 20261002g002180015: the header of a table without rules, read as one
+    /// line 「政党の名称　異動事項　新　旧　異動年月日」 above its rows, spans
+    /// its cell as far from both edges. Its Words stand apart in columns, so
+    /// the line is not a centred line and stays as it was.
+    #[test]
+    fn columns_read_as_one_line_of_a_cell_are_not_a_centred_line() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/archive/pages/20261002g00218/20261002g002180015.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let found = doc
+            .match_indices(">政党の名称　異動事項　新　旧　異動年月日<")
+            .map(|(at, _)| &doc[doc[..at].rfind("<w:p ").unwrap()..at])
+            .collect::<Vec<_>>();
+        assert_eq!(found.len(), 4);
+        assert!(found.iter().all(|p| !p.contains("<w:jc ")), "{found:?}");
+    }
+
+    /// No.11 p.6 (改正前) and p.9 (改正後): the frame that starts at the row
+    /// 三〇MHz以上… runs past the end of the table, around the note printed
+    /// after it, and closes there. The note carries the rest of the frame:
+    /// dashed sides and a dashed foot, and no rule between it and the table.
+    /// The paragraph after the frame has none.
+    #[test]
+    fn a_dashed_frame_from_a_table_closes_under_the_note_after_it() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let paragraph = |needle: &str| {
+            let at = doc.find(needle).unwrap_or_else(|| panic!("{needle}"));
+            &doc[doc[..at].rfind("<w:p ").unwrap()..at]
+        };
+        for note in [">注　七一〇<", ">注　九<"] {
+            let p = paragraph(note);
+            let sides = ["top", "left", "bottom", "right"]
+                .into_iter()
+                .filter(|s| p.contains(&format!("<w:{s} w:val=\"dashed\"")))
+                .collect::<Vec<_>>();
+            assert_eq!(sides, ["left", "bottom", "right"], "{note}: {p}");
+            assert!(!p.contains("<w:top "), "{note}: {p}");
+        }
+        assert_eq!(doc.matches("<w:pBdr>").count(), 2);
     }
 
     /// No.11: dashed frames around a table and its notes inside 新旧 cells,

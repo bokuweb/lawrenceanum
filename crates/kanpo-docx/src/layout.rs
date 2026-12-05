@@ -2,7 +2,7 @@
 use kanpo_parser::{model::NestedTable, trace::Table};
 #[path = "alignment.rs"]
 mod alignment;
-pub(crate) use alignment::Alignment;
+pub(crate) use alignment::{indented_cells, Alignment};
 
 pub(crate) fn header_rows(t: &NestedTable) -> usize {
     let end = t
@@ -22,6 +22,22 @@ pub(crate) fn header_rows(t: &NestedTable) -> usize {
     } else {
         0
     }
+}
+
+/// The values every fragment that holds a cell's row gives that cell alike:
+/// `candidates` are (the rows of the joined table a fragment holds, its
+/// values by cell of the joined table).
+fn agreed<T: Clone + PartialEq>(
+    candidates: Vec<(std::ops::Range<usize>, std::collections::BTreeMap<(usize, usize), T>)>,
+) -> std::collections::BTreeMap<(usize, usize), T> {
+    candidates
+        .iter()
+        .flat_map(|(_, c)| c)
+        .filter(|&(key, value)| {
+            candidates.iter().filter(|(rows, _)| rows.contains(&key.0)).all(|(_, c)| c.get(key) == Some(value))
+        })
+        .map(|(key, value)| (*key, value.clone()))
+        .collect()
 }
 
 pub(crate) struct Layout<'a> {
@@ -91,11 +107,16 @@ impl<'a> Layout<'a> {
             .collect()
     }
 
-    pub fn alignments(
-        &self,
-        t: &NestedTable,
-    ) -> std::collections::BTreeMap<(usize, usize), Alignment> {
-        let mut candidates = vec![];
+    /// The original tables `t` is made of, each with its page, the row of
+    /// `t` it starts at and its reading axis: the table itself, or the
+    /// fragments of a table joined over page and column breaks. The first
+    /// fragment of a statement form is known by its cut rows. A later
+    /// fragment is one whose rows, not all blank, spell rows of `t` at one
+    /// place only, and only a table without a whole original is read from
+    /// such fragments.
+    fn fragments(&self, t: &NestedTable) -> Vec<(usize, &'a Table, &'a kanpo_parser::trace::PageTrace, usize)> {
+        let mut out = vec![];
+        let mut later = vec![];
         let compact = |s: String| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         for page in self.pages.unwrap_or_default() {
             for source in page
@@ -104,47 +125,127 @@ impl<'a> Layout<'a> {
                 .flat_map(|r| &r.lines)
                 .filter_map(|l| l.table.as_ref())
             {
-                // The source table, or the first fragment of a statement form
-                // joined over a page or column break.
                 let own = source.to_nested();
-                let lead = t.merges.iter().filter(|m| m.row < own.rows.len()).copied().collect::<Vec<_>>();
-                if own.rows.len() > t.rows.len()
-                    || (own.rows.len() < t.rows.len() && !crate::borders::cut_rows(source))
-                    || own.merges != lead
-                    || own.rows.iter().zip(&t.rows).any(|(a, b)| {
-                        a.len() != b.len()
-                            || a.iter().zip(b).any(|(a, b)| {
-                                b.iter().any(|r| r.table.is_some())
-                                    || compact(a.iter().map(|r| r.text.as_str()).collect())
-                                        != compact(b.iter().map(|r| r.text.as_str()).collect())
-                            })
-                    })
-                {
+                let n = own.rows.len();
+                if n == 0 || n > t.rows.len() {
                     continue;
                 }
+                let mut transposed = source.clone();
+                for c in &mut transposed.cells {
+                    c.x0 = c.y0;
+                    c.x1 = c.y1;
+                }
                 let axis = if column_edges(source).is_some() {
-                    0
+                    Some(0)
+                } else if column_edges(&transposed).is_some() {
+                    Some(1)
                 } else {
-                    let mut transposed = source.clone();
-                    for c in &mut transposed.cells {
-                        c.x0 = c.y0;
-                        c.x1 = c.y1;
-                    }
-                    if column_edges(&transposed).is_none() {
+                    None
+                };
+                // A fragment continued from another column of the page
+                // often has cells in its first column only: the edges they
+                // give must agree along one axis and disagree along the
+                // other.
+                let partial = match (known_edges(source), known_edges(&transposed)) {
+                    (true, false) => Some(0),
+                    (false, true) => Some(1),
+                    _ => None,
+                };
+                let mut starts = vec![];
+                for start in 0..=t.rows.len() - n {
+                    let merges = t
+                        .merges
+                        .iter()
+                        .filter(|m| m.row >= start && m.row < start + n)
+                        .map(|m| kanpo_parser::model::CellMerge { row: m.row - start, ..*m })
+                        .collect::<Vec<_>>();
+                    if own.merges != merges
+                        || own.rows.iter().zip(&t.rows[start..]).any(|(a, b)| {
+                            a.len() != b.len()
+                                || a.iter().zip(b).any(|(a, b)| {
+                                    b.iter().any(|r| r.table.is_some())
+                                        || compact(a.iter().map(|r| r.text.as_str()).collect())
+                                            != compact(b.iter().map(|r| r.text.as_str()).collect())
+                                })
+                        })
+                    {
                         continue;
                     }
-                    1
-                };
-                candidates.push((own.rows.len(), alignment::source(source, page, axis)));
+                    starts.push(start);
+                }
+                let blank = source.cells.iter().all(|c| c.text.trim().is_empty());
+                match (&starts[..], axis, partial) {
+                    ([0, ..], Some(axis), _) if n == t.rows.len() || crate::borders::cut_rows(source) => {
+                        out.push((0, source, page, axis))
+                    }
+                    (&[start], axis, partial) if start > 0 && !blank => {
+                        later.extend(axis.or(partial).map(|axis| (start, source, page, axis)))
+                    }
+                    _ => {}
+                }
             }
         }
-        // Every source that holds the cell's row must agree on it.
-        candidates
-            .iter()
-            .flat_map(|(_, c)| c)
-            .filter(|&(key, value)| candidates.iter().filter(|(rows, _)| key.0 < *rows).all(|(_, c)| c.get(key) == Some(value)))
-            .map(|(key, value)| (*key, *value))
-            .collect()
+        if !out.iter().any(|f| f.1.rows == t.rows.len()) {
+            out.extend(later);
+        }
+        out
+    }
+
+    pub fn alignments(
+        &self,
+        t: &NestedTable,
+    ) -> std::collections::BTreeMap<(usize, usize), Alignment> {
+        let candidates = self
+            .fragments(t)
+            .into_iter()
+            .map(|(start, source, page, axis)| {
+                let map = alignment::source(source, page, axis);
+                (start..start + source.rows, map.into_iter().map(|((r, c), v)| ((r + start, c), v)).collect())
+            })
+            .collect::<Vec<_>>();
+        agreed(candidates)
+    }
+
+    /// The alignment of each paragraph of the cells of `t` whose original
+    /// lines are anchored differently ([`alignment::source_lines`]): a
+    /// paragraph that is one original line has that line's alignment, one
+    /// wrapped over several lines none. A cell is listed only when its
+    /// paragraphs spell its original lines in order.
+    pub fn paragraph_alignments(
+        &self,
+        t: &NestedTable,
+    ) -> std::collections::BTreeMap<(usize, usize), Vec<Option<Alignment>>> {
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let candidates = self
+            .fragments(t)
+            .into_iter()
+            .map(|(start, source, page, axis)| {
+                let cells = alignment::source_lines(source, page, axis)
+                    .into_iter()
+                    .filter_map(|((r, c), lines)| {
+                        let text = t.rows.get(r + start)?.get(c)?.iter().map(|r| r.text.as_str()).collect::<String>();
+                        let mut lines = lines.into_iter().peekable();
+                        let mut out = vec![];
+                        for paragraph in text.split('\n').map(compact).filter(|p| !p.is_empty()) {
+                            let (first, alignment) = lines.next()?;
+                            let mut read = first;
+                            let mut wrapped = false;
+                            while read.len() < paragraph.len() {
+                                read.push_str(&lines.next()?.0);
+                                wrapped = true;
+                            }
+                            if read != paragraph {
+                                return None;
+                            }
+                            out.push(alignment.filter(|_| !wrapped));
+                        }
+                        lines.peek().is_none().then_some(((r + start, c), out))
+                    })
+                    .collect();
+                (start..start + source.rows, cells)
+            })
+            .collect::<Vec<_>>();
+        agreed(candidates)
     }
 
     pub fn padding(&self, t: &NestedTable, width: usize) -> Option<usize> {
@@ -354,6 +455,23 @@ fn column_edges(t: &Table) -> Option<Vec<f32>> {
         return None;
     }
     Some(edges)
+}
+
+/// Whether the column edges the cells of `t` give agree and stand in order,
+/// where some columns may have no cell.
+fn known_edges(t: &Table) -> bool {
+    let mut edges: Vec<Option<f32>> = vec![None; t.cols + 1];
+    for c in &t.cells {
+        for (i, x) in [(c.col, c.x0), (c.col + c.colspan, c.x1)] {
+            let Some(slot) = edges.get_mut(i) else { return false };
+            if !x.is_finite() || slot.is_some_and(|old| (old - x).abs() > 1.) {
+                return false;
+            }
+            *slot = Some(x);
+        }
+    }
+    let known = edges.into_iter().flatten().collect::<Vec<_>>();
+    known.len() >= 2 && known.windows(2).all(|p| p[1] > p[0])
 }
 
 fn physical_columns(t: &Table, width: usize) -> Option<Vec<usize>> {

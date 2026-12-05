@@ -42,6 +42,12 @@ struct Part {
     open_start: bool,
     open_end: bool,
     rect: [f64; 4],
+    /// The part starts between the rows of a table ([`Place::Split`]).
+    split: bool,
+    /// The end of the table lines the part begins with.
+    lead: usize,
+    /// Whether every line of the part is a table.
+    tables: bool,
 }
 
 /// The frames the page's dashed lines draw (see `kanpo_pdf::dashed_frames`).
@@ -66,6 +72,9 @@ enum Place {
     Empty,
     /// Partly inside, or not made of placed glyphs.
     Unknown,
+    /// A table with some glyphs inside and the others outside, none across
+    /// a side: the frame starts or ends between its rows.
+    Split,
 }
 
 fn place(page: &PageTrace, line: &kanpo_parser::trace::Line, r: [f64; 4]) -> Place {
@@ -97,6 +106,7 @@ fn place(page: &PageTrace, line: &kanpo_parser::trace::Line, r: [f64; 4]) -> Pla
         (0, 0) => Place::Unknown,
         (_, 0) => Place::Inside,
         (0, _) => Place::Outside,
+        _ if line.table.is_some() => Place::Split,
         _ => Place::Unknown,
     }
 }
@@ -140,11 +150,25 @@ fn vertical(analysis: &Analysis, field: Field) -> Option<bool> {
     (v != h).then_some(v > h)
 }
 
+/// What the dashed lines of a document frame.
+#[derive(Default)]
+pub(crate) struct Found {
+    /// The frames around whole lines.
+    pub frames: Vec<BlockFrame>,
+    /// Per page, the rectangles of the parts `frames` are made of.
+    pub rects: Vec<Vec<[f64; 4]>>,
+    /// The lines after a table that a frame starting between the table's
+    /// rows also encloses before it closes (the notes printed under the
+    /// table). The rows take the frame's sides as their own dashed edges
+    /// (`borders::row_frame_edges`); these lines carry the rest of it.
+    pub tails: Vec<BlockFrame>,
+}
+
 /// The frames of `analysis` (one entry per page in `lines`, the page's
-/// dashed lines), and per page the rectangles of the frame parts they are
-/// made of.
-pub(crate) fn find(analysis: &Analysis, lines: &[Vec<Segment>]) -> (Vec<BlockFrame>, Vec<Vec<[f64; 4]>>) {
+/// dashed lines).
+pub(crate) fn find(analysis: &Analysis, lines: &[Vec<Segment>]) -> Found {
     let mut frames = Vec::new();
+    let mut tails = Vec::new();
     let mut rects_of: Vec<Vec<[f64; 4]>> = vec![Vec::new(); analysis.pages.len()];
     for field in [Field::After, Field::Before] {
         let text = kanpo_parser::source_underlines::field_text(analysis, field);
@@ -192,15 +216,24 @@ pub(crate) fn find(analysis: &Analysis, lines: &[Vec<Segment>]) -> (Vec<BlockFra
                     let inside = places
                         .iter()
                         .enumerate()
-                        .filter(|(_, p)| **p == Place::Inside)
+                        .filter(|(_, p)| matches!(p, Place::Inside | Place::Split))
                         .map(|(i, _)| i)
                         .collect::<Vec<_>>();
                     let (Some(&first), Some(&last)) = (inside.first(), inside.last()) else {
                         continue;
                     };
+                    // Only the first line may be a table the frame starts
+                    // in, and then the frame must dash that table's rows.
+                    let split = places[first] == Place::Split;
                     if owner.is_some()
                         || field_of(region.role) != Some(field)
                         || places[first..=last].contains(&Place::Outside)
+                        || places[first + 1..=last].contains(&Place::Split)
+                        || (split
+                            && !region.lines[first]
+                                .table
+                                .as_ref()
+                                .is_some_and(|t| crate::borders::frames_rows(t, &page.words, &rect)))
                     {
                         valid = false;
                         break;
@@ -210,6 +243,9 @@ pub(crate) fn find(analysis: &Analysis, lines: &[Vec<Segment>]) -> (Vec<BlockFra
                 let Some((ri, first, last)) = owner.filter(|_| valid) else {
                     continue;
                 };
+                let region = &page.regions[ri];
+                let split = place(page, &region.lines[first], rect.bounds) == Place::Split;
+                let leading = region.lines[first..=last].iter().take_while(|l| l.table.is_some()).count();
                 let (Some(a), Some(b)) = (range_of((pi, ri, first)), range_of((pi, ri, last))) else {
                     continue;
                 };
@@ -224,6 +260,11 @@ pub(crate) fn find(analysis: &Analysis, lines: &[Vec<Segment>]) -> (Vec<BlockFra
                 } else {
                     (!rect.closed[0], !rect.closed[1])
                 };
+                let lead = match leading.checked_sub(1).map(|n| range_of((pi, ri, first + n))) {
+                    Some(Some(r)) => r.end,
+                    Some(None) => continue,
+                    None => a.start,
+                };
                 field_parts.push((
                     pi,
                     Part {
@@ -233,58 +274,97 @@ pub(crate) fn find(analysis: &Analysis, lines: &[Vec<Segment>]) -> (Vec<BlockFra
                         open_start,
                         open_end,
                         rect: rect.bounds,
+                        split,
+                        lead,
+                        tables: leading == last - first + 1,
                     },
                 ));
             }
         }
         field_parts.sort_by_key(|(_, p)| (p.range.start, p.range.end));
-        // Join parts into frames: a part open at its start continues the
-        // frame before it only when that frame is open at its end, lies on an
-        // earlier page and ends where the part begins.
-        struct Chain {
-            frame: Part,
-            pages: Vec<(usize, [f64; 4])>,
-            proven: bool,
+        // The frames around whole lines join the parts that start no
+        // table midway, as they did before such parts were read at all.
+        let whole = field_parts.iter().filter(|p| !p.1.split).cloned().collect::<Vec<_>>();
+        for mut chain in chains(whole) {
+            for (page, rect) in chain.pages.drain(..) {
+                rects_of[page].push(rect);
+            }
+            let f = chain.frame;
+            frames.push(BlockFrame {
+                field: f.field,
+                text: text.chars().skip(f.range.start).take(f.range.len()).collect(),
+                range: f.range,
+                size: f.size,
+            });
         }
-        let mut chain: Option<Chain> = None;
-        for (pi, part) in field_parts {
-            let mut next = match chain.take() {
-                Some(mut c) if c.frame.open_end && part.open_start => {
-                    let last = c.pages.last().map_or(0, |p| p.0);
-                    c.proven &= last < pi
-                        && c.frame.range.end == part.range.start
-                        && c.frame.size == part.size;
-                    c.frame.range.end = part.range.end;
-                    c.frame.open_end = part.open_end;
-                    c.pages.push((pi, part.rect));
-                    c
-                }
-                _ => Chain {
-                    proven: !part.open_start,
-                    pages: vec![(pi, part.rect)],
-                    frame: part,
-                },
-            };
-            if next.frame.open_end {
-                chain = Some(next);
+        // A frame that starts between the rows of a table and closes after
+        // lines that are no table: those lines are its tail.
+        for chain in chains(field_parts) {
+            let f = chain.frame;
+            let range = chain.lead..f.range.end;
+            if !f.split || range.is_empty() {
                 continue;
             }
-            if next.proven {
-                for (page, rect) in next.pages.drain(..) {
-                    rects_of[page].push(rect);
-                }
-                let f = next.frame;
-                frames.push(BlockFrame {
-                    field: f.field,
-                    text: text.chars().skip(f.range.start).take(f.range.len()).collect(),
-                    range: f.range,
-                    size: f.size,
-                });
-            }
+            tails.push(BlockFrame {
+                field: f.field,
+                text: text.chars().skip(range.start).take(range.len()).collect(),
+                range,
+                size: f.size,
+            });
         }
     }
-    (frames, rects_of)
+    Found { frames, rects: rects_of, tails }
 }
+
+/// A frame joined from the parts of consecutive pages.
+struct Chain {
+    /// The first part, its range and end grown over the parts joined to it.
+    frame: Part,
+    pages: Vec<(usize, [f64; 4])>,
+    proven: bool,
+    /// The end of the table lines the frame begins with.
+    lead: usize,
+    /// Whether every line so far is a table.
+    tables: bool,
+}
+
+/// Join `parts` (page, part), sorted by range, into closed frames: a part
+/// open at its start continues the frame before it only when that frame is
+/// open at its end, lies on an earlier page and ends where the part begins.
+fn chains(parts: Vec<(usize, Part)>) -> Vec<Chain> {
+    let mut out = Vec::new();
+    let mut chain: Option<Chain> = None;
+    for (pi, part) in parts {
+        let next = match chain.take() {
+            Some(mut c) if c.frame.open_end && part.open_start && !part.split => {
+                let last = c.pages.last().map_or(0, |p| p.0);
+                c.proven &= last < pi && c.frame.range.end == part.range.start && c.frame.size == part.size;
+                if c.tables {
+                    c.lead = part.lead;
+                }
+                c.tables &= part.tables;
+                c.frame.range.end = part.range.end;
+                c.frame.open_end = part.open_end;
+                c.pages.push((pi, part.rect));
+                c
+            }
+            _ => Chain {
+                proven: !part.open_start,
+                pages: vec![(pi, part.rect)],
+                lead: part.lead,
+                tables: part.tables,
+                frame: part,
+            },
+        };
+        if next.frame.open_end {
+            chain = Some(next);
+        } else if next.proven {
+            out.push(next);
+        }
+    }
+    out
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -302,7 +382,7 @@ mod tests {
             .iter()
             .map(|s| crate::borders::dashed_lines(s, true))
             .collect::<Vec<_>>();
-        find(&source.source_layout, &lines).0
+        find(&source.source_layout, &lines).frames
     }
 
     /// No.11: frames around a table and its notes, each with the heading
