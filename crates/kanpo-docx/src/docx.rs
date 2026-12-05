@@ -119,7 +119,7 @@ pub(crate) fn write_documents(
     let (streams, gaps) = crate::spacing::line_gaps(analysis, styles.paint(), styles.pages());
     styles.set_gaps(&streams, gaps);
     styles.set_indents(indents);
-    let unruled = crate::comparison_rules::unruled(analysis, &documents, styles.paint());
+    let unruled = crate::comparison_rules::Unruled::new(analysis, &documents, styles.paint(), styles.pages());
     let notes = crate::comparison_notes::find(analysis, &documents, styles.paint());
     // The writer parts articles with an empty paragraph, except where the
     // page sets the next article on the very next line.
@@ -268,7 +268,7 @@ pub(crate) fn write_documents(
                     }];
                     for (ri, row) in rows.iter().enumerate() {
                         // Whether the original draws no rule above this row.
-                        let mut open = unruled.contains(&(k, bi, ri));
+                        let mut open = unruled.row(k, bi, ri);
                         // A lone mark the page sets lines below the row's top.
                         let dropped = |mut cell: TableCell, fi: usize| {
                             if let (Some(&pt), Some(TableCellContent::Paragraph(p))) = (mark_drops.get(&(k, bi, ri, fi)), cell.children.first_mut()) {
@@ -305,10 +305,21 @@ pub(crate) fn write_documents(
                             // application can then move the table's header as a
                             // unit, rather than split it while breaking a long
                             // outer cell that started with the preceding prose.
+                            // Scalars of each field in the parts before this
+                            // one, and whether a part of the row is written.
+                            let (mut within, mut cut) = ([0; 2], false);
                             for ((a, at), (b, bt)) in after.into_iter().zip(before) {
                                 if a.is_empty() && b.is_empty() && at.is_none() && bt.is_none() {
                                     continue;
                                 }
+                                // A later part gets a rule above it only
+                                // where the page draws one there.
+                                if cut {
+                                    open = unruled.part(k, bi, ri, within);
+                                }
+                                cut = true;
+                                within[0] += crate::comparison_rules::scalars(a, at);
+                                within[1] += crate::comparison_rules::scalars(b, bt);
                                 if trs.len() > 1
                                     && at.is_some_and(|t| header_rows(&plain_table(t)) > 0)
                                     && bt.is_some_and(|t| header_rows(&plain_table(t)) > 0)
@@ -325,6 +336,8 @@ pub(crate) fn write_documents(
                                     docx = docx
                                         .add_paragraph(Paragraph::new().page_break_before(true));
                                     trs.push(labels());
+                                    // The rule under the labels stays.
+                                    open = false;
                                 }
                                 trs.push((vec![
                                     side(a, at, Field::After),
@@ -3770,5 +3783,111 @@ mod tests {
         let row = doc.split("<w:tr>").find(|r| r.contains("法第六条の二第三項前段に")).unwrap();
         assert!(row.contains("（新設）"));
         assert!(row.split("<w:tc>").skip(1).all(|c| before(c.split("</w:p>").next().unwrap()).is_none()));
+    }
+
+    #[test]
+    fn comparison_rows_get_a_rule_only_where_the_page_draws_one_across_the_field() {
+        // Audit 4-b rows 3 and 4, audit 4-a row 3. The rows of the outermost
+        // table as the `tcPr` of their cells and their text; nested tables
+        // are skipped.
+        let rows = |pdf: &[u8], mark: &str| {
+            let doc = xml(&crate::convert(pdf, &[]).unwrap());
+            let table = doc.split("<w:body>").nth(1).unwrap();
+            let mut rows: Vec<(Vec<String>, String)> = vec![];
+            let (mut depth, mut tables, mut found) = (0, 0, 0);
+            let mut rest = table;
+            while let Some(i) = rest.find('<') {
+                rest = &rest[i..];
+                let tag = &rest[..rest.find('>').unwrap() + 1];
+                match tag {
+                    "<w:tbl>" => {
+                        depth += 1;
+                        tables += usize::from(depth == 1);
+                    }
+                    "</w:tbl>" => depth -= 1,
+                    "<w:tr>" if depth == 1 => rows.push((vec![], format!("{tables}:"))),
+                    "<w:tc>" if depth == 1 => {
+                        let pr = rest.split("</w:tcPr>").next().unwrap().to_owned();
+                        rows.last_mut().unwrap().0.push(pr);
+                    }
+                    _ => {}
+                }
+                rest = &rest[tag.len()..];
+                if tag.starts_with("<w:t ") || tag == "<w:t>" {
+                    let text = rest.split("</w:t>").next().unwrap();
+                    if depth == 1 {
+                        rows.last_mut().unwrap().1.push_str(text);
+                    }
+                    if text.contains(mark) {
+                        found = tables;
+                    }
+                }
+            }
+            assert!(found > 0, "{mark}");
+            let prefix = format!("{found}:");
+            rows.into_iter()
+                .filter_map(|(cells, text)| text.strip_prefix(&prefix).map(|t| (cells, t.to_owned())))
+                .collect::<Vec<_>>()
+        };
+        let nil = |row: &(Vec<String>, String), side: &str| {
+            row.0.len() == 2 && row.0.iter().all(|c| c.contains(&format!("<w:{side} w:val=\"nil\"")))
+        };
+        let open = |rows: &[(Vec<String>, String)], i: usize, what: &str| {
+            assert!(nil(&rows[i - 1], "bottom") && nil(&rows[i], "top"), "no rule above {what}: {:?} / {:?}", rows[i - 1].0, rows[i].0);
+        };
+        let ruled = |rows: &[(Vec<String>, String)], i: usize, what: &str| {
+            assert!(!nil(&rows[i - 1], "bottom") && !nil(&rows[i], "top"), "{what} stays");
+        };
+        let at = |rows: &[(Vec<String>, String)], start: &str| {
+            rows.iter().position(|r| r.1.starts_with(start)).unwrap_or_else(|| panic!("{start}"))
+        };
+
+        // case-11 p2–p9: ⑴ and ⑵ and items 2, 3, 4 each stand in a dashed
+        // frame inside their field (y 97..421; the divider runs at y 425),
+        // the last 改正後 line of item 2 sets 「MHz」 sideways, and 改正前
+        // of item 4 ends on p6 beside a 改正後 column that is all one table.
+        // The page draws no solid line across a field there.
+        let no11 = rows(include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf"), "一ミリワットを〇デシベルとしたデシベル表");
+        assert_eq!(no11.len(), 9, "{:?}", no11.iter().map(|r| &r.1).collect::<Vec<_>>());
+        ruled(&no11, 1, "the rule under the labels");
+        for (i, row) in no11.iter().enumerate().take(8).skip(2) {
+            open(&no11, i, &row.1.chars().take(12).collect::<String>());
+        }
+        assert!(no11[7].1.starts_with("［二\u{3000}略］"), "{}", no11[7].1);
+        assert!(no11[8].1.starts_with("備考") && !nil(&no11[7], "bottom"), "the rule above 備考 stays");
+
+        // case-09 第二条 (p2–p5): the lines before 「［ロ〜ニ　略］」 and
+        // 「［二　略］」 set 「MHz」 sideways, the line before 「［（２）　略］」
+        // holds an exponent, and 「３　携帯移動地球局…」 opens a page of
+        // vertical text after a page of horizontal text. The page rules none
+        // of the four.
+        let no09 = rows(include_bytes!("../../kanpo-parser/tests/data/workbook/case-09.pdf"), "［ロ〜ニ\u{3000}略］");
+        ruled(&no09, 1, "the rule under the labels");
+        for start in ["［ロ〜ニ\u{3000}略］", "［二\u{3000}略］", "［（２）\u{3000}略］", "３\u{3000}携帯移動地球局"] {
+            open(&no09, at(&no09, start), start);
+        }
+        let note = at(&no09, "備考");
+        assert!(!nil(&no09[note - 1], "bottom"), "the rule above 備考 stays");
+
+        // Audit 4-a row 3, case-04 p8: the writer cuts one comparison row
+        // around its nested tables. The page draws nothing between the
+        // tables' own bottom edge (y 514.7) and 「［注１〜４　略］」; its next
+        // rule across the cell (y 531.9) stands above 「備考」.
+        let no04 = rows(include_bytes!("../../kanpo-parser/tests/data/workbook/case-04.pdf"), "［注１〜４\u{3000}略］");
+        let notes = at(&no04, "［注１〜４\u{3000}略］");
+        ruled(&no04, 1, "the rule under the labels");
+        open(&no04, notes, "［注１〜４　略］");
+        assert!(no04[notes + 1].1.starts_with("備考") && !nil(&no04[notes], "bottom"), "the rule above 備考 stays");
+
+        // A solid line the page draws inside each field stays a rule: the
+        // box around 「（実施体制図）」 and the line across it above
+        // 「（取組に関する情報を…）」 (20260918g002090045).
+        let boxed = rows(
+            include_bytes!("../../kanpo-parser/tests/archive/pages/20260918g00209/20260918g002090045.pdf"),
+            "（実施体制図）",
+        );
+        for start in ["（実施体制図）", "（取組に関する情報を適切に管理するための体制の整備状況）"] {
+            ruled(&boxed, at(&boxed, start), start);
+        }
     }
 }
