@@ -21,9 +21,9 @@
   "baseline": "baseline-pair180.json",
   "expected": "expected-pair181.json",
   "source_analysis": "tests/data/native-amount-marks/expected/20260731g001720299.json",
-  "source_analysis_sha256": "7b98de5b6223442ead7b8eba7b618a3480d66d2865ea5671e8fda41567525b2e",
+  "source_analysis_sha256": "2df0ec09c963d377be43b09b7070a609b4dbe133f26216b3475e1b42b2418057",
   "baseline_Analysis_sha256": "055834daa9b5153865122c7bdd376f57d4f2ecc646859bd56ec4a3d26711f8ac",
-  "expected_Analysis_sha256": "7d51119a4a20dc24e346b24cb775de8e52618e57d0761bf5879611fb94137813",
+  "expected_Analysis_sha256": "9f4660f362969b984715a727799feca76e9b217ff5ca4684972eede8bad1e174",
   "changed_page": 1,
   "control": "explicit-current-control180.json",
   "control_Analysis_sha256": "b7b149844cfc316981098ba66afe093355e2344312591270bec1ac94527054b1"

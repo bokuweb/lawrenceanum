@@ -2233,16 +2233,17 @@ mod tests {
             &["固定資産　1固定負債"],
             &[],
         );
-        // A 「—」 the text lost stands between two amounts; a unit sign
-        // 「㎥」 after 「0.28」.
+        // A 「—」 the text does not carry stands between two amounts (a
+        // page-sized image lies over the page, so the dash is not certified);
+        // the halves of a brace stand between 「第５条の15」 and 「の規定」.
         keeps(
-            include_bytes!("../../kanpo-parser/tests/data/native-amount-marks/20260731g001720301.pdf"),
-            &["7,894,751　9,533,850"],
+            include_bytes!("../../kanpo-parser/tests/archive/pages/20260902g00196/20260902g001960134.pdf"),
+            &["6,989　4,497"],
             &[],
         );
         keeps(
-            include_bytes!("../../kanpo-parser/tests/archive/pages/20260930g00215/20260930g002150471.pdf"),
-            &["0.28　平積容量"],
+            include_bytes!("../../kanpo-parser/tests/archive/pages/20260731g00172/20260731g001720126.pdf"),
+            &["法律第５条の15　の規定に基づき認定"],
             &[],
         );
         // A name's first letter is painted, not set: on a line whose blanks
@@ -2251,6 +2252,34 @@ mod tests {
             include_bytes!("../../kanpo-parser/tests/archive/pages/20260806g00177/20260806g001770011.pdf"),
             &["力也　　　川竜次　　　　七、一一、"],
             &[],
+        );
+    }
+
+    #[test]
+    fn a_sign_set_alone_on_a_line_leaves_the_line_its_measured_blanks() {
+        let has = |pdf: &[u8], want: &str| {
+            let all = placed(pdf).into_iter().map(|p| p.1).collect::<Vec<_>>();
+            assert!(all.iter().any(|t| t.contains(want)), "{want}: {all:?}");
+        };
+        // 「—」 beside the two-digit group 「95」, 「㎥」 beside 「28」, 「—」
+        // beside 「（」: each pair is two one-cell Words. The spread label,
+        // the gap after it and the gap before the sign keep their widths.
+        has(
+            include_bytes!("../../kanpo-parser/tests/data/native-amount-marks/20260731g001720301.pdf"),
+            "支　　　出　　127,950,234　　　　－　95,721,359",
+        );
+        has(
+            include_bytes!("../../kanpo-parser/tests/archive/pages/20260930g00215/20260930g002150471.pdf"),
+            "山積容量　　　　0.28　㎥　　　平積容量　　　　0.218",
+        );
+        has(
+            include_bytes!("../../kanpo-parser/tests/archive/pages/20260828g00192/20260828g001920015.pdf"),
+            "郵便番号　　　（　－　）",
+        );
+        // The same line's dash between two amounts of three digits and more.
+        has(
+            include_bytes!("../../kanpo-parser/tests/data/native-amount-marks/20260731g001720301.pdf"),
+            "7,894,751　　　　－　　9,533,850",
         );
     }
 

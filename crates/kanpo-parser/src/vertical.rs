@@ -563,6 +563,7 @@ pub(crate) fn analyze_pages_with_rules(xhtml: &str, rules: &[Option<PageRules>])
             crate::native_latin_wraps::restore(&mut units,&words,&native_bounds,&native_axes);
             crate::native_plain_columns::restore(&mut units,&words,&native_bounds,&native_axes,&projected_flows,page,rules.get(pi).and_then(Option::as_ref));
         if !sideways && !rotated {crate::native_parallel_quotes::restore(&mut units,&words,&native_bounds,&native_axes,&projected_flows);crate::native_promulgation_order::restore(&mut units,&words,&native_bounds,&native_axes,&projected_flows);}
+            if let Some(r)=rules.get(pi).and_then(|r|r.as_ref()){crate::inline_dashes::restore(&mut units,&mut words,&native_axes,page,r);}
             let text = units.iter().map(Unit::text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
             let (doc_text, tables) = doc_text_of(&units, &mut table_count);
             prev_table = crate::legacy_comparison_scope::continues(&units);
@@ -945,6 +946,7 @@ pub(crate) fn analyze_pages_with_rules(xhtml: &str, rules: &[Option<PageRules>])
         crate::native_latin_wraps::restore(&mut units,&words,&native_bounds,&native_axes);
         crate::native_plain_columns::restore(&mut units,&words,&native_bounds,&native_axes,&projected_flows,page,rules.get(pi).and_then(Option::as_ref));
         if !sideways && !rotated {crate::native_parallel_quotes::restore(&mut units,&words,&native_bounds,&native_axes,&projected_flows);crate::native_promulgation_order::restore(&mut units,&words,&native_bounds,&native_axes,&projected_flows);}
+        if let Some(r)=rules.get(pi).and_then(|r|r.as_ref()){crate::inline_dashes::restore(&mut units,&mut words,&native_axes,page,r);}
         let text = units
             .iter()
             .map(Unit::text)
@@ -2827,7 +2829,7 @@ fn page_words_with_styles_capture(
         }
     }
     drop_ruby(&mut cols, &mut words);
-    let minus = if source_projection.is_some(){attach_minus_signs_observed(&mut cols,&words,source_projection.as_deref_mut())}else{attach_minus_signs(&mut cols,&words)};
+    let minus = if source_projection.is_some(){attach_minus_signs_observed(&mut cols,&words,&native_axes,source_projection.as_deref_mut())}else{attach_minus_signs_observed(&mut cols,&words,&native_axes,None)};
     // Resolve complete native citation spans before the older lossy projections.
     let (inline_merged, inline_lanes) = page_rules.map(|r| enclosed_warichu::merge(&mut cols,r)).unwrap_or_default();
     let mut protected:std::collections::HashSet<usize> = inline_merged.iter().map(|&(_, owner)| owner).collect();
@@ -2922,10 +2924,15 @@ pub(crate) fn vertical_inside(cols: &[Col], g: &Grid) -> bool {
 /// 半分以上重なる、縦組みなら左右が半分以上重なる）で、1 字分以内（重なりも含む。数の語なら 12 字分以内。右揃えの金額の
 /// 欄では「△」が欄の左端に置かれる）に始まるもの。数の語を先に選ぶ。位置は表示用の座標（`words`）で見る（横倒しのページは読み順の復元用に
 /// 座標を回しているので、回した座標では「△」と数の並びの向きが揃わない）。
+///
+/// A mark whose own glyph advances down the page (`axes`, by word ID) stands in a vertical line, so only the word
+/// below it is its amount: a word to its right is another line (「△」 over 「一七、四九九」 went to 「（単位」 of a
+/// heading twelve lines to the right).
+#[cfg(test)]
 fn attach_minus_signs(cols: &mut Vec<Col>, words: &[Word]) -> std::collections::HashSet<usize> {
-    attach_minus_signs_observed(cols,words,None)
+    attach_minus_signs_observed(cols,words,&[],None)
 }
-fn attach_minus_signs_observed(cols:&mut Vec<Col>,words:&[Word],mut capture:Option<&mut crate::source_line_projection::Capture>)->std::collections::HashSet<usize> {
+fn attach_minus_signs_observed(cols:&mut Vec<Col>,words:&[Word],axes:&[crate::native_word_axes::NativeAxis],mut capture:Option<&mut crate::source_line_projection::Capture>)->std::collections::HashSet<usize> {
     let geom = |id: usize| words.get(id).map(|w| (w.x0, w.y0, w.x1, w.y1));
     let mut drop: Vec<usize> = Vec::new();
     let mut targets: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -2934,6 +2941,7 @@ fn attach_minus_signs_observed(cols:&mut Vec<Col>,words:&[Word],mut capture:Opti
             continue;
         }
         let Some((mx, my, mx1, my1)) = geom(cols[i].id) else { continue };
+        let set_down = axes.get(cols[i].id) == Some(&crate::native_word_axes::NativeAxis::Down);
         let em = (mx1 - mx).max(my1 - my).max(1.0);
         let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| (a1.min(b1) - a0.max(b0)) / (a1 - a0).min(b1 - b0).max(0.1);
         // 括弧の中の「△」（「税金等調整前当期純損失（△）」「（△は減少）」の説明の印）は数に付けず、括弧の間の字として残す。印は縦書き用の
@@ -2968,7 +2976,7 @@ fn attach_minus_signs_observed(cols:&mut Vec<Col>,words:&[Word],mut capture:Opti
                 let reach = if number { em * 12.0 } else { em };
                 // 縦書き用の字形の印（私用 CID）は横組みでは字の半分ほど上にずれて置かれる（様式の表の「△××」）ので、上下は
                 // 3 割の重なりまで見る。
-                let right = overlap(my, my1, cy, cy1) >= 0.3 && cx >= mx + em * 0.25 && cx - mx1 <= reach;
+                let right = !set_down && overlap(my, my1, cy, cy1) >= 0.3 && cx >= mx + em * 0.25 && cx - mx1 <= reach;
                 // 下の語は縦組みの語（横長の語は、同じ行の前の語に重なって置かれた印の下に見えるだけ）。
                 // 下の行の横組みの数の頭の字（「1,128,902」の「1」。左右の語と接して並ぶ）も下の語ではない（右の短い金額より、すぐ下の
                 // 行の長い金額の頭の字が近く、印が下の行に付いていた）。少し上にずれて数の頭の字の真上に置かれた印は除く。
