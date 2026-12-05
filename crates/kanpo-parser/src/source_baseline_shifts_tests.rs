@@ -1,11 +1,19 @@
 use super::*;
 
+/// The small run's baseline and the span of its box across the row. The body
+/// glyphs sit on baseline 10 with a box from 4 to 12.
+type Small = (f64, [f64; 2]);
+const RAISED: Small = (6., [3., 7.]);
+const LOWERED: Small = (13., [10.5, 14.5]);
+/// Half size, 0.4 below the body baseline, the box straddling it.
+const SUBSCRIPT: Small = (10.4, [7.4, 11.5]);
+
 fn fixture(
     side: [i8; 2],
     flow: [i8; 2],
     scale: f64,
     shift: f64,
-    lowered: bool,
+    (baseline, small): Small,
 ) -> (Vec<Part>, kanpo_pdf::Page) {
     let physical = |p: [f64; 2]| {
         [
@@ -22,11 +30,6 @@ fn fixture(
             a[0].max(z[0]),
             a[1].max(z[1]),
         ]
-    };
-    let (baseline, small) = if lowered {
-        (13., [10.5, 14.5])
-    } else {
-        (6., [3., 7.])
     };
     let specs = [
         (0, 10., 0., 8., 8., [4., 0., 12., 8.]),
@@ -76,7 +79,7 @@ fn fixture(
         parts.push(Part {
             id,
             word,
-            location: (0, 0, Some(0)),
+            location: Some((0, 0, Some(0))),
             basis,
             bounds: basis.rect(g.bbox),
             start: a[1],
@@ -111,14 +114,15 @@ fn bracketed_runs_use_font_axes_in_all_cardinal_transforms_and_scales() {
             for scale in [0.125, 1., 64.] {
                 for shift in [-256., 0., 128.] {
                     for lower in [false, true] {
-                        let (parts, native) = fixture(side, flow, scale, shift, lower);
+                        let small = if lower { LOWERED } else { RAISED };
+                        let (parts, native) = fixture(side, flow, scale, shift, small);
                         let run = observe(&parts, &native).unwrap();
                         assert_eq!(
                             run.shift,
                             if lower { Shift::Lowered } else { Shift::Raised }
                         );
                         assert_eq!(run.glyphs, vec![1, 2]);
-                        assert_eq!((run.previous_glyph, run.following_glyph), (0, 3));
+                        assert_eq!((run.previous_glyph, run.following_glyph), (0, Some(3)));
                         assert_eq!(
                             run.bounds,
                             union(native.glyphs[1].bbox, native.glyphs[2].bbox)
@@ -133,9 +137,9 @@ fn bracketed_runs_use_font_axes_in_all_cardinal_transforms_and_scales() {
 #[test]
 fn separate_rows_occupied_ruby_slots_overprints_and_ambiguous_parents_are_refused() {
     for mutation in 0..9 {
-        let (mut parts, mut native) = fixture([1, 0], [0, 1], 1., 0., false);
+        let (mut parts, mut native) = fixture([1, 0], [0, 1], 1., 0., RAISED);
         match mutation {
-            0 => parts[3].location = (0, 1, Some(0)),
+            0 => parts[3].location = Some((0, 1, Some(0))),
             1 => parts[3].size = parts[1].size,
             2 => {
                 parts[1].bounds[2] = 10.;
@@ -178,7 +182,7 @@ fn separate_rows_occupied_ruby_slots_overprints_and_ambiguous_parents_are_refuse
 
 #[test]
 fn a_proved_paint_envelope_can_exclude_an_overlapping_em_box() {
-    let (parts, mut native) = fixture([1, 0], [0, 1], 1., 0., false);
+    let (parts, mut native) = fixture([1, 0], [0, 1], 1., 0., RAISED);
     let mut g = native.glyphs[1].clone();
     g.text = "another source glyph".into();
     native.glyphs.push(g);
@@ -210,4 +214,121 @@ fn duplicate_word_ids_cannot_overwrite_another_equal_text_occurrence() {
             source[3].page()
         )[&40]
     );
+}
+
+#[test]
+fn a_half_size_run_set_lower_directly_after_its_parent_is_a_subscript() {
+    for side in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+        for flow in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+            if side[0] * flow[0] + side[1] * flow[1] != 0 {
+                continue;
+            }
+            for scale in [0.125, 1., 64.] {
+                for shift in [-256., 0., 128.] {
+                    let (mut parts, native) = fixture(side, flow, scale, shift, SUBSCRIPT);
+                    let run = observe(&parts, &native).unwrap();
+                    assert_eq!(run.shift, Shift::Lowered);
+                    assert_eq!(run.glyphs, vec![1, 2]);
+                    assert_eq!((run.previous_glyph, run.following_glyph), (0, Some(3)));
+                    assert_eq!(run.parent_baselines, [parts[0].baseline, parts[3].baseline]);
+                    // Nothing follows in the run's own direction: the glyph
+                    // drawn next belongs to another Word and only touches.
+                    parts.truncate(3);
+                    let run = observe(&parts, &native).unwrap();
+                    assert_eq!(run.shift, Shift::Lowered);
+                    assert_eq!((run.previous_glyph, run.following_glyph), (0, None));
+                    assert_eq!(run.parent_baselines, [parts[0].baseline]);
+                    assert_eq!(run.parent_bounds, [parts[0].bounds]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_level_raised_larger_detached_or_ambiguous_run_is_not_a_trailing_subscript() {
+    for mutation in 0..11 {
+        let (mut parts, mut native) = fixture([1, 0], [0, 1], 1., 0., SUBSCRIPT);
+        parts.truncate(3);
+        match mutation {
+            // The same baseline: a size change, not a shift.
+            0 => {
+                parts[1].baseline = parts[0].baseline;
+                parts[2].baseline = parts[0].baseline;
+            }
+            // Above the parent baseline with nothing after it to bracket it.
+            1 => {
+                parts[1].baseline = 9.6;
+                parts[2].baseline = 9.6;
+            }
+            // More than half the parent's size.
+            2 => {
+                parts[1].size = 4.5;
+                parts[2].size = 4.5;
+            }
+            // Another glyph was drawn between the parent and the run.
+            3 => {
+                parts[0].id = 7;
+                native.glyphs.resize(8, native.glyphs[0].clone());
+                for id in [0, 4, 5, 6] {
+                    native.glyphs[id].invisible = true;
+                }
+            }
+            // The run starts away from the parent's advance.
+            4 => {
+                parts[0].start -= 1.;
+                parts[0].end -= 1.;
+            }
+            // The parent sits on another row or in another cell.
+            5 => parts[0].location = Some((0, 1, Some(0))),
+            6 => {
+                parts[0].bounds[0] -= 8.;
+                parts[0].bounds[2] -= 8.;
+                parts[0].baseline -= 8.;
+            }
+            // Two glyphs end where the run starts.
+            7 => {
+                let mut p = parts[0].clone();
+                p.id = 4;
+                p.word = 9;
+                parts.push(p);
+                native.glyphs.push(native.glyphs[0].clone());
+            }
+            // A body advance occupies the run's slot: a reading beside it.
+            8 => {
+                let mut p = parts[0].clone();
+                p.id = 4;
+                p.word = 9;
+                p.start = 8.;
+                p.end = 16.;
+                parts.push(p);
+                native.glyphs.push(native.glyphs[0].clone());
+            }
+            // The glyph drawn next covers the run instead of following it.
+            9 => native.glyphs[3].bbox = native.glyphs[2].bbox,
+            // Any other glyph touching the run is an unexplained overprint.
+            _ => {
+                let mut g = native.glyphs[3].clone();
+                g.text = "unmapped overprint".into();
+                native.glyphs.push(g);
+            }
+        }
+        assert!(observe(&parts, &native).is_none(), "mutation {mutation}");
+    }
+}
+
+#[test]
+fn a_glyph_without_text_can_parent_a_subscript_unless_it_is_a_proved_ruling() {
+    let (mut parts, native) = fixture([1, 0], [0, 1], 1., 0., SUBSCRIPT);
+    parts[0].location = None;
+    let run = observe(&parts, &native).unwrap();
+    assert_eq!((run.shift, run.previous_glyph), (Shift::Lowered, 0));
+    let paint = BTreeMap::from([(0, vec![[9.9, 0., 10.1, 8.]])]);
+    assert!(shifted(&[&parts[1], &parts[2]], &parts, &native, &paint).is_none());
+    // Such a glyph never brackets a raised or fully lowered run.
+    for small in [RAISED, LOWERED] {
+        let (mut parts, native) = fixture([1, 0], [0, 1], 1., 0., small);
+        parts[0].location = None;
+        assert!(observe(&parts, &native).is_none());
+    }
 }

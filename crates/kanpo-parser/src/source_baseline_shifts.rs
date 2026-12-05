@@ -1,4 +1,5 @@
-//! Strict, bracketed baseline shifts observed in original source glyphs.
+//! Baseline shifts observed in original source glyphs: a smaller run bracketed
+//! by two body glyphs, or a subscript set directly after its parent glyph.
 //! This describes placement, without interpreting a formula or a footnote.
 use crate::{
     source_underlines::Basis,
@@ -25,10 +26,12 @@ pub struct SourceRun {
     pub size: f64,
     pub baseline: f64,
     pub previous_glyph: usize,
-    pub following_glyph: usize,
+    /// Absent when no body glyph follows a subscript in its own direction.
+    pub following_glyph: Option<usize>,
     pub parent_size: f64,
-    pub parent_baselines: [f64; 2],
-    pub parent_bounds: [Rect; 2],
+    /// The previous glyph's, then the following glyph's when there is one.
+    pub parent_baselines: Vec<f64>,
+    pub parent_bounds: Vec<Rect>,
     #[serde(rename = "writing_basis")]
     pub(crate) basis: Basis,
 }
@@ -111,7 +114,8 @@ fn union(a: Rect, b: Rect) -> Rect {
 struct Part {
     id: usize,
     word: usize,
-    location: Location,
+    /// `None` for a glyph of a Word without readable text, which no line holds.
+    location: Option<Location>,
     basis: Basis,
     bounds: Rect,
     start: f64,
@@ -122,6 +126,59 @@ struct Part {
 impl Part {
     fn center(&self) -> f64 {
         (self.start + self.end) / 2.
+    }
+}
+
+/// The parent of a subscript that no pair of body glyphs brackets: the one
+/// glyph whose advance ends where the run starts, drawn immediately before it,
+/// at least twice its size, with a baseline strictly above the run's and a box
+/// that still holds the run's baseline. A raised or level run is left to the
+/// bracketed rule. The parent is a body glyph of the run's row or cell, or a
+/// glyph without readable text (a private-use letter), which no row holds,
+/// unless its outline is a proved ruling. The body glyph that starts where the
+/// run ends on the same row, if any, is returned too; kerning lets it touch.
+fn subscript_parents<'a>(
+    first: &Part,
+    last: &Part,
+    all: &'a [Part],
+    paint: &BTreeMap<usize, Vec<Rect>>,
+) -> Option<(&'a Part, Option<&'a Part>)> {
+    let slack = first.size * 0.1;
+    let on_row = |p: &Part| p.bounds[0] <= first.baseline && first.baseline <= p.bounds[2];
+    let larger = |p: &&Part| {
+        p.word != first.word
+            && p.basis == first.basis
+            && p.size > first.size
+            && (p.location == first.location
+                || (p.location.is_none() && !paint.contains_key(&p.id)))
+    };
+    let before = all
+        .iter()
+        .filter(larger)
+        .filter(|p| {
+            (p.end - first.start).abs() <= slack && p.center() < first.start && on_row(p)
+        })
+        .collect::<Vec<_>>();
+    let [a] = before.as_slice() else {
+        return None;
+    };
+    if a.id + 1 != first.id || first.size * 2. > a.size || first.baseline <= a.baseline {
+        return None;
+    }
+    let after = all
+        .iter()
+        .filter(larger)
+        .filter(|p| {
+            p.location.is_some()
+                && (p.start - last.end).abs() <= slack
+                && last.end < p.center()
+                && on_row(p)
+        })
+        .collect::<Vec<_>>();
+    match after.as_slice() {
+        [] => Some((a, None)),
+        [b] => Some((a, Some(b))),
+        _ => None,
     }
 }
 
@@ -201,16 +258,34 @@ fn shifted(
             pairs.push((*a, *b, shift));
         }
     }
-    let [(a, b, shift)] = pairs.as_slice() else {
-        return None;
+    let (a, b, shift, next) = match pairs.as_slice() {
+        [(a, b, shift)] => (*a, Some(*b), *shift, None),
+        [] => {
+            let (a, b) = subscript_parents(first, last, all, paint)?;
+            // A subscript set across a vertical column has no follower in its
+            // own direction. The glyph drawn next starts the column's next
+            // cell, and the two em boxes may touch there as kerned ones do.
+            // It stays an overprint when either box holds the other's centre.
+            let next = native.glyphs.get(last.id + 1).and_then(|g| {
+                let n = first.basis.rect(g.bbox);
+                let holds = |r: Rect, q: Rect| {
+                    let c = [(q[0] + q[2]) / 2., (q[1] + q[3]) / 2.];
+                    r[0] <= c[0] && c[0] <= r[2] && r[1] <= c[1] && c[1] <= r[3]
+                };
+                (!holds(n, bounds) && !holds(bounds, n)).then_some(last.id + 1)
+            });
+            (a, b, Shift::Lowered, next)
+        }
+        _ => return None,
     };
     let ids = own.iter().map(|p| p.id).collect::<BTreeSet<_>>();
     // Preserve uncertainty about visible overprints and unmapped text. The
-    // two bordering parent glyphs may touch the shifted run through kerning.
+    // bordering parent glyphs may touch the shifted run through kerning.
     if native.glyphs.iter().enumerate().any(|(id, g)| {
         !ids.contains(&id)
             && id != a.id
-            && id != b.id
+            && b.is_none_or(|b| id != b.id)
+            && next != Some(id)
             && !g.invisible
             && positive(g.bbox)
             && paint.get(&id).map_or_else(
@@ -223,15 +298,15 @@ fn shifted(
     Some(SourceRun {
         word: first.word,
         glyphs: own.iter().map(|p| p.id).collect(),
-        shift: *shift,
+        shift,
         bounds: own.iter().map(|p| native.glyphs[p.id].bbox).reduce(union)?,
         size: first.size,
         baseline: first.baseline,
         previous_glyph: a.id,
-        following_glyph: b.id,
+        following_glyph: b.map(|b| b.id),
         parent_size: a.size,
-        parent_baselines: [a.baseline, b.baseline],
-        parent_bounds: [a.bounds, b.bounds],
+        parent_baselines: std::iter::once(a).chain(b).map(|p| p.baseline).collect(),
+        parent_bounds: std::iter::once(a).chain(b).map(|p| p.bounds).collect(),
         basis: first.basis,
     })
 }
@@ -244,16 +319,22 @@ pub fn for_page(page: &PageTrace, source: &kanpo_pdf::Aj1PageSources) -> Vec<Sou
     let mut parts = Vec::new();
     let mut complete = BTreeMap::new();
     for (&word, ids) in &mapping {
-        let Some(w) = page.words.get(word).filter(|w| {
-            w.id == word
-                && w.status == WordStatus::Used
-                && !w.text.contains('\u{fffd}')
-                && !compact(&w.text).is_empty()
-        }) else {
+        let Some(w) = page.words.get(word).filter(|w| w.id == word) else {
             continue;
         };
-        let Some([location]) = locations.get(&word).map(Vec::as_slice) else {
-            continue;
+        // A Word of private-use glyphs has no text and no line. Its glyphs can
+        // still be the parent a subscript directly follows, never a run.
+        let silent = w.status == WordStatus::Empty && w.text.is_empty();
+        let location = match locations.get(&word).map(Vec::as_slice) {
+            Some([location])
+                if w.status == WordStatus::Used
+                    && !w.text.contains('\u{fffd}')
+                    && !compact(&w.text).is_empty() =>
+            {
+                Some(*location)
+            }
+            None if silent => None,
+            _ => continue,
         };
         let mut own = Vec::new();
         let mut raw = String::new();
@@ -285,7 +366,7 @@ pub fn for_page(page: &PageTrace, source: &kanpo_pdf::Aj1PageSources) -> Vec<Sou
             own.push(Part {
                 id,
                 word,
-                location: *location,
+                location,
                 basis,
                 bounds: basis.rect(g.bbox),
                 start: start[1],
@@ -298,7 +379,9 @@ pub fn for_page(page: &PageTrace, source: &kanpo_pdf::Aj1PageSources) -> Vec<Sou
             && raw == w.raw
             && compact(&crate::normalize::word_text(&raw)) == compact(&w.text)
         {
-            complete.insert(word, ids.clone());
+            if location.is_some() {
+                complete.insert(word, ids.clone());
+            }
             parts.extend(own);
         }
     }
