@@ -86,7 +86,7 @@ pub(crate) fn write_documents(
     crate::paragraph_gaps::apply_headings(analysis, &mut documents);
     crate::paragraph_gaps::apply_citation_joins(analysis, &mut documents);
     let signature_leading = crate::formalities::apply(analysis, &mut documents);
-    let indents = crate::indents::Indents::new(analysis, &documents);
+    let indents = crate::indents::Indents::new(analysis, &documents, source_styles.rules());
     indents.split(&mut documents);
     for (field, expected) in fields.into_iter().zip(&original) {
         let bag = |s: &str| {
@@ -2256,6 +2256,48 @@ mod tests {
         let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-1.pdf"));
         let signer = ps.iter().find(|p| p.1 == "厚生労働大臣　上野賢一郎").unwrap();
         assert!(end(&signer.0, 2), "{}", signer.0);
+    }
+
+    #[test]
+    fn signers_set_toward_the_foot_end_where_the_page_ends_them() {
+        let end = |ppr: &str, em: i32| {
+            ppr.contains("<w:jc w:val=\"right\" />") && ppr.contains(&format!("w:right=\"{}\"", em * 160))
+        };
+        // Case 14 p13: nine signers end two em above the foot of the
+        // column. Two of them share a start as well as an end (総務大臣 and
+        // 財務大臣), yet the run of signers starts apart: no block, every
+        // signer is set against the end.
+        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-14.pdf"));
+        let i = ps.iter().rposition(|p| p.1 == "内閣総理大臣　高市　早苗").unwrap();
+        let signers = &ps[i..i + 9];
+        assert_eq!(signers[8].1, "環境大臣　石原　宏高");
+        for p in signers {
+            assert!(end(&p.0, 2), "{p:?}");
+        }
+        // 20260930g00215 p11: seven signers, five of them sharing a start.
+        let ps = placed(include_bytes!(
+            "../../kanpo-parser/tests/archive/pages/20260930g00215/20260930g002150011.pdf"
+        ));
+        let i = ps.iter().position(|p| p.1 == "内閣総理大臣　高市　早苗").unwrap();
+        assert_eq!(ps[i + 6].1, "防衛大臣　小泉進次郎");
+        for p in &ps[i..i + 7] {
+            assert!(end(&p.0, 2), "{p:?}");
+        }
+        // Case 18: no column of either page certifies its end by its own
+        // lines. The page draws a rule across its foot, and 「四万枚」 ends
+        // where the frame above that rule ends: the signers on both pages
+        // end three em above it, 「四万枚」 at it.
+        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-18.pdf"));
+        let signers = ps
+            .iter()
+            .filter(|p| p.1 == "内閣総理大臣　高市　早苗" || p.1 == "財務大臣　片山さつき")
+            .collect::<Vec<_>>();
+        assert_eq!(signers.len(), 3);
+        for p in signers {
+            assert!(end(&p.0, 3), "{p:?}");
+        }
+        let count = ps.iter().find(|p| p.1 == "四万枚").unwrap();
+        assert!(count.0.contains("<w:jc w:val=\"right\" />") && count.0.contains("w:right=\"0\""), "{count:?}");
     }
 
     #[test]
