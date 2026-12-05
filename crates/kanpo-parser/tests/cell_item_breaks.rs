@@ -61,3 +61,45 @@ fn hanging_wrap_inside_an_item_stays_joined() {
         ]
     );
 }
+
+#[test]
+fn sentence_ending_at_the_column_foot_continues_at_the_hanging_position() {
+    // 「一　…実績。」が列末まで組まれ、次の列は項目の続きの位置（1 字下げ）から空きなしに
+    // 「なお、…」と続く。同じ位置から始まる「イ　…」（頭の後に空き）は別の項目のまま。
+    fn texts<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| texts(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| texts(x, out)),
+            _ => {}
+        }
+    }
+    let pages = kanpo_parser::page_inputs(include_bytes!("data/workbook/case-15.pdf")).unwrap();
+    let a = serde_json::to_value(kanpo_parser::analyze_item(&pages)).unwrap();
+    let mut all = vec![];
+    texts(&a, &mut all);
+    let cell = all
+        .into_iter()
+        .find(|t| t.starts_with("一　中期計画の期間における医療情報化推進業務の実績。"))
+        .expect("cell of item 一");
+    let items: Vec<&str> = cell.split('\n').filter(|s| !s.is_empty()).collect();
+    assert!(
+        items[0].starts_with("一　中期計画の期間における医療情報化推進業務の実績。なお、当該業務の実績は、"),
+        "{items:?}"
+    );
+    assert!(items[0].ends_with("を明らかにしたものでなければならない。"), "{items:?}");
+    assert_eq!(items[1], "イ　中期計画の実施状況", "{items:?}");
+}
+
+#[test]
+fn one_line_item_at_a_confirmed_hanging_head_starts_its_own_paragraph() {
+    // 「一」で 2 行目以降が 1 字下がることを確かめた頭の高さから、1 行だけの「二」が列末まで組まれ、
+    // 「三」が同じ頭の高さから始まる。
+    let items = cell(
+        include_bytes!("data/source-inserted-structure/20260729g001690098.pdf"),
+        "一　サンプリング補助者講習の業務の全部又は一部を休止し",
+    );
+    assert_eq!(items[1], "二　休止し、又は廃止するサンプリング補助者講習の業務の範囲", "{items:?}");
+    assert!(items[2].starts_with("三　サンプリング補助者講習の業務の全部又は一部を休止し"), "{items:?}");
+    assert_eq!(items.len(), 4, "{items:?}");
+}

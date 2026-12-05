@@ -119,8 +119,8 @@
           "sha256": "d7008e209fa8286cb715d988f93db615b2018b798d4a003d3df37b7d07a01723"
         }
       ],
-      "baseline_sha256": "b6e18a068b296551f115c62eef6e96649d6e5fd5e18b14cfd84efa5db18afb45",
-      "expected_sha256": "8ea0ce21acbd7fc3571b283c62e412ba7e12685ae327c68e9e6c2b0e0d8fc23b",
+      "baseline_sha256": "7fc3aff61aa8716076a8989a828d6815fc17ba706304c7a612f4dace594ab4b1",
+      "expected_sha256": "ce78be4d01f8c3e3a02d9d27e65a4c78d787d41631613db87d4b2dc0571ec59a",
       "source_annotations": {
         "after": [
           0,

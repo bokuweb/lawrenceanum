@@ -1403,12 +1403,19 @@ pub(crate) fn grid_table(g: &Grid, cols: Vec<Col>) -> Table {
         // 空きのある項目の後で改行する。
         // 字下げの戻り: 続きの行がどれも最初の行より下げて組まれた項目（「イ　…」の 2 行目以降が 1 字下がる）の
         // 後で、次の行が最初の行の高さから始まれば、列末まで組まれていても次の項目（「ロ　…」）。
+        // 前の項目で確かめたぶら下げ（`hung` はその頭の高さ）は、同じ頭から始まる 1 行だけの項目にも引き継ぐ。
         let mut text = String::new();
         let mut head: Option<f32> = None;
         let mut hanging: Option<bool> = None;
+        let mut hung: Option<f32> = None;
         for (i, l) in lines.iter().enumerate() {
             match head {
-                None => head = Some(top(l)),
+                None => {
+                    head = Some(top(l));
+                    if hung.is_some_and(|h| (top(l) - h).abs() <= em * 0.5) {
+                        hanging = Some(true);
+                    }
+                }
                 Some(h) => hanging = Some(hanging.unwrap_or(true) && top(l) >= h + em * 0.5),
             }
             let returns = head.zip(hanging).zip(lines.get(i + 1)).is_some_and(|((h, hang), n)| hang && top(n) <= h + em * 0.5);
@@ -1420,8 +1427,22 @@ pub(crate) fn grid_table(g: &Grid, cols: Vec<Col>) -> Table {
                 (1..=4).contains(&t.chars().count()) && t.chars().all(|c| "〇一二三四五六七八九十百".contains(c) || c.is_ascii_digit() || ('０'..='９').contains(&c))
             };
             let numbers = lines.get(i + 1).is_some_and(|n| numeral(&l.text) && numeral(&n.text));
-            if i + 1 < lines.len() && (l.text.ends_with('。') || short || spaced(&l.text) || numbers || returns) {
+            // 文末の「。」が列末に届き、次の行が項目の続きの位置（頭から 1 字下げ）から空きなしに始まれば、
+            // 項目の中の後段（「…実績。」→「なお、…」）。同じ位置から始まる下の項目（「イ　…」）は頭の後に空きがある。
+            let wraps = head.zip(lines.get(i + 1)).is_some_and(|(h, n)| {
+                hanging != Some(false)
+                    && bottom(l) >= max_bottom - em * 0.5
+                    && (top(n) - (h + em)).abs() <= em * 0.5
+                    && !n.text.chars().take(12).any(|c| c == '\u{3000}')
+            });
+            let sentence = l.text.ends_with('。') && !wraps;
+            if i + 1 < lines.len() && (sentence || short || spaced(&l.text) || numbers || returns) {
                 text.push('\n');
+                hung = match hanging {
+                    Some(true) => head,
+                    Some(false) => None,
+                    None => hung,
+                };
                 head = None;
                 hanging = None;
             }
