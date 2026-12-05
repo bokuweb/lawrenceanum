@@ -2336,6 +2336,20 @@ mod tests {
     }
 
     #[test]
+    fn signers_ending_together_are_set_against_the_end_however_long_their_titles() {
+        // 20260924h01794 p32: six ministers end one em above the foot of the
+        // column. 「総務大臣」 starts eleven em down, 「農林水産大臣」 nine and
+        // 「国家公安委員会委員長」 five: all are set against the end.
+        let ps = placed(include_bytes!(
+            "../../kanpo-parser/tests/archive/pages/20260924h01794/20260924h017940032.pdf"
+        ));
+        for head in ["総務大臣", "法務大臣", "農林水産大臣", "国土交通大臣", "環境大臣", "国家公安委員会委員長"] {
+            let p = ps.iter().find(|p| p.1.starts_with(head)).unwrap_or_else(|| panic!("{head}"));
+            assert!(p.0.contains("<w:jc w:val=\"right\" />") && p.0.contains("w:right=\"160\""), "{p:?}");
+        }
+    }
+
+    #[test]
     fn printed_comparison_captions_keep_their_letter_blanks_and_centring() {
         let caption = |pdf: &[u8]| {
             let ps = placed(pdf);
