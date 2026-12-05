@@ -124,7 +124,7 @@
       "baseline": "baseline/20260731g001720300.json",
       "expected": "expected/20260731g001720300.json",
       "baseline_Analysis_sha256": "d054e211bbbe6924c85cd070b4df8286eec8ff38db5bf1dad8f614061a0b68c8",
-      "expected_Analysis_sha256": "b0b0c895ab613f55953ea73436740d6883c9f1fbeada0fdeb4d6cc466d639da3",
+      "expected_Analysis_sha256": "25d7c23ce9f675ddb08d2af3324b94d18e164bf3bb0e937c508fa5815dab56dc",
       "new_source_marks": 7,
       "source_slots": {
         "tables": [],
@@ -209,7 +209,7 @@
       "baseline": "baseline/20260731g001720302.json",
       "expected": "expected/20260731g001720302.json",
       "baseline_Analysis_sha256": "23515693944ccc840cee3bcd4b0ddcab3c553111aed8756beeccb99a0a7c07d9",
-      "expected_Analysis_sha256": "87bef6d7cc05d09926d8e21ffa39e35d104aefcec26cf89574e1e3f2e74ed7cc",
+      "expected_Analysis_sha256": "e6479aef4f4f0659d6580d9c1b6525e67c5f37092d320fb67efe74ef9887026f",
       "new_source_marks": 4,
       "source_slots": {
         "tables": [],
@@ -269,7 +269,7 @@
       "baseline": "baseline/20260902g001960131.json",
       "expected": "expected/20260902g001960131.json",
       "baseline_Analysis_sha256": "7268d4ed3800a9e5a35c5d0286a6e238d8029ab1a17d97185f1c3bff4d71df25",
-      "expected_Analysis_sha256": "c3de8fd6226fc9a099a5019ec73cab2ebbbea3a6a3e3951dbd3464ed25f43447",
+      "expected_Analysis_sha256": "937b574b86eafd908591c3606b5c9a7190bfdb7017c941296cbd6e0a78cfbe34",
       "new_source_marks": 3,
       "source_slots": {
         "tables": [],

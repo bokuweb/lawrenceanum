@@ -616,6 +616,13 @@ fn filled(paint: &[[f64; 4]], glyphs: &[[f64; 4]], fa: [f64; 4], fb: [f64; 4]) -
         || glyphs.iter().any(|m| between(m, inset) && m[cross] < centre && m[cross + 2] > centre)
 }
 
+/// A one-cell Word that is one sign among the source's private-use glyphs
+/// (a 「—」 set alone, a unit 「㎥」), not a letter.
+fn sign(w: &Word) -> bool {
+    let mut raw = w.raw.chars();
+    square(w) && matches!((raw.next(), raw.next()), (Some(c), None) if ('\u{E000}'..='\u{F8FF}').contains(&c)) && compact(&w.text).chars().count() == 1
+}
+
 /// A one-cell Word (「（２）」 set as one glyph): its shape shows no writing
 /// axis, so a pair of them is measured along the line the parser built.
 fn square(w: &Word) -> bool {
@@ -774,7 +781,10 @@ pub(crate) fn line_gaps(
                     // Letters spread one per Word (「（資　産　の　部）」): a
                     // blank between two square Words has no measurable axis,
                     // so the line's blanks are not all known. Keep none.
-                    None if line_gap(a, b).is_some_and(|n| n > 0) => return,
+                    // A sign set alone (`sign`) is no letter of such a word:
+                    // the blank beside it stays as the parser wrote it and
+                    // the line keeps its other blanks.
+                    None if line_gap(a, b).is_some_and(|n| n > 0) && !sign(a) && !sign(b) => return,
                     None => {}
                 }
             }

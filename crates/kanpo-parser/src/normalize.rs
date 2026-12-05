@@ -163,6 +163,11 @@ fn private_use_char(c: char) -> Option<char> {
         // CID 25572 は財務諸表の負の金額の印「△」（「△33,291」「利息費用相当累計額（△）」）。蓄積した官報の 1 万 2 千字
         // 余りのうち 1 万 1 千字余りが数字のすぐ左に置かれる。原本の字形で確かめた。
         '\u{E888}' => Some('△'),
+        // CID 25164: the same mark for an amount set in a vertical line. The embedded outline is one hollow
+        // triangle whose apex points along -x of the glyph; the glyph is set turned a quarter, apex up.
+        '\u{E6F0}' => Some('△'),
+        // CID 25068: the cubic-metre unit (「0.28㎥」「（㎏／㎥）」), one outline in every font program that has it.
+        '\u{E690}' => Some('㎥'),
         _ => None,
     }
 }
@@ -682,6 +687,11 @@ mod tests {
     fn restores_the_verified_square_centimeter_unit() {
         assert_eq!(word_text("１\u{E68C}当たり48円"), "１㎠当たり48円");
         assert_eq!(word_text("\u{E68C}"), "㎠");
+        // The cubic-metre unit, inside a word and set apart after a number.
+        assert_eq!(word_text("（㎏／\u{E690}）"), "（㎏／㎥）");
+        assert_eq!(word_text("\u{E690}"), "㎥");
+        // The negative mark of an amount in a vertical line is a word of its own.
+        assert_eq!(word_text("\u{E6F0}"), "△");
         assert_eq!(word_text("\u{E68B}"), "");
         assert_eq!(word_text("\u{E68D}"), "");
     }

@@ -8,7 +8,7 @@
       "baseline": "baseline/20260731g001720299.json",
       "expected": "expected/20260731g001720299.json",
       "baseline_Analysis_sha256": "66076e6d809425a5376e3e340149478161dc206ea9571e624606672327774497",
-      "expected_Analysis_sha256": "7b98de5b6223442ead7b8eba7b618a3480d66d2865ea5671e8fda41567525b2e",
+      "expected_Analysis_sha256": "2df0ec09c963d377be43b09b7070a609b4dbe133f26216b3475e1b42b2418057",
       "placements": [
         {
           "page": 0,
@@ -742,7 +742,7 @@
       "baseline": "baseline/20260731g001720301.json",
       "expected": "expected/20260731g001720301.json",
       "baseline_Analysis_sha256": "b7f8357e9fa895f4eeb540205c06491a125dfdb9a12b817a0e3d399244803aa8",
-      "expected_Analysis_sha256": "0986a6e487576e26d4e6251c41191c9ab3cc4d1b0511248b34c0549f7a0b164b",
+      "expected_Analysis_sha256": "c13cb964ffe0088d70db7952cb23bcd8c772e29c12641ca3e6220328c3f4f500",
       "placements": [
         {
           "page": 0,
@@ -1004,7 +1004,7 @@
       "baseline": "baseline/20260731g001720304.json",
       "expected": "expected/20260731g001720304.json",
       "baseline_Analysis_sha256": "0f0cc0406316f1fb04e7e80442fc8f02328548b649e404e55ade48ceec404793",
-      "expected_Analysis_sha256": "7e1264aff265321f107670b55017b9e844b41a91b505b92d8b0093043cf2a862",
+      "expected_Analysis_sha256": "42384e4fc31a0fa36ca172492ec41dac933e09efeede271e82b43f2e5a71caea",
       "placements": [
         {
           "page": 0,
@@ -2353,7 +2353,7 @@
       "baseline": "baseline/20260902g001960130.json",
       "expected": "expected/20260902g001960130.json",
       "baseline_Analysis_sha256": "3b1600abfa9118480a43c14000e809aa0c701a0985e7dacc2c3200d715001ae2",
-      "expected_Analysis_sha256": "a3e285f7479e0b2da2d04a46667fe8c7aa7fe9641ef48cfb87cad1d1b763ccdf",
+      "expected_Analysis_sha256": "f6d6f165d2842f22fc9f55bca0dcb793462abd643628e6d82517f2df2b3a73bc",
       "placements": [
         {
           "page": 0,
@@ -2585,7 +2585,7 @@
       "baseline": "baseline/20260930g002150478.json",
       "expected": "expected/20260930g002150478.json",
       "baseline_Analysis_sha256": "b56131c1429c5c4ab225e28ef39f0285ce085c9cb2a0a64d2dbb5922bd821610",
-      "expected_Analysis_sha256": "c4f6754dde6cedc823771efc4111a0e04c9e1943214dde801974bc36657248b4",
+      "expected_Analysis_sha256": "d55cc5e5dce7dcd783e09ca86e1bfdabc9f2c9a4448e8404da0188ec0a291ac5",
       "placements": [
         {
           "page": 0,
@@ -2842,7 +2842,7 @@
       "baseline": "baseline/20260930g002150479.json",
       "expected": "expected/20260930g002150479.json",
       "baseline_Analysis_sha256": "587433d4cad9e889dbb064c091c85496029ff5bf49e014736d513b522f88b07d",
-      "expected_Analysis_sha256": "17681392ec38fedb9bf2b5c23dd18236b27d5e0648fa864b69fef2dd05d7b7af",
+      "expected_Analysis_sha256": "8298232e386e18c0cd5df30bec5669384379b0b2a188b7526c227133752da901",
       "placements": [
         {
           "page": 0,

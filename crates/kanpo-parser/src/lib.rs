@@ -56,6 +56,7 @@ mod chemical_line_end;
 mod coordinate_rows;
 mod coordinate_symbols;
 mod framed_amount_rows;
+mod inline_dashes;
 mod inline_quotes;
 mod micro_prefixes;
 mod native_triangle_cells;

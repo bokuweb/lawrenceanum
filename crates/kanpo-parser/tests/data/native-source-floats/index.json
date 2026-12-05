@@ -68,7 +68,7 @@
       "baseline": "baseline/20260902g001960132.json",
       "expected": "expected/20260902g001960132.json",
       "baseline_Analysis_sha256": "4defb9c4e7443aa8f267dc1d54d2b5ff59ed0cfe031aa60c8506a45b0c091056",
-      "expected_Analysis_sha256": "6a312085c8cced48051836269a62902b2b5c29b0919bcb9f7ba035aff18d875d",
+      "expected_Analysis_sha256": "4bcae8a543227115192d637ea33b4352255150a81b58ac5edfd890d38b177f11",
       "new_source_marks": 10,
       "source_slots": {
         "rows": [
