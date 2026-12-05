@@ -198,7 +198,10 @@ fn cell_levels(page: &PageTrace, line: &Line) -> Vec<(usize, Option<i32>)> {
     // reaches the far edge (it continues that line's paragraph, one em in
     // and one em short), and so does one that starts where such a line, or
     // a line not centered, of its cell starts (the items of a list at one
-    // depth, the first of them included).
+    // depth, the first of them included). So does the line of a cell that
+    // continues the outline of its column one or more ems in, as far from
+    // both edges only because its column is two ems wider than it.
+    let indented = crate::layout::indented_cells(table, page, axis);
     let measured = order
         .iter()
         .zip(&cells)
@@ -223,7 +226,7 @@ fn cell_levels(page: &PageTrace, line: &Line) -> Vec<(usize, Option<i32>)> {
                         .filter(|v| (v - v.round()).abs() <= 0.2 && *v > -0.5)
                         .map(|v| v.round() as i32);
                     let set = wraps(j) || gridded.iter().any(|g| em.is_some_and(|em| (g - s).abs() <= 0.2 * em));
-                    let placed = (centred(l) && !set) || (one && reaches(l));
+                    let placed = (centred(l) && !set && !indented.contains(&(cell.row, cell.col))) || (one && reaches(l));
                     (k, level.filter(|&v| v == 0 || !placed))
                 })
                 .collect::<Vec<_>>()
