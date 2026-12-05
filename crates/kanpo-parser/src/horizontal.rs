@@ -168,6 +168,21 @@ fn amount_tail(prev: &Line, next: &Line) -> bool {
         && next.chars().all(|c| c.is_ascii_digit())
 }
 
+/// 様式の金額の欄の伏せ字（「△××」）が欄に収まらずに折り返した続きか（「△×」「×」）。前の行が伏せ字と符号だけで欄の
+/// 右端の 1 字分以内まで組まれ、次の行が伏せ字だけで行間を空けずに続く。
+fn placeholder_tail(prev: &Line, next: &Line, right: f32) -> bool {
+    let text: String = prev.words.iter().flat_map(|w| w.text.chars()).filter(|c| !c.is_whitespace()).collect();
+    let tail: String = next.words.iter().flat_map(|w| w.text.chars()).filter(|c| !c.is_whitespace()).collect();
+    let em = (prev.y1 - prev.y0).max(1.0);
+    let end = prev.words.iter().map(|w| w.x1).fold(f32::NEG_INFINITY, f32::max);
+    text.contains('×')
+        && text.chars().all(|c| "△▲×".contains(c))
+        && (1..=3).contains(&tail.chars().count())
+        && tail.chars().all(|c| c == '×')
+        && right - end <= em
+        && next.y0 - prev.y1 < em * 0.25
+}
+
 /// 「所在地：」「電話番号：」のような項目名で始まる行か（前の行がセルの右端まで組まれていても
 /// 折り返しの続きではない）。
 fn labeled(text: &str) -> bool {
@@ -2097,7 +2112,8 @@ fn grid_table_with(g: &Grid, words: &[Col], item_cols: usize, item_lists: bool) 
     let wraps = |i: usize, k: usize| {
         k > 0
             && (wrapped(&cell_lines[i][k - 1], &cell_lines[i][k], g.xs[g.cells[i].x1])
-                || narrow_wrapped(&cell_lines[i][k - 1], g.xs[g.cells[i].x0], g.xs[g.cells[i].x1]))
+                || narrow_wrapped(&cell_lines[i][k - 1], g.xs[g.cells[i].x0], g.xs[g.cells[i].x1])
+                || placeholder_tail(&cell_lines[i][k - 1], &cell_lines[i][k], g.xs[g.cells[i].x1]))
     };
     let prose_cell = |i: usize| {
         let t = text_of(i);
@@ -2537,7 +2553,17 @@ fn grid_table_with(g: &Grid, words: &[Col], item_cols: usize, item_lists: bool) 
                 } else {
                     // セルの右端まで組んだ行の次の行は折り返しの続き（「神奈川県横浜市中」「区」）なのでつなぐ。
                     let mut text = String::new();
+                    // 行の間の空き（字の高さに対する比）。折り返しを行間を詰めて組む欄（「その他の包括利益累計額合」「計」）では、
+                    // それより広く空けた行は欄の右端まで組まれていても次の科目（「退職給付に係る調整累計額」の次の
+                    // 「その他の包括…」）。詰めた組と空けた組の両方が同じ欄にあるときだけ見る。
+                    let leading = |k: usize| (ls[k].y0 - ls[k - 1].y1) / (ls[k].y1 - ls[k].y0).max(1.0);
+                    let chars = |k: usize| ls[k].words.iter().flat_map(|w| w.text.chars()).filter(|c| !c.is_whitespace()).count();
+                    let tight = (1..ls.len()).filter(|&k| leading(k) < 0.25).map(|k| (leading(k), chars(k))).collect::<Vec<_>>();
+                    // 詰めた行はどれも科目の尻の 3 字以内の折り返し（「計」）で、欄に文（「。」）が無いこと。
+                    let tails = !tight.is_empty() && tight.iter().all(|&(_, n)| n <= 3) && !ls.iter().any(|l| l.words.iter().any(|w| w.text.contains('。')));
+                    let tight = tight.iter().map(|&(g, _)| g).reduce(f32::max).filter(|_| tails);
                     for (k, l) in ls.iter().enumerate() {
+                        let set_apart = k > 0 && tight.is_some_and(|t| leading(k) >= t + 0.25);
                         // 科目の欄の同じ行の 2 行目からは、行間を空けずに続く折り返し（右端まで組んでいない「掛金及過去
                         // 勤務掛金収」「入」も）。
                         let continued = item_cells[i] && l.y0 - ls[k.max(1) - 1].y1 < (l.y1 - l.y0) * 0.25;
@@ -2550,7 +2576,7 @@ fn grid_table_with(g: &Grid, words: &[Col], item_cols: usize, item_lists: bool) 
                         // 長い欄のある見出し付きの表の欄は、名前や項の一覧を折り返したもの（行を中央に寄せて組み、右端に届かない）。
                         // 項目番号で始まる行（内容の欄の「（１）　令和９年９月15日から…」）は折り返しの続きではない。
                         let numbered = k > 0 && crate::vertical::starts_item(&render_line(&l.words));
-                        if k > 0 && !long_cells && !(header_cell(i) && !numbered) && (items || after_amount || numbered || (!wrapped(ls[k - 1], l, g.xs[gc.x1]) && !narrow && !amount_tail(ls[k - 1], l) && !continued)) {
+                        if k > 0 && !long_cells && !(header_cell(i) && !numbered) && (items || after_amount || numbered || set_apart || (!wrapped(ls[k - 1], l, g.xs[gc.x1]) && !narrow && !amount_tail(ls[k - 1], l) && !placeholder_tail(ls[k - 1], l, g.xs[gc.x1]) && !continued)) {
                             text.push('\n');
                         }
                         text.push_str(&render_line(&l.words));
