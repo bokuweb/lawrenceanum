@@ -201,6 +201,14 @@ pub(crate) fn horizontal_global_headers(cols: &[Col], rules: Option<&crate::line
     }).collect()
 }
 
+/// The source words of every printed role caption on the page: stacked
+/// captions and the letter-spaced captions of a horizontal caption band.
+pub(crate) fn caption_words(cols: &[Col], rules: Option<&crate::lines::PageRules>, scene: Option<&crate::native_source_scene::Scene>) -> std::collections::HashSet<usize> {
+    headers(cols).into_iter().flat_map(|h| h.words)
+        .chain(horizontal_global_headers(cols, rules, scene).into_iter().flat_map(|h| h.fields).flat_map(|f| f.3))
+        .collect()
+}
+
 #[cfg(test)]
 #[path = "comparison_labels_tests147.rs"]
 mod tests;

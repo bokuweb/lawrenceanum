@@ -91,7 +91,7 @@ pub(crate) fn analyze_pages_with_rules(xhtml: &str, rules: &[Option<PageRules>])
         let ((cols, mut words, rotated, sideways, merged, minus, native_styles, native_bounds, native_content_styles, native_axes, native_rulings, inline_merged, native_flows, projected_flows, cell_origins),advance_bands) = page_words_with_styles_and_bands(page, width, height, rules.get(pi).and_then(|r| r.as_ref()));
         let global_caption_scene=(!crate::comparison_labels::horizontal_headers(&cols).is_empty())
             .then(||rules.get(pi).and_then(Option::as_ref).and_then(|r|crate::native_source_scene::for_page(page,r))).flatten();
-        let native_header_words:std::collections::HashSet<_>=crate::comparison_labels::headers(&cols).into_iter().flat_map(|h|h.words).collect();
+        let native_header_words=crate::comparison_labels::caption_words(&cols,rules.get(pi).and_then(Option::as_ref),global_caption_scene.as_ref());
         let explicit_comparison_label=!native_header_words.is_empty() || !shinkyu_labels(&cols,'後',rules.get(pi).and_then(Option::as_ref),global_caption_scene.as_ref()).is_empty() || !shinkyu_labels(&cols,'前',rules.get(pi).and_then(Option::as_ref),global_caption_scene.as_ref()).is_empty();
         // Omitted headers require open scope. Current printed labels remain
         // independent evidence for the established explicit comparison path.
