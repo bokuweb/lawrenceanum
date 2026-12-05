@@ -2828,6 +2828,7 @@ fn page_words_with_styles_capture(
             crate::framed_native_columns::restore(&mut cols,&words,&native_bounds,&native_top_down,&rules.enclosures);
         }
     }
+    if vertical_page && !sideways && !rotated { crate::inline_runs::seat(&mut cols,&native_axes,&native_bounds,&projected_flows); }
     drop_ruby(&mut cols, &mut words);
     let minus = if source_projection.is_some(){attach_minus_signs_observed(&mut cols,&words,&native_axes,source_projection.as_deref_mut())}else{attach_minus_signs_observed(&mut cols,&words,&native_axes,None)};
     // Resolve complete native citation spans before the older lossy projections.

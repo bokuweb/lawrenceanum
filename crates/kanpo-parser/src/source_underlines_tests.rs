@@ -168,27 +168,36 @@ pub(super) fn example(count: usize) -> (Vec<Placed>, kanpo_pdf::Page, Scene) {
     (used, page, scene)
 }
 
-fn inline_example(
-    count: usize,
-    side: [i8; 2],
-    flow: [i8; 2],
-    scale: f64,
-    shift: f64,
-) -> (
+type InlineExample = (
     BTreeMap<Basis, Vec<Placed>>,
     BTreeMap<usize, Vec<usize>>,
     kanpo_pdf::Page,
     Scene,
-) {
+);
+fn inline_example(count: usize, side: [i8; 2], flow: [i8; 2], scale: f64, shift: f64) -> InlineExample {
+    inline_example_at(count, [0., 28., 20., 36.], side, flow, scale, shift)
+}
+/// `object` is the inline Word's box before the transform: across the column
+/// (0–2), along it (1–3). The body glyphs stand at 6–14 across, 20–28 and
+/// 36–44 along.
+fn inline_example_at(
+    count: usize,
+    object: Rect,
+    side: [i8; 2],
+    flow: [i8; 2],
+    scale: f64,
+    shift: f64,
+) -> InlineExample {
     let (_, mut page, mut scene) = example(2);
     page.glyphs = vec![glyph(10., 20., 28.), glyph(10., 36., 44.)];
     for i in 0..count {
-        let left = 20. * i as f64 / count as f64;
-        let right = 20. * (i + 1) as f64 / count as f64;
+        let width = object[2] - object[0];
+        let left = object[0] + width * i as f64 / count as f64;
+        let right = object[0] + width * (i + 1) as f64 / count as f64;
         let mut g = glyph(left, 32., 32.);
         g.vertical = false;
         g.end_x = right;
-        g.bbox = [left, 28., right, 36.];
+        g.bbox = [left, object[1], right, object[3]];
         page.glyphs.push(g);
     }
     let rule = count + 2;
@@ -284,6 +293,32 @@ fn inline_words_use_unique_source_column_in_all_cardinal_rotations_reflections_a
             }
         }
     }
+}
+
+#[test]
+fn inline_word_no_wider_than_long_takes_the_side_line_of_the_column_it_stands_in() {
+    // Two half-width digits set across the line fill one body slot: as wide
+    // as the column, a little longer than wide. The side line beside the
+    // column runs past them.
+    for count in [1, 2] {
+        for scale in [0.125, 1., 32.] {
+            let (mut groups, mapping, page, scene) =
+                inline_example_at(count, [6., 27.9, 14., 36.1], [1, 0], [0, 1], scale, 0.);
+            let additions = inline_placements(&groups, &mapping, &page);
+            assert_eq!(additions.len(), 1, "{count} {scale}");
+            let parent = additions[0].0;
+            for (basis, placed) in additions {
+                groups.entry(basis).or_default().extend(placed);
+            }
+            let marked = decorations(&groups[&parent], &page, &parent.scene(&scene));
+            assert_eq!(marked.len(), count + 2, "{count} {scale}");
+        }
+    }
+    // The same shape reaching out of the column (its middle is beside the
+    // body glyphs) is not placed in it.
+    let (groups, mapping, page, _) =
+        inline_example_at(2, [9., 26.5, 20., 37.5], [1, 0], [0, 1], 1., 0.);
+    assert!(inline_placements(&groups, &mapping, &page).is_empty());
 }
 
 #[test]
@@ -506,6 +541,18 @@ fn workbook_column_rule_and_kerned_brackets_keep_their_source_side_lines() {
     underlined(&serde_json::to_value(&styled.styled.articles).unwrap(), &mut runs);
     assert!(runs.iter().any(|r| r.ends_with("社会保険診療報酬支払基金法")), "{runs:?}");
     assert!(!runs.iter().any(|r| r.ends_with('（')), "{:?}", runs.iter().filter(|r| r.ends_with('（')).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_side_line_running_past_two_digits_set_across_the_line_marks_them() {
+    // 「別表第三号72」: the side line covers the two half-width digits set
+    // across the line, which are the changed part of the reference.
+    let styled = analyze_pdf(include_bytes!("../tests/data/workbook/case-11.pdf")).unwrap();
+    let articles = serde_json::to_string(&styled.styled.articles).unwrap();
+    for (digits, places) in [("72", 2), ("70", 2)] {
+        let marked = format!(r#""text":"別表第三号{digits}","underline":true"#);
+        assert_eq!(articles.matches(&marked).count(), places, "{digits}");
+    }
 }
 
 #[test]

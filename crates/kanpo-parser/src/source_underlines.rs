@@ -544,9 +544,10 @@ fn inline_placements(
             let height = box_in_parent[3] - box_in_parent[1];
             // A horizontal inline object spans the cross axis of a vertical
             // column. A long vertical Word must not acquire a horizontal row.
-            if box_in_parent[2] - box_in_parent[0] <= height {
-                continue;
-            }
+            // An object no wider than it is long (two half-width digits set
+            // across the line) is still inline when it stands inside the
+            // column: see `within` below.
+            let wide = box_in_parent[2] - box_in_parent[0] > height;
             let body = placed
                 .iter()
                 .filter(|p| {
@@ -571,24 +572,33 @@ fn inline_placements(
                         (
                             basis.point([g.x, g.y])[1],
                             basis.point([g.end_x, g.end_y])[1],
+                            p.bounds,
                         )
                     })
                     .collect::<Vec<_>>();
-                if spans.iter().any(|&(a, b)| a <= center && center < b) {
+                if spans.iter().any(|&(a, b, _)| a <= center && center < b) {
                     continue;
                 }
                 let before = spans
                     .iter()
-                    .map(|&(_, b)| b)
-                    .filter(|&b| b <= center)
-                    .max_by(f64::total_cmp);
+                    .filter(|s| s.1 <= center)
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
                 let after = spans
                     .iter()
-                    .map(|&(a, _)| a)
-                    .filter(|&a| a > center)
-                    .min_by(f64::total_cmp);
+                    .filter(|s| s.0 > center)
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
                 if let (Some(before), Some(after)) = (before, after) {
-                    if center - before <= height && after - center <= height {
+                    // The middle of the object lies across both bordering
+                    // body glyphs, which share this baseline: it stands in
+                    // their column, not beside it.
+                    let middle = (box_in_parent[0] + box_in_parent[2]) / 2.;
+                    let within = [before.2, after.2]
+                        .iter()
+                        .all(|b| b[0] < middle && middle < b[2]);
+                    if (wide || within)
+                        && center - before.1 <= height
+                        && after.0 - center <= height
+                    {
                         parents.push((basis, baseline, box_in_parent, center));
                     }
                 }
