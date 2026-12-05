@@ -433,9 +433,10 @@ const LABEL: usize = 12;
 /// after a full stop outside brackets continues only in a comparison field
 /// (`provisions`), where every paragraph begins with a label or a mark, so a
 /// second sentence (「この場合において、…」) is all that sits there. In body
-/// text the break stays: the last line of an inserted article and the next
-/// 改正文 sit at the same indent, and merging two paragraphs is worse than
-/// keeping a wrapped line apart.
+/// text the last line of an inserted article and the next 改正文 sit at the
+/// same indent, so the break stays unless the caller has seen `b` wrap on at
+/// its own indent (and passes `provisions`): merging two paragraphs is worse
+/// than keeping a wrapped line apart.
 fn continues_wrap(
     a: &Geometry,
     a_text: &str,
@@ -1037,7 +1038,28 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
                     .and_then(|g| g.label_end),
                 open: open_bracket(&stream[start..b.pos].iter().collect::<String>()),
             };
-            let provisions = field != Field::Paragraph;
+            // In body text a second sentence shows itself by its own wrap:
+            // `b` runs to the column end and the line after it goes on at
+            // `b`'s indent. A paragraph beginning at `b` (a 改正文 set at the
+            // continuation indent of the article before it) would return to
+            // its own continuation indent on that line, and an item set under
+            // `b` begins with a label and its space.
+            let runs_on = || {
+                let label = |s: &Source| shaped(&s.text) && (s.gap.is_some_and(|g| g.at <= LABEL) || lone_mark(&s.text));
+                body && next.is_none()
+                    && ids.get(k + 1) == Some(&w[1])
+                    && full(gb, end, ga.em.min(gb.em))
+                    && ids.get(k + 2).is_some_and(|&c| {
+                        !label(&src[c])
+                            && !fixed.contains(&src[c].pos)
+                            && !cuts.contains(&src[c].pos)
+                            && set[c].is_some_and(|gc| {
+                                adjacent_across(gb, &gc)
+                                    && (gc.bounds[axis] - gb.bounds[axis]).abs() <= 0.25 * gb.em.min(gc.em)
+                            })
+                    })
+            };
+            let provisions = field != Field::Paragraph || runs_on();
             let gap = b.gap.map(|g| g.at);
             let continues = if next.is_some() { continues_paragraph } else { continues_wrap };
             if continues(ga, &a.text, gb, &b.text, gap, provisions, &paragraph, &region) {
@@ -1130,10 +1152,16 @@ fn framed_host(page: &PageTrace, line: &Line, prev: Option<&Table>, next: Option
 }
 
 fn sources(analysis: &Analysis, field: Field) -> Option<(Vec<Source>, String)> {
+    sources_with(analysis, field, false)
+}
+
+/// [`sources`], reading the columns set beside a comparison table (`outside`:
+/// the end of the notice before it, the start of the next) as body lines too.
+fn sources_with(analysis: &Analysis, field: Field, outside: bool) -> Option<(Vec<Source>, String)> {
     let of_field = |role: Role| match field {
         Field::After => role == Role::After,
         Field::Before => role == Role::Before,
-        Field::Paragraph => matches!(role, Role::Body | Role::Preamble),
+        Field::Paragraph => matches!(role, Role::Body | Role::Preamble) || outside && role == Role::Outside,
     };
     let mut out = Vec::new();
     let mut stream = String::new();
@@ -1881,6 +1909,134 @@ pub(crate) fn apply(analysis: &Analysis, documents: &mut [Document]) {
             at += 1;
         }
     }
+}
+
+/// The body paragraphs the page sets on the very next line after the line
+/// before them, by their position in the body field: no blank line parts the
+/// two there.
+///
+/// The two lines are consecutive lines of one page, set alike and side by
+/// side (in one region, or in two that follow each other, as the end of a
+/// notice beside a comparison table and the start of the next). Their regions
+/// must show the line pitch: the pitch at which paragraphs wrap there, the
+/// same for every wrapped line set like these two. A first line set at that
+/// pitch follows without a blank; one set further off (half a line of space
+/// before a heading, a blank line), and every paragraph the two lines do not
+/// bound, is left out.
+pub(crate) fn next_line_starts(analysis: &Analysis, documents: &[Document]) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    let text = documents.iter().map(|d| d.field_text(Field::Paragraph)).collect::<String>();
+    let Some((src, _)) = [true, false]
+        .into_iter()
+        .filter_map(|outside| sources_with(analysis, Field::Paragraph, outside))
+        .find(|(_, stream)| text.starts_with(stream))
+    else {
+        return out;
+    };
+    let starts = crate::indents::paragraphs(documents, Field::Paragraph)
+        .into_iter()
+        .map(|(start, _)| start)
+        .collect::<BTreeSet<_>>();
+    // A line of one row of type, with no frame on its printed line: where it
+    // sits across the lines is where its type sits.
+    let set = |s: &Source| {
+        s.span.or_else(|| s.pieces.as_ref().map(Pieces::geometry)).filter(|g| {
+            let cross = 1 - g.axis;
+            s.host == Host::Alone && g.bounds[cross + 2] - g.bounds[cross] <= 1.2 * g.em
+        })
+    };
+    // Each line set like the line before it, after it in reading order and
+    // beside it, with the pitch between the two.
+    let pairs = src
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, w)| {
+            let (ga, gb) = (set(&w[0])?, set(&w[1])?);
+            let axis = ga.axis;
+            // Vertical lines run right to left, horizontal ones top to bottom.
+            let pitch = if axis == 1 { cross_center(&ga) - cross_center(&gb) } else { cross_center(&gb) - cross_center(&ga) };
+            (w[0].page == w[1].page
+                && w[0].pos < w[1].pos
+                && similar(&ga, &gb)
+                && pitch > 0.
+                && ga.bounds[axis] < gb.bounds[axis + 2]
+                && gb.bounds[axis] < ga.bounds[axis + 2])
+                .then_some((i + 1, pitch, ga, gb))
+        })
+        .collect::<Vec<_>>();
+    for &(b, pitch, ga, gb) in &pairs {
+        let (sa, sb) = (&src[b - 1], &src[b]);
+        if !starts.contains(&sb.pos) {
+            continue;
+        }
+        let mut wraps = pairs
+            .iter()
+            .filter(|&&(i, _, g, _)| {
+                let (wa, wb) = (&src[i - 1], &src[i]);
+                wb.page == sb.page
+                    && wa.region == wb.region
+                    && [sa.region, sb.region].contains(&wb.region)
+                    && !starts.contains(&wb.pos)
+                    && similar(&g, &ga)
+            })
+            .map(|w| w.1);
+        let Some(usual) = wraps.next() else { continue };
+        if wraps.all(|q| (q - usual).abs() <= 0.1 * ga.em) && pitch - usual <= 0.25 * ga.em.min(gb.em) {
+            out.insert(sb.pos);
+        }
+    }
+    out
+}
+
+/// The space the page leaves above a lone mark (「（新設）」「（削る）」) that
+/// begins a comparison cell, in points, by (document, block, row, field: 0
+/// after, 1 before).
+///
+/// The page sets the mark beside the provision it answers, on the printed
+/// line of a later paragraph of the facing cell (an article under its
+/// caption), while Word starts both cells of a row at the row's top. The
+/// space is the printed distance from the facing cell's first line to the
+/// mark's line. Only where both lines are measured on one page, the mark is
+/// a paragraph of its own and stands level with a line that begins a
+/// paragraph of the facing cell, in the region of that cell's first line.
+pub(crate) fn mark_drops(analysis: &Analysis, documents: &[Document]) -> BTreeMap<(usize, usize, usize, usize), f32> {
+    let mut out = BTreeMap::new();
+    let bound = |field: Field| {
+        sources(analysis, field)
+            .filter(|(_, stream)| *stream == documents.iter().map(|d| d.field_text(field)).collect::<String>())
+            .map(|(src, _)| src)
+    };
+    let (Some(after), Some(before)) = (bound(Field::After), bound(Field::Before)) else {
+        return out;
+    };
+    let lines = [after, before];
+    let (spans, starts) = spans(documents);
+    let place = |s: &Source| s.geometry.or(s.head);
+    for span in &spans {
+        for fi in 0..2 {
+            let other = 1 - fi;
+            let line = |fi: usize| lines[fi].iter().find(|s| s.pos == span.start[fi] && span.start[fi] < span.end[fi]);
+            let (Some(mark), Some(first)) = (line(fi), line(other)) else { continue };
+            let end = mark.pos + compact(&mark.text).chars().count();
+            if !lone_mark(&mark.text) || !(end == span.end[fi] || starts[fi].contains(&end)) || mark.page != first.page {
+                continue;
+            }
+            let (Some(gm), Some(g0)) = (place(mark), place(first)) else { continue };
+            let level = lines[other].iter().any(|s| {
+                span.start[other] < s.pos
+                    && s.pos < span.end[other]
+                    && starts[other].contains(&s.pos)
+                    && (s.page, s.region) == (first.page, first.region)
+                    && place(s).is_some_and(|g| aligned(&g, &gm))
+            });
+            // Vertical lines run right to left, horizontal ones top to bottom.
+            let drop = if gm.axis == 1 { cross_center(&g0) - cross_center(&gm) } else { cross_center(&gm) - cross_center(&g0) };
+            if level && similar(&g0, &gm) && drop >= 0.75 * gm.em.min(g0.em) {
+                out.insert((span.doc, span.block, span.row, fi), drop);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
