@@ -8,7 +8,7 @@
 //! with text on both sides of it, the original lines on both sides are known
 //! exactly, lie in one region of one page, and nothing as long as half the
 //! field's column is painted between them. Any other boundary keeps its rule.
-use crate::paragraph_gaps::{compact, geometry};
+use crate::paragraph_gaps::{compact, geometry, line_bounds, pieces};
 use kanpo_parser::{
     media::{Block, Document, Field, Inline},
     trace::{Role, WordStatus},
@@ -58,6 +58,12 @@ pub(crate) struct Source {
     pub(crate) bounds: Option<[f32; 4]>,
     /// The axis the text of a line runs along; none for a table.
     pub(crate) axis: Option<usize>,
+    /// Where a line without exact `bounds` lies, when all its Words sit on
+    /// one line of one size though they overlap (a half-width closing
+    /// bracket) or stand apart (a heading spaced letter by letter), with
+    /// their axis; or the box of its one Word, whose axis a square letter
+    /// does not tell.
+    pub(crate) loose: Option<([f32; 4], Option<usize>)>,
 }
 
 /// The lines of `field` in stream order, or `None` when they do not spell
@@ -82,7 +88,19 @@ pub(crate) fn sources(analysis: &Analysis, documents: &[Document], field: Field)
                     Some(t) => (Some([t.x0, t.y0, t.x1, t.y1]), None),
                     None => geometry(page, line, &counts).map_or((None, None), |g| (Some(g.bounds), Some(g.axis))),
                 };
-                out.push(Source { page: pi, region: ri, span: start..start + text.chars().count(), bounds, axis });
+                let loose = bounds.is_none().then(|| pieces(page, line, &counts)).flatten().and_then(|p| {
+                    let (first, last) = (p.runs.first()?, p.runs.last()?);
+                    let (l, s) = (p.axis, 1 - p.axis);
+                    let mut b = [0.; 4];
+                    (b[l], b[l + 2]) = (first[0], last[1]);
+                    (b[s], b[s + 2]) = (p.cross - p.size / 2., p.cross + p.size / 2.);
+                    Some((b, Some(p.axis)))
+                });
+                let loose = loose.or_else(|| {
+                    let one = bounds.is_none() && line.table.is_none() && line.words.len() == 1;
+                    one.then(|| line_bounds(page, line, &counts)).flatten().map(|b| (b, None))
+                });
+                out.push(Source { page: pi, region: ri, span: start..start + text.chars().count(), bounds, axis, loose });
             }
         }
     }
@@ -129,7 +147,15 @@ pub(crate) fn unruled(analysis: &Analysis, documents: &[Document], paint: &[Opti
     ) else {
         return out;
     };
-    let fields = [after, before];
+    let mut fields = [after, before];
+    // A row rule is found across the lines, so where a line lies across its
+    // axis is enough, though its Words do not make one exact flow.
+    for line in fields.iter_mut().flatten().filter(|s| s.bounds.is_none()) {
+        if let Some((bounds, axis)) = line.loose {
+            (line.bounds, line.axis) = (Some(bounds), axis);
+        }
+    }
+    let fields = fields;
     let line_at = |fi: usize, pos: usize| fields[fi].iter().find(|s| s.span.contains(&pos));
     for ((d, b), (starts, end)) in row_starts(documents) {
         let first = starts.first().copied().unwrap_or(end);
@@ -171,6 +197,8 @@ pub(crate) struct Frame<'a> {
     l: usize,
     /// The field columns along `l`, in field order (改正後, 改正前).
     pub(crate) columns: Vec<(f64, f64)>,
+    /// The column of the line's own field, when it has Words on the page.
+    own: Option<(f64, f64)>,
 }
 
 impl<'a> Frame<'a> {
@@ -181,6 +209,7 @@ impl<'a> Frame<'a> {
         };
         let region = &page.regions[line.region];
         let mut columns = vec![];
+        let mut own = None;
         for role in [Role::After, Role::Before] {
             let words = page
                 .regions
@@ -192,16 +221,24 @@ impl<'a> Frame<'a> {
                 .map(|w| [w.x0, w.y0, w.x1, w.y1].map(f64::from));
             if let Some(span) = words.map(|b| (b[l], b[l + 2])).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
                 columns.push(span);
+                if role == region.role {
+                    own = Some(span);
+                }
             }
         }
-        (!columns.is_empty()).then_some(Self { paint, s: 1 - l, l, columns })
+        (!columns.is_empty()).then_some(Self { paint, s: 1 - l, l, columns, own })
     }
 
     /// Marks in the open strip `(lo, hi)` along `s` that run along at least
-    /// half a field column inside the table: what may be a rule between rows.
+    /// half a field column inside the table and reach the line's own field:
+    /// what may be a rule between rows. A rule between rows runs across both
+    /// fields; a mark inside the other field alone (the rules of a table
+    /// nested there) parts nothing in this one.
     fn rules(&self, lo: f64, hi: f64) -> impl Iterator<Item = &[f64; 4]> + '_ {
         let (s, l) = (self.s, self.l);
-        let along = self.columns.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, c| (a.0.min(c.0), a.1.max(c.1)));
+        let along = self.own.unwrap_or_else(|| {
+            self.columns.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, c| (a.0.min(c.0), a.1.max(c.1)))
+        });
         let half = self.columns.iter().map(|c| c.1 - c.0).fold(f64::INFINITY, f64::min) / 2.;
         self.paint
             .iter()
@@ -271,10 +308,10 @@ mod tests {
     /// Vertical text (runs along y), rows right to left: the 改正後 column
     /// spans y 100..300, the 改正前 column 320..520.
     fn frame(paint: &[[f64; 4]]) -> Frame<'_> {
-        Frame { paint, s: 0, l: 1, columns: vec![(100., 300.), (320., 520.)] }
+        Frame { paint, s: 0, l: 1, columns: vec![(100., 300.), (320., 520.)], own: None }
     }
     fn line(page: usize, x: f32) -> Source {
-        Source { page, region: 0, span: 0..1, bounds: Some([x, 100., x + 10., 280.]), axis: Some(1) }
+        Source { page, region: 0, span: 0..1, bounds: Some([x, 100., x + 10., 280.]), axis: Some(1), loose: None }
     }
 
     #[test]
@@ -290,6 +327,19 @@ mod tests {
         // Lines without exact bounds decide nothing.
         let unknown = Source { bounds: None, ..line(0, 380.) };
         assert!(!bare(&frame(&[]), &frame(&[]), &a, &unknown));
+    }
+
+    #[test]
+    fn a_mark_inside_the_other_field_alone_parts_nothing() {
+        // A rule of a table nested in the 改正後 column (y 100..300) lies
+        // between two 改正前 lines; a rule across both columns does not.
+        let (a, z) = (line(0, 400.), line(0, 380.));
+        let own = |paint| Frame { own: Some((320., 520.)), ..frame(paint) };
+        let nested = [[395., 105., 395.5, 295.]];
+        assert!(!bare(&frame(&nested), &frame(&nested), &a, &z));
+        assert!(bare(&own(&nested), &own(&nested), &a, &z));
+        let rule = [[395., 90., 395.5, 530.]];
+        assert!(!bare(&own(&rule), &own(&rule), &a, &z));
     }
 
     #[test]

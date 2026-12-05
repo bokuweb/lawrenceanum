@@ -1105,6 +1105,71 @@ mod tests {
         assert_eq!(parted, 12);
     }
 
+    /// A line whose Words do not make one exact flow still has a place
+    /// across the table: No.3 p.2 spaces 「附　則」 letter by letter, No.2
+    /// p.3 ends 「…以下この節及び次節において同じ。）が行う。」 with a half-width
+    /// bracket overlapping the Word before it. The page draws no rule after
+    /// either line, so Word draws none; the rule under the labels stays.
+    #[test]
+    fn comparison_rows_after_a_spaced_or_overlapping_line_get_no_rule_where_the_page_draws_none() {
+        let rows = |pdf: &[u8]| {
+            let doc = xml(&crate::convert(pdf, &[]).unwrap());
+            let table = doc
+                .split("<w:tbl>")
+                .skip(1)
+                .find(|t| t.replace('\u{3000}', "").contains(">改正後<"))
+                .expect("a comparison table")
+                .to_owned();
+            table.split("<w:tr>").skip(1).map(str::to_owned).collect::<Vec<_>>()
+        };
+        let nil = |row: &str, side: &str| {
+            let cells = row.split("<w:tc>").skip(1).collect::<Vec<_>>();
+            cells.len() == 2
+                && cells.iter().all(|c| c.split("</w:tcPr>").next().unwrap().contains(&format!("<w:{side} w:val=\"nil\"")))
+        };
+        let text = |row: &str| {
+            row.split("<w:t xml:space=\"preserve\">")
+                .skip(1)
+                .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                .collect::<String>()
+        };
+        let rows3 = rows(include_bytes!("../../kanpo-parser/tests/data/workbook/case-03.pdf"));
+        assert_eq!(text(&rows3[1]), "附\u{3000}則附\u{3000}則");
+        assert!(!nil(&rows3[0], "bottom") && !nil(&rows3[1], "top"), "the rule under the labels stays");
+        assert!(nil(&rows3[1], "bottom") && nil(&rows3[2], "top"), "no rule after 附　則");
+        let rows2 = rows(include_bytes!("../../kanpo-parser/tests/data/workbook/case-02.pdf"));
+        let i = rows2.iter().position(|r| text(r).contains("以下この節及び次節において同じ。）が行う。")).unwrap();
+        assert!(text(&rows2[i + 1]).starts_with("２\u{3000}［略］"));
+        assert!(nil(&rows2[i], "bottom") && nil(&rows2[i + 1], "top"), "no rule after 第二十条 第一項");
+    }
+
+    /// No.15 p.31→32: 第二条 of the new 省令 holds a table nested in the
+    /// 改正後 column, and the 改正前 column sets only 「（新設）」 before the
+    /// page ends. The nested table's rules lie inside the 改正後 column; the
+    /// page draws no rule across both columns before 第三条, so Word draws
+    /// none.
+    #[test]
+    fn a_table_nested_in_one_field_draws_no_rule_between_comparison_rows() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-15.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        // Pieces of the document between row starts: a row holding a nested
+        // table is cut by the nested rows.
+        let rows = doc.split("<w:tr>").collect::<Vec<_>>();
+        let i = rows.iter().position(|r| r.contains(">（中期計画の認可の申請）</w:t>")).expect("the row of 第三条");
+        for cell in rows[i].split("</w:tr>").next().unwrap().split("<w:tc>").skip(1) {
+            assert!(cell.split("</w:tcPr>").next().unwrap().contains(r#"<w:top w:val="nil""#), "no rule above 第三条: {cell}");
+        }
+        // 第二条's row is cut by its nested table's rows: its 改正後 cell
+        // opens before them, its 改正前 cell 「（新設）」 follows them.
+        let tc_pr = |cell: &str| cell.split("</w:tcPr>").next().unwrap().to_owned();
+        let open = rows[..i].iter().rev().find(|r| r.contains("（個人の権利利益を害するおそれが大きい事態）")).unwrap();
+        let after = tc_pr(open.split("<w:tc>").nth(1).unwrap());
+        let before = tc_pr(rows[i - 1].rsplit("</w:tbl>").next().unwrap().split("<w:tc>").nth(1).unwrap());
+        for cell in [after, before] {
+            assert!(cell.contains(r#"<w:bottom w:val="nil""#), "no rule under 第二条: {cell}");
+        }
+    }
+
     #[test]
     fn a_dashed_frame_drawn_in_pieces_across_pages_keeps_its_outer_side() {
         // No.4 第３: the frame around 固定電話番号 and its 構成 runs down five
