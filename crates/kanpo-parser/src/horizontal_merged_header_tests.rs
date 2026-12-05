@@ -112,7 +112,7 @@ fn original_partial_rules_preserve_mixed_header_spans_and_wrapped_text() {
                 .find(|c| c.row == 0 && c.col == 2)
                 .unwrap();
             assert_eq!(cell.rowspan, 2);
-            assert_eq!(cell.text, "A1continuationend");
+            assert_eq!(cell.text, "A1 continuation end");
             let conditions = table
                 .cells
                 .iter()
