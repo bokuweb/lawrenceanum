@@ -8,6 +8,19 @@ use kanpo_parser::{
 pub(crate) struct Spacing {
     gaps: Vec<Gap>,
     spans: Vec<Span>,
+    /// The fields where a two-letter prose line is set letter-spaced
+    /// (「附　則」) and where it is set together (a contents entry 「附則」).
+    spaced: std::collections::BTreeSet<(usize, String)>,
+    tight: std::collections::BTreeSet<(usize, String)>,
+}
+
+/// The field a region's prose belongs to: 0 body, 1 改正後, 2 改正前.
+fn slot(role: kanpo_parser::trace::Role) -> usize {
+    match role {
+        kanpo_parser::trace::Role::After => 1,
+        kanpo_parser::trace::Role::Before => 2,
+        _ => 0,
+    }
 }
 struct Gap {
     prefix: String,
@@ -322,6 +335,15 @@ mod tests {
         let mut tight = Spacing::default();
         tight.observe(&column(&[("附", 0., 8.), ("則", 8., 16.)]), &[0, 1], true);
         assert!(tight.gaps("附則", true).is_empty());
+        // The same two letters set together in a comparison field (a
+        // contents entry 「附則」) keep no blank there; the body heading
+        // keeps its own. A field that sets them both ways is left as it was.
+        s.observe_in(&column(&[("附則", 0., 16.)]), &[0], Some(1));
+        use kanpo_parser::media::Field;
+        assert!(s.gaps_in("附則", true, Field::After).is_empty());
+        assert_eq!(s.gaps_in("附則", true, Field::Paragraph), vec![(1, 1)]);
+        s.observe_in(&column(&[("附", 0., 8.), ("則", 16., 24.)]), &[0, 1], Some(1));
+        assert_eq!(s.gaps_in("附則", true, Field::After), vec![(1, 1)]);
     }
     fn words(scale: f32, dx: f32, dy: f32, gap: f32, horizontal: bool) -> Vec<Word> {
         [
@@ -606,8 +628,142 @@ pub(crate) fn line_gaps(analysis: &Analysis) -> ([String; 3], Vec<LineGap>) {
                 None => runs(&line.words),
             }
         }
+        for region in &page.regions {
+            out.extend(line_end_blanks(&page.words, &region.lines, |id| offsets.get(&(pi, id)).copied()));
+        }
     }
     (streams, out)
+}
+
+/// A line's extent along its writing axis: `(axis, start, end, em)`, with
+/// `axis` 1 for a vertical line. Only a line of two glyphs or more shows its
+/// axis.
+fn line_extent(words: &[Word], ids: &[usize]) -> Option<(usize, f32, f32, f32)> {
+    let frames = ids
+        .iter()
+        .map(|&id| words.get(id).filter(|w| w.id == id && w.status == WordStatus::Used).map(glyph_frame))
+        .collect::<Option<Vec<_>>>()?;
+    let [x0, y0, x1, y1] = frames
+        .iter()
+        .copied()
+        .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
+    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let axis = if y1 - y0 > 1.5 * (x1 - x0) {
+        1
+    } else if x1 - x0 > 1.5 * (y1 - y0) {
+        0
+    } else {
+        return None;
+    };
+    let cross = 1 - axis;
+    let em = frames.iter().map(|f| f[cross + 2] - f[cross]).fold(f32::INFINITY, f32::min);
+    // One printed line: every Word centred on the same line across the axis
+    // (a line the parser joined from Words of several printed lines is not).
+    let center = |f: &[f32; 4]| (f[cross] + f[cross + 2]) / 2.;
+    if frames.iter().any(|f| (center(f) - center(&frames[0])).abs() > 0.3 * em) {
+        return None;
+    }
+    let b = [x0, y0, x1, y1];
+    (em > 0.).then_some((axis, b[axis], b[axis + 2], em))
+}
+
+/// A blank set at the end of an original line, before the sentence goes on
+/// at the head of the next line (「三　…一般課程　」 then 「次に掲げる事項」):
+/// the line is the first line of a labelled item (its first Word is set
+/// apart by a measured blank), it stops exactly one em short of the column
+/// end, which two other nearby lines of its region reach, and the next line
+/// follows it in the field stream at the hanging indent, one em in from the
+/// label, and does not end level with it. One empty em is what a blank
+/// leaves; a line wrapped inside a sentence runs to the column end
+/// (punctuation hangs past it). Lines of a block set to a narrower measure
+/// (an address over a company name, signers set toward the foot) or the next
+/// entry of a list set level with the label are not continuations.
+/// Only vertical lines: the vertical body sets every glyph on the em grid,
+/// while horizontal pages (forms and statements set as submitted) wrap
+/// inside words one em short of the measure (「…区分に応」「じ当該…」).
+/// Where Word starts a new paragraph at the next line no blank is written
+/// (`place_gaps` needs a character before it on its line). Latin text,
+/// digits and a line head that may not begin a line (「」」「、」) are left
+/// alone: their wraps leave room for other reasons.
+fn line_end_blanks(
+    words: &[Word],
+    lines: &[kanpo_parser::trace::Line],
+    offset: impl Fn(usize) -> Option<(kanpo_parser::media::Field, usize)>,
+) -> Vec<LineGap> {
+    const NO_HEAD: &str = "、。，．,.」』）)〕］】〉》・：；ー々ゝゞぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ";
+    let used = |id: usize| words.get(id).filter(|w| w.id == id && w.status == WordStatus::Used && !compact(&w.text).is_empty());
+    let extents = lines
+        .iter()
+        .map(|l| l.table.is_none().then(|| line_extent(words, &l.words)).flatten())
+        .collect::<Vec<_>>();
+    let mut out = Vec::new();
+    for k in 0..lines.len().saturating_sub(1) {
+        let (Some((axis, start, end, em)), Some((next_axis, next_start, next_end, next_em))) = (extents[k], extents[k + 1]) else {
+            continue;
+        };
+        // The next line ending level with this one shares its measure (a
+        // signer's block set toward the foot), so the room is no blank.
+        if axis != 1
+            || next_axis != 1
+            || em.max(next_em) > 1.2 * em.min(next_em)
+            || ((next_start - start) / em - 1.).abs() > 0.25
+            || (next_end - end).abs() <= 0.25 * em
+        {
+            continue;
+        }
+        let mut heads = lines[k].words.iter().filter_map(|&id| used(id));
+        let labelled = heads.next().zip(heads.next()).is_some_and(|(label, text)| {
+            measured(label, text)
+                .or_else(|| (square(label) && square(text)).then(|| line_gap(label, text)).flatten())
+                .is_some_and(|n| n > 0)
+        });
+        if !labelled {
+            continue;
+        }
+        let near = (k.saturating_sub(6)..(k + 7).min(lines.len()))
+            .filter(|&j| j != k)
+            .filter_map(|j| extents[j])
+            .filter(|&(a, _, _, e)| a == axis && e.max(em) <= 1.2 * e.min(em))
+            .map(|(_, _, e, _)| e)
+            .collect::<Vec<_>>();
+        let Some(column) = near.iter().copied().reduce(f32::max) else {
+            continue;
+        };
+        if near.iter().filter(|&&e| column - e <= 0.25 * em).count() < 2 {
+            continue;
+        }
+        let room = (column - end) / em;
+        if (room - 1.).abs() > 0.25 {
+            continue;
+        }
+        let (Some(a), Some(b)) = (
+            lines[k].words.iter().rev().find_map(|&id| used(id)),
+            lines[k + 1].words.iter().find_map(|&id| used(id)),
+        ) else {
+            continue;
+        };
+        let (Some((field, start)), Some((next_field, next))) = (offset(a.id), offset(b.id)) else {
+            continue;
+        };
+        let own = compact(&a.text);
+        let (Some(before), Some(after)) = (own.chars().last(), compact(&b.text).chars().next()) else {
+            continue;
+        };
+        let latin = |c: char| c.is_ascii_alphanumeric() || ('０'..='９').contains(&c) || ('Ａ'..='ｚ').contains(&c);
+        if field != next_field
+            || start + own.chars().count() != next
+            || latin(before)
+            || latin(after)
+            || NO_HEAD.contains(after)
+            || "「『（(〔［【〈《".contains(before)
+        {
+            continue;
+        }
+        out.push(LineGap { field, position: next, spaces: 1, before, after });
+    }
+    out
 }
 
 /// How many full-width characters wide the blank between `a` and `b` is,
@@ -721,11 +877,12 @@ impl Spacing {
         let mut s = Self::default();
         for p in &analysis.pages {
             for r in &p.regions {
+                let field = slot(r.role);
                 for l in &r.lines {
-                    s.observe(&p.words, &l.words, l.table.is_none());
+                    s.observe_in(&p.words, &l.words, l.table.is_none().then_some(field));
                     if let Some(t) = &l.table {
                         for c in &t.cells {
-                            s.observe(&p.words, &c.words, false);
+                            s.observe_in(&p.words, &c.words, None);
                         }
                     }
                 }
@@ -733,9 +890,21 @@ impl Spacing {
         }
         s
     }
+    #[cfg(test)]
     fn observe(&mut self, words: &[Word], ids: &[usize], prose: bool) {
-        if prose {
+        self.observe_in(words, ids, prose.then_some(0));
+    }
+    #[cfg(test)]
+    fn gaps(&self, text: &str, prose: bool) -> Vec<(usize, usize)> {
+        self.gaps_in(text, prose, kanpo_parser::media::Field::Paragraph)
+    }
+    /// `field`: the field of a prose line (0 body, 1 改正後, 2 改正前), `None`
+    /// for a table cell.
+    fn observe_in(&mut self, words: &[Word], ids: &[usize], field: Option<usize>) {
+        let prose = field.is_some();
+        if let Some(field) = field {
             if let Some((text, gaps)) = spaced_heading(words, ids) {
+                self.spaced.insert((field, text.clone()));
                 for (offset, n) in gaps {
                     self.gaps.push(Gap {
                         prefix: text.clone(),
@@ -747,6 +916,20 @@ impl Spacing {
                     });
                 }
                 return;
+            }
+            let text = ids
+                .iter()
+                .filter_map(|&id| words.get(id).filter(|w| w.status == WordStatus::Used))
+                .map(|w| compact(&w.text))
+                .collect::<String>();
+            // Two letters set together: one Word, or two touching ones.
+            let together = match ids {
+                [_] => true,
+                [a, b] => words.get(*a).zip(words.get(*b)).is_some_and(|(a, b)| line_gap(a, b) == Some(0)),
+                _ => false,
+            };
+            if together && text.chars().count() == 2 {
+                self.tight.insert((field, text));
             }
         }
         for (i, &id) in ids.iter().enumerate() {
@@ -822,15 +1005,29 @@ impl Spacing {
             }
         }
     }
-    pub fn gaps(&self, text: &str, prose: bool) -> Vec<(usize, usize)> {
+    /// The gaps of a paragraph of `field`; `prose` is false in a table cell.
+    pub fn gaps_in(&self, text: &str, prose: bool, field: kanpo_parser::media::Field) -> Vec<(usize, usize)> {
+        use kanpo_parser::trace::Role;
         let text = compact(text);
+        let field = slot(match field {
+            kanpo_parser::media::Field::After => Role::After,
+            kanpo_parser::media::Field::Before => Role::Before,
+            kanpo_parser::media::Field::Paragraph => Role::Body,
+        });
+        // A letter-spaced heading lends its blank to a paragraph spelled the
+        // same, unless that paragraph's field sets those letters together
+        // and never spaced (the contents in a comparison cell ending in
+        // 「附則」 while only the body's own heading is 「附　則」).
+        let together = |g: &Gap| {
+            self.tight.contains(&(field, g.prefix.clone())) && !self.spaced.contains(&(field, g.prefix.clone()))
+        };
         let mut at = std::collections::BTreeMap::<usize, Vec<&Gap>>::new();
         for gap in self
             .gaps
             .iter()
             .filter(|g| {
                 (prose || !g.prose_only)
-                    && if g.whole { text == g.prefix } else { text.starts_with(&g.prefix) }
+                    && if g.whole { text == g.prefix && !together(g) } else { text.starts_with(&g.prefix) }
             })
         {
             at.entry(gap.offset).or_default().push(gap);
