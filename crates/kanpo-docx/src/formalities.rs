@@ -391,10 +391,20 @@ impl Plan {
         // A closing quotation without its opening one loses the count. The
         // signatures that end the article are still certified then, unless a
         // quotation is open at them.
+        //
+        // The page outranks the count: when the signatures that end the
+        // article stand in adjacent original columns of one page, each pair
+        // with exactly one aligned pitch, they are the closing signers even
+        // where the count says a quotation is still open.
         let closing = lines
             .iter()
             .rposition(|l| office_end(&l.text).is_none())
             .map_or(0, |i| i + 1);
+        let closing_sources = lines[closing..].iter().map(|l| sources(analysis, &l.text)).collect::<Vec<_>>();
+        let placed = closing_sources.len() >= 2
+            && closing_sources.windows(2).all(|w| {
+                w[0].iter().flat_map(|a| w[1].iter().filter_map(move |b| signature_pitch(a, b))).count() == 1
+            });
         let mut quotes = 0i32;
         let mut lost = false;
         let mut previous_signatures: Vec<Source> = vec![];
@@ -404,7 +414,7 @@ impl Plan {
             } else { vec![] };
             let pitches = previous_signatures.iter().flat_map(|a| signatures.iter().filter_map(move |b| signature_pitch(a,b))).collect::<Vec<_>>();
             let follows = pitches.len() == 1;
-            if ((quotes == 0 && !lost) || (i >= closing && quotes <= 0))
+            if ((quotes == 0 && !lost) || (i >= closing && (quotes <= 0 || placed)))
                 && i > 0
                 && (lines[i - 1].text.ends_with('。') || follows)
                 && !signatures.is_empty() && signatures.iter().all(|s| s.role_boundary)
@@ -647,8 +657,25 @@ mod tests {
             if let Inline::Text{text,..}=&mut runs[i+1] {text.insert(0,'「');}
         }
         let source=article.text.replace("（国家公務員倫理規程の一部改正）","「（国家公務員倫理規程の一部改正）");
+        // D6: the two closing signers stand in adjacent columns at the foot
+        // of the page, aligned at their ends; that position outranks the
+        // quotation the count leaves open, so they are still separated.
         let before=serde_json::to_value(&quoted).unwrap();
-        closing_suffix(&source,&a,&mut quoted);
+        let mut placed=quoted.clone();
+        closing_suffix(&source,&a,&mut placed);
+        assert_ne!(serde_json::to_value(&placed).unwrap(),before,"signers placed as closing columns");
+        // Without that position (the second signer is not the next column),
+        // an open quotation still keeps officer references unprojected.
+        let mut moved=a.clone();
+        for p in &mut moved.pages {
+            for w in &mut p.words {
+                if w.text == "総務大臣" {
+                    w.source_box[0] += 1000.;
+                    w.source_box[2] += 1000.;
+                }
+            }
+        }
+        closing_suffix(&source,&moved,&mut quoted);
         assert_eq!(serde_json::to_value(&quoted).unwrap(),before,"quoted officer references are not closing signers");
     }
     #[test]
