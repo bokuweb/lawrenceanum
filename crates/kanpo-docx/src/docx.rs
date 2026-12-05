@@ -768,6 +768,7 @@ fn block_frame(items: Vec<Item<'_>>, width: usize, size: u8, header: bool, prose
 pub(crate) fn plain_table(t: &MediaTable) -> NestedTable {
     NestedTable {
         merges: t.merges.clone(),
+        seams: t.seams.clone(),
         rows: t
             .rows
             .iter()
@@ -810,6 +811,7 @@ fn physical_image_table(t: &MediaTable) -> (MediaTable, Vec<((usize, usize), (us
     let mut out = MediaTable {
         rows: vec![vec![vec![]; rows]; cols],
         merges: Vec::new(),
+        seams: Vec::new(),
     };
     let mut map = Vec::new();
     for (r, row) in t.rows.iter().enumerate() {
@@ -868,24 +870,30 @@ fn table_in_canvas(t:&MediaTable,width:usize,layout:&Layout<'_>,pictures:&Pictur
         .map_or_else(|| layout.columns(&plain, width), |p| p.widths.clone());
     let heading_rows = header_rows(&plain);
     // 各マスが、どの結合の左上・横の続き・縦の続きか。
-    let owner = |r: usize, c: usize| -> Option<&CellMerge> {
-        t.merges
+    let owner = |merges: &[CellMerge], r: usize, c: usize| -> Option<CellMerge> {
+        merges
             .iter()
             .find(|m| r >= m.row && r < m.row + m.rowspan && c >= m.col && c < m.col + m.colspan)
+            .copied()
     };
-    let mut rows = Vec::with_capacity(t.rows.len());
+    let cell_width = |c: usize, span: usize| -> usize { grid[c..(c + span).min(cols)].iter().sum() };
+    // Each cell's content, built in source order: the styles follow the
+    // field's scalars in that order.
+    let mut contents = std::collections::BTreeMap::new();
     for (r, row) in t.rows.iter().enumerate() {
-        let mut cells = Vec::new();
         let mut c = 0;
         while c < cols {
-            let runs: &[Inline] = row.get(c).map(Vec::as_slice).unwrap_or(&[]);
-            match owner(r, c) {
-                Some(m) if m.col == c => {
-                    let cell_width: usize = grid[c..(c + m.colspan).min(cols)].iter().sum();
-                    let mut cell = if m.row == r {
+            let span = match owner(&t.merges, r, c) {
+                Some(m) if m.col == c && m.row != r => m.colspan.max(1),
+                Some(m) if m.col != c => 1,
+                m => {
+                    let span = m.map_or(1, |m| m.colspan.max(1));
+                    let runs: &[Inline] = row.get(c).map(Vec::as_slice).unwrap_or(&[]);
+                    contents.insert(
+                        (r, c),
                         cell_runs_in_canvas(
                             runs,
-                            cell_width.saturating_sub(110),
+                            cell_width(c, span).saturating_sub(110),
                             r < heading_rows,
                             false,
                             layout,
@@ -893,16 +901,61 @@ fn table_in_canvas(t:&MediaTable,width:usize,layout:&Layout<'_>,pictures:&Pictur
                             styles,
                             field,
                             font_scale,
-                        )
+                        ),
+                    );
+                    span
+                }
+            };
+            c += span;
+        }
+    }
+    // Rows continued over a page break with every column open take the
+    // rest of their cells' text from the seam rows after them.
+    let fold = crate::table_seams::Fold::new(t, heading_rows, &borders);
+    let runs_at = |r: usize, c: usize| -> &[Inline] { t.rows[r].get(c).map(Vec::as_slice).unwrap_or(&[]) };
+    let blank = |runs: &[Inline]| runs.iter().all(|i| matches!(i, Inline::Text { text, .. } if text.trim().is_empty()));
+    let mut rows = Vec::with_capacity(fold.rows.len());
+    for (fr, sources) in fold.rows.iter().enumerate() {
+        let r = sources[0];
+        let last = *sources.last().unwrap_or(&r);
+        let mut content = |c: usize| -> TableCell {
+            let mut cell = contents.remove(&(r, c)).unwrap_or_default();
+            let mut at = r;
+            for &s in &sources[1..] {
+                let Some(next) = contents.remove(&(s, c)) else { continue };
+                if blank(runs_at(s, c)) {
+                    continue;
+                }
+                if blank(runs_at(at, c)) {
+                    cell = next;
+                } else {
+                    crate::table_seams::append(&mut cell, runs_at(at, c), next, runs_at(s, c));
+                }
+                at = s;
+            }
+            cell
+        };
+        let mut cells = Vec::new();
+        let mut c = 0;
+        while c < cols {
+            let runs: &[Inline] = runs_at(r, c);
+            // Borders and alignments name cells by their source rows.
+            let first = owner(&t.merges, r, c).unwrap_or(CellMerge { row: r, col: c, rowspan: 1, colspan: 1 });
+            let end = owner(&t.merges, last, c).unwrap_or(CellMerge { row: last, col: c, rowspan: 1, colspan: 1 });
+            let (top, bottom) = (r == first.row, last + 1 == end.row + end.rowspan);
+            match owner(&fold.merges, fr, c) {
+                Some(m) if m.col == c => {
+                    let mut cell = if m.row == fr {
+                        content(c)
                     } else {
                         TableCell::new().add_paragraph(Paragraph::new().keep_next(r < heading_rows))
                     };
-                    cell = cell.width(cell_width, WidthType::Dxa);
+                    cell = cell.width(cell_width(c, m.colspan), WidthType::Dxa);
                     if m.colspan > 1 {
                         cell = cell.grid_span(m.colspan);
                     }
                     if m.rowspan > 1 {
-                        cell = cell.vertical_merge(if m.row == r {
+                        cell = cell.vertical_merge(if m.row == fr {
                             VMergeType::Restart
                         } else {
                             VMergeType::Continue
@@ -911,9 +964,8 @@ fn table_in_canvas(t:&MediaTable,width:usize,layout:&Layout<'_>,pictures:&Pictur
                     if plan.is_some() {
                         cell = physical_cell(cell, runs);
                     }
-                    cell =
-                        borders.apply(cell, m.row, m.col, r == m.row, r + 1 == m.row + m.rowspan);
-                    if r == m.row {cell = align_source_cell(cell,alignments.get(&(m.row,m.col)).copied());}
+                    cell = borders.apply(cell, first.row, first.col, top, bottom);
+                    if m.row == fr {cell = align_source_cell(cell,alignments.get(&(first.row,first.col)).copied());}
                     if r == 0 && t.rows.len() > 1 && plan.is_none() {
                         cell = keep_opening_cell_with_next(cell);
                     }
@@ -923,23 +975,12 @@ fn table_in_canvas(t:&MediaTable,width:usize,layout:&Layout<'_>,pictures:&Pictur
                 // 横の結合の続きのマス（左上のマスの gridSpan が覆う）。
                 Some(_) => c += 1,
                 None => {
-                    let mut cell = cell_runs_in_canvas(
-                        runs,
-                        grid[c].saturating_sub(110),
-                        r < heading_rows,
-                        false,
-                        layout,
-                        pictures,
-                        styles,
-                        field,
-                        font_scale,
-                    )
-                    .width(grid[c], WidthType::Dxa);
+                    let mut cell = content(c).width(grid[c], WidthType::Dxa);
                     if plan.is_some() {
                         cell = physical_cell(cell, runs);
                     }
-                    cell = borders.apply(cell, r, c, true, true);
-                    cell = align_source_cell(cell,alignments.get(&(r,c)).copied());
+                    cell = borders.apply(cell, first.row, first.col, top, bottom);
+                    cell = align_source_cell(cell,alignments.get(&(first.row,first.col)).copied());
                     if r == 0 && t.rows.len() > 1 && plan.is_none() {
                         cell = keep_opening_cell_with_next(cell);
                     }
@@ -1852,6 +1893,31 @@ mod tests {
         assert!(paragraphs.iter().any(|p| p == "附　則"), "{paragraphs:?}");
     }
 
+    #[test]
+    fn a_table_row_continued_over_a_page_break_joins_the_row_before() {
+        // No.11 PDF pp.5→6 and pp.6→7: the last row of each table runs to the
+        // page end, and the next page's first row continues it with no rule
+        // across either column. 「…一、九一五・七MHz以下、二、〇一」 goes on
+        // with 「〇MHz以上二、〇二五MHz以下、…」 in the same cell, and the
+        // value beside it stays that row's.
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let paragraphs = doc.split("</w:p>").map(|p| {
+            p.split("<w:t xml:space=\"preserve\">").skip(1)
+                .filter_map(|s| s.split_once("</w:t>").map(|(s,_)|s)).collect::<String>()
+        }).collect::<Vec<_>>();
+        let joined = paragraphs
+            .windows(2)
+            .filter(|w| {
+                w[0].starts_with("一、〇〇〇MHz以上一二・七五GHz未満")
+                    && w[0].contains("一、九一五・七MHz以下、二、〇一〇MHz以上二、〇二五MHz以下、二、一一〇MHz以上二、一七〇MHz以下")
+                    && w[1] == "任意の一、〇〇〇kHzの帯域幅における平均電力が（−）三〇デシベル以下の値"
+            })
+            .count();
+        assert_eq!(joined, 2, "{paragraphs:#?}");
+        assert!(!paragraphs.iter().any(|p| p.starts_with("〇MHz以上二、〇二五MHz以下")), "{paragraphs:#?}");
+    }
+
     fn xml(bytes: &[u8]) -> String {
         let mut zip = zip_reader(bytes);
         zip.remove("word/document.xml").expect("document.xml")
@@ -1999,6 +2065,7 @@ mod tests {
                     colspan: 1,
                 },
             ],
+            seams: vec![],
         };
         let analysis = kanpo_parser::Analysis {
             pages: vec![],
@@ -2101,6 +2168,7 @@ mod tests {
                 vec![r("last body"), r("last value")],
             ],
             merges: vec![],
+            seams: vec![],
         };
         let analysis = kanpo_parser::Analysis {
             pages: vec![], text: String::new(), format: "prose".into(), articles: vec![],

@@ -36,6 +36,7 @@ fn refine(t: &Table, old: &[f32], fine: &[f32]) -> Option<Table> {
     let mut out = Table {
         rows: vec![vec![vec![]; fine.len() - 1]; t.rows.len()],
         merges: Vec::new(),
+        seams: t.seams.clone(),
     };
     for (r, row) in t.rows.iter().enumerate() {
         for (c, cell) in row.iter().enumerate() {
@@ -88,6 +89,7 @@ fn joined(a: &Table, b: &Table, layout: &Layout<'_>) -> Option<Table> {
         row: m.row + offset,
         ..*m
     }));
+    out.seams.extend(b.seams.iter().map(|r| r + offset));
     layout.register_columns(&plain_table(&out), fine);
     Some(out)
 }

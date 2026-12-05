@@ -78,6 +78,7 @@ fn a_declared_next_item_keeps_its_original_cell_table_and_run_style() {
     b.after_table = Some(NestedTable {
         rows: vec![vec![vec![Run::plain("元の表セル")]]],
         merges: vec![],
+        seams: vec![],
     });
     assert_eq!(joined(a.clone(), b.clone()), vec![a, b]);
 }

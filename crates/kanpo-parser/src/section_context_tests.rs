@@ -651,6 +651,7 @@ fn wordless_table(f: &mut Fixture, b: [f32; 4]) {
             table: Some(NestedTable {
                 rows: vec![vec![vec![]]],
                 merges: vec![],
+                seams: vec![],
             }),
         }],
     });

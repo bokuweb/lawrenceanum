@@ -728,6 +728,7 @@ mod tests {
         let original = Table {
             rows: vec![vec![cell(), cell()]],
             merges: Vec::new(),
+            seams: vec![],
         };
         styles.remap_table(
             Field::Paragraph,

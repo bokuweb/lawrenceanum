@@ -1324,6 +1324,7 @@ fn attach_bessho_tables(doc: &mut Document, rules: &lines::PageRules, xhtml: &st
 fn to_nested(t: &table::GridTable) -> model::NestedTable {
     model::NestedTable {
         merges: Vec::new(),
+        seams: Vec::new(),
         rows: t
             .rows
             .iter()
@@ -1682,7 +1683,7 @@ mod tests {
         assert_eq!(c[0].document.blocks, vec![paragraph("公告"), paragraph("諸事項…公告する。\n令和８年７月31日東北農政局長")]);
         assert_eq!(c[1].document, Document::from_text("相続財産清算人の選任及び相続権主張の催告\n特別清算開始"));
         // 本紙第1804号: 分ける行より前の表は前の記事に残す。後ろに表があれば分けない。
-        let table = |text: &str| Run { text: String::new(), underline: false, table: Some(model::NestedTable { rows: vec![vec![vec![Run::plain(text)]]], merges: vec![] }) };
+        let table = |text: &str| Run { text: String::new(), underline: false, table: Some(model::NestedTable { rows: vec![vec![vec![Run::plain(text)]]], merges: vec![], seams: vec![] }) };
         let before = Block::Paragraph { runs: vec![table("名称")] };
         let document = Document {
             format: "prose".into(),
@@ -1985,7 +1986,7 @@ mod tests {
     fn a_listed_section_followed_by_a_table_is_split_at_its_heading() {
         // 号外第179号: 破産の欄の小見出しの後ろに、表を持つ別の欄の公告（農林水産省共済組合定款の一部変更）が続く。
         let text = "割賦販売法に基づく…公示\n…とすること。\n破産手続開始及び免責許可申立てに関する意見申述期間\n破産手続廃止\n農林水産省共済組合定款の一部変更について\n…次のように改める。";
-        let table = model::NestedTable { rows: vec![vec![vec![Run { text: "第18条".into(), underline: false, table: None }]]], merges: vec![] };
+        let table = model::NestedTable { rows: vec![vec![vec![Run { text: "第18条".into(), underline: false, table: None }]]], merges: vec![], seams: vec![] };
         let mut doc = model::Document::from_text(text);
         doc.blocks.push(Block::Paragraph { runs: vec![Run { text: String::new(), underline: false, table: Some(table) }] });
         let mut a = vec![ArticleAnalysis { text: text.into(), document: doc, notices: vec![] }];

@@ -446,9 +446,23 @@ fn continues_wrap(
     paragraph: &Paragraph,
     region: &[&Geometry],
 ) -> bool {
-    if !adjacent_across(a, b) {
-        return false;
-    }
+    adjacent_across(a, b) && continues_paragraph(a, a_text, b, b_text, b_gap, provisions, paragraph, region)
+}
+
+/// [`continues_wrap`] without asking that `b` sit on the line after `a`: the
+/// first line of the next tier ([`tier_line`]) continues the last line of the
+/// tier before.
+#[allow(clippy::too_many_arguments)]
+fn continues_paragraph(
+    a: &Geometry,
+    a_text: &str,
+    b: &Geometry,
+    b_text: &str,
+    b_gap: Option<usize>,
+    provisions: bool,
+    paragraph: &Paragraph,
+    region: &[&Geometry],
+) -> bool {
     let axis = a.axis;
     let em = a.em.min(b.em);
     let Some(end) = column_end(a, region) else {
@@ -490,6 +504,41 @@ fn continues_wrap(
         Some(open) => !(shaped && stop && open != '（'),
         None => !label && !(stop && (shaped || !provisions)),
     }
+}
+
+/// The first line `b` of the next tier of a field, moved along its axis into
+/// the column of `a`, the last line of the tier before: the two columns end
+/// level. A column ends where most of its lines set like `a` end (a closing
+/// bracket hung below the end reaches further). Only where `b` is set like
+/// `a` and every line of `b`'s tier fits in `a`'s column, so `b`'s column is
+/// no longer than `a`'s.
+fn tier_line(a: &Geometry, b: &Geometry, region: &[&Geometry], next: Vec<Geometry>) -> Option<Geometry> {
+    let axis = a.axis;
+    let em = a.em.min(b.em);
+    let next = next.iter().collect::<Vec<_>>();
+    if !similar(a, b) {
+        return None;
+    }
+    let end = |lines: &[&Geometry]| {
+        let ends = lines.iter().filter(|g| similar(g, a)).map(|g| g.bounds[axis + 2]).collect::<Vec<_>>();
+        let count = |x: f32| ends.iter().filter(|&&y| (x - y).abs() <= 0.25 * em).count();
+        let most = ends.iter().map(|&x| count(x)).max()?;
+        // A tie between two ends names no column end.
+        let mut at = ends.iter().copied().filter(|&x| count(x) == most);
+        let first = at.next()?;
+        at.all(|x| (x - first).abs() <= 0.25 * em).then_some(first)
+    };
+    let shift = end(region)? - end(&next)?;
+    let start = |lines: &[&Geometry]| {
+        lines.iter().filter(|g| similar(g, a)).map(|g| g.bounds[axis]).reduce(f32::min)
+    };
+    if start(&next)? + shift < start(region)? - 0.25 * em {
+        return None;
+    }
+    let mut g = *b;
+    g.bounds[axis] += shift;
+    g.bounds[axis + 2] += shift;
+    Some(g)
 }
 
 /// Field positions where a paragraph starts at a block, row, table or image
@@ -655,7 +704,18 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
         });
         let open = open_bracket(&stream[start..src[b].pos].iter().collect::<String>()).is_some();
         if !body {
-            return room >= 2. * ga.em && wide && src[b].lead.is_some_and(|lead| lead + ga.em <= room) && !open;
+            // A next line set an em or more off `a`'s start begins at another
+            // indent than the line that stopped short: a heading and the line
+            // under it, not a wrap. A line starting under a later run of `a`
+            // (a cell of a row set without rules) is the rest of that run's
+            // cell (「三井不動産リアル」「ティ中国㈱」).
+            let indented = measured[b].is_some_and(|gb| {
+                let cell = src[a].pieces.as_ref().is_some_and(|p| {
+                    p.axis == axis && p.runs[1..].iter().any(|r| (r[0] - 0.75 * ga.em..r[1]).contains(&gb.bounds[axis]))
+                });
+                gb.axis == axis && (gb.bounds[axis] - ga.bounds[axis]).abs() >= 0.75 * ga.em && !cell
+            });
+            return room >= 2. * ga.em && (wide || indented) && src[b].lead.is_some_and(|lead| lead + ga.em <= room) && !open;
         }
         // Lines starting level with `a`, set in two ems or more from its
         // column, are a block with a measure of its own (a title broken where
@@ -791,13 +851,21 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
         let region = region.iter().collect::<Vec<_>>();
         // The parser may read the printed line after the region's last line
         // into another region of the page when frames stand on it.
-        let mut pairs = ids.windows(2).map(|w| [w[0], w[1]]).collect::<Vec<_>>();
+        let mut pairs = ids.windows(2).map(|w| ([w[0], w[1]], None)).collect::<Vec<_>>();
         if let Some(&last) = ids.last() {
             if src.get(last + 1).is_some_and(|s| s.page == src[last].page && s.region != src[last].region && s.host == Host::Head) {
-                pairs.push([last, last + 1]);
+                pairs.push(([last, last + 1], None));
+            } else if let Some(next) = src
+                .get(last + 1)
+                .and_then(|s| by_region.get(&(s.page, s.region)))
+                .filter(|next| next[0] == last + 1)
+            {
+                // A paragraph may wrap from the region's last line to the
+                // first line of the next region of the field (the next tier).
+                pairs.push(([last, last + 1], Some(next)));
             }
         }
-        for (k, w) in pairs.iter().enumerate() {
+        for (k, (w, next)) in pairs.iter().enumerate() {
             let (a, b) = (&src[w[0]], &src[w[1]]);
             let across = a.region != b.region;
             if fixed.contains(&b.pos) || cuts.contains(&b.pos) || across && !starts.contains(&b.pos) {
@@ -881,6 +949,19 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
             if laid_out[w[0]] {
                 continue;
             }
+            // The first line of the next tier, set in a column as long as
+            // `a`'s, is measured where it would stand in `a`'s column: both
+            // columns end level.
+            let gb = match next {
+                None => *gb,
+                Some(next) => {
+                    let Some(gb) = tier_line(ga, gb, &region, next.iter().filter_map(|&i| flow(&src[i])).collect()) else {
+                        continue;
+                    };
+                    gb
+                }
+            };
+            let gb = &gb;
             // A line set after a frame on its printed line starts a Word
             // paragraph only because the frame is a table: its sentence began
             // before the frame.
@@ -958,9 +1039,8 @@ fn join_wraps(analysis: &Analysis, documents: &mut [Document], field: Field) {
             };
             let provisions = field != Field::Paragraph;
             let gap = b.gap.map(|g| g.at);
-            if continues_wrap(
-                ga, &a.text, gb, &b.text, gap, provisions, &paragraph, &region,
-            ) {
+            let continues = if next.is_some() { continues_paragraph } else { continues_wrap };
+            if continues(ga, &a.text, gb, &b.text, gap, provisions, &paragraph, &region) {
                 // The joined line no longer starts a paragraph: a later
                 // wrap measures against the paragraph's real first line.
                 joins.insert(b.pos);
@@ -2452,6 +2532,42 @@ mod tests {
             && !a.contains("（削除）")
             && b.contains("第十五条の四の四　（略）")
             && !b.contains("第十五条の四の五")));
+    }
+
+    #[test]
+    fn a_sentence_wraps_from_the_upper_tier_into_the_lower_one() {
+        // No.3 PDF p3, 改正後 附則第十五条の四の六第九項: 「…とあるのは「附則」 ends
+        // the upper tier's last line at the column end, and 「第十五条の四の六
+        // 第二項の規定」と、…」 starts the lower tier one em in from where its
+        // column ends level with the upper one, inside the open 「.
+        let rows = workbook_rows(include_bytes!(
+            "../../kanpo-parser/tests/data/workbook/case-03.pdf"
+        ));
+        let lines = rows.iter().flat_map(|(a, _)| a.split('\n')).collect::<Vec<_>>();
+        assert!(lines.iter().any(|l| starts(l, "９第百二十条の二及び第百四十条の三")
+            && l.contains("「雇用関係助成金関係規定」とあるのは「附則第十五条の四の六第二項の規定」と、「雇用関係助成金は」")));
+        assert!(!lines.iter().any(|l| starts(l, "第十五条の四の六第二項の規定」と、")));
+    }
+
+    #[test]
+    fn a_heading_stops_short_above_a_line_set_one_em_in() {
+        // No.9 PDF p4: 「別表第一号（第５条関係）」 stops far short of the column
+        // end and 「周波数許容偏差の表」 stands one em in under it, in both
+        // fields: two lines of their own.
+        let rows = workbook_rows(include_bytes!(
+            "../../kanpo-parser/tests/data/workbook/case-09.pdf"
+        ));
+        for side in [0, 1] {
+            let lines = rows
+                .iter()
+                .flat_map(|r| if side == 0 { r.0.split('\n') } else { r.1.split('\n') })
+                .map(str::trim)
+                .collect::<Vec<_>>();
+            assert!(
+                lines.windows(2).any(|w| w[0] == "別表第一号（第５条関係）" && w[1] == "周波数許容偏差の表"),
+                "{side}: {lines:#?}"
+            );
+        }
     }
 
     #[test]

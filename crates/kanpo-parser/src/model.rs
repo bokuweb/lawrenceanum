@@ -61,6 +61,13 @@ pub struct NestedTable {
     pub rows: Vec<Vec<Vec<Run>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merges: Vec<CellMerge>,
+    /// Rows that continue the row before them over a page break: the source
+    /// draws no rule across any column at the break (D15). Their cells keep
+    /// their text here, in source order; the writer moves it into the row
+    /// before as its last step. In-memory layout provenance, like
+    /// `MediaAnalysis::table_continuations`: not part of the text model.
+    #[serde(skip)]
+    pub seams: Vec<usize>,
 }
 
 /// 結合セル（`row`・`col` の位置から `rowspan` × `colspan` マス）。
@@ -822,18 +829,24 @@ fn append_runs(dst: &mut Vec<Run>, src: Vec<Run>) {
                 src.next();
             }
         } else if last.table.is_none() && first.table.is_none() {
-            let next_line = first.text.lines().next().unwrap_or("");
-            let table_edge = last.text.ends_with('\u{E001}') || next_line.starts_with('\u{E000}');
-            // 「…第」＋「一号イ…」のように語の途中で切れているときは、次が項目の頭に見えても改行しない。
-            let mid_word = last.text.ends_with('第');
-            // ページの切れ目では前の列の長さが分からないので、数の形だけで続きか決める。
-            let wrapped_number = continues_number(&last.text, next_line) || starts_reference(next_line);
-            let sep = if last.text.ends_with('。') || table_edge || (starts_structural_marker(next_line) && !mid_word && !wrapped_number) { "\n" } else { "" };
+            let sep = if cell_text_continues(&last.text, &first.text) { "" } else { "\n" };
             last.text = format!("{}{sep}{}", last.text, first.text);
             src.next();
         }
     }
     dst.extend(src);
+}
+
+/// Whether the text `next` of a table cell continued over a page break runs
+/// on in the paragraph that `last` ends, without a break between them.
+pub fn cell_text_continues(last: &str, next: &str) -> bool {
+    let next_line = next.lines().next().unwrap_or("");
+    let table_edge = last.ends_with('\u{E001}') || next_line.starts_with('\u{E000}');
+    // 「…第」＋「一号イ…」のように語の途中で切れているときは、次が項目の頭に見えても改行しない。
+    let mid_word = last.ends_with('第');
+    // ページの切れ目では前の列の長さが分からないので、数の形だけで続きか決める。
+    let wrapped_number = continues_number(last, next_line) || starts_reference(next_line);
+    !(last.ends_with('。') || table_edge || (starts_structural_marker(next_line) && !mid_word && !wrapped_number))
 }
 
 /// 表 `b` が表 `a` の続き（列数が同じ）なら `a` の下につなぐ。`b` の先頭行が `a` の先頭行
@@ -879,6 +892,7 @@ fn join_tables(a: &mut NestedTable, b: &NestedTable) -> bool {
         row: m.row - skip + offset,
         ..*m
     }));
+    a.seams.extend(b.seams.iter().filter(|&&r| r > skip).map(|r| r - skip + offset));
     true
 }
 
@@ -922,6 +936,8 @@ fn cell_owner(t: &NestedTable, row: usize, col: usize) -> Option<CellMerge> {
 /// `b`'s rows stay rows of their own, and each open column whose continuing
 /// cell is empty spans the break as one merged cell; a continuing cell with
 /// text keeps its row, since moving its text up would reorder the field.
+/// With every column open, that row is still the rest of the row before: it
+/// is recorded as a seam ([`NestedTable::seams`]) for the writer to fold.
 pub(crate) fn join_page_seam(a: &mut NestedTable, b: &NestedTable, open: &[bool]) -> bool {
     if open.iter().all(|o| *o) && join_open_table_row(a, b) {
         return true;
@@ -951,6 +967,10 @@ pub(crate) fn join_page_seam(a: &mut NestedTable, b: &NestedTable, open: &[bool]
     }
     joined.merges.extend(shifted);
     joined.merges.sort_by_key(|m| (m.row, m.col));
+    joined.seams.extend(b.seams.iter().map(|r| r + na));
+    if open.iter().all(|o| *o) {
+        joined.seams.push(na);
+    }
     *a = joined;
     true
 }
@@ -973,6 +993,7 @@ fn join_open_table_row_inner(a: &mut NestedTable, b: &NestedTable) -> bool {
     a.rows.extend(b.rows.iter().skip(1).cloned());
     a.merges.extend(b.merges.iter().filter(|m|m.row>0).map(|m|CellMerge{row:m.row+na-1,..*m}));
     a.merges.sort_by_key(|m|(m.row,m.col));
+    a.seams.extend(b.seams.iter().filter(|&&r|r>0).map(|r|r+na-1));
     true
 }
 impl TableRun {

@@ -114,6 +114,7 @@ fn duplicate_equal_tables_do_not_choose_an_image_cell_by_content() {
     let table = crate::model::NestedTable {
         rows: vec![vec![vec![]]],
         merges: vec![],
+        seams: vec![],
     };
     let mut doc = Document {
         format: "prose".into(),
