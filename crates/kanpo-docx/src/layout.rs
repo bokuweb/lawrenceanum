@@ -45,6 +45,9 @@ pub(crate) struct Layout<'a> {
     spacing: crate::spacing::Spacing,
     pages: Option<&'a [kanpo_parser::trace::PageTrace]>,
     derived: std::cell::RefCell<std::collections::BTreeMap<String, Option<Vec<f32>>>>,
+    /// Per field, the start positions of the paragraphs set in the middle of
+    /// their column (`Indents::centred`).
+    centred: std::cell::RefCell<[std::collections::BTreeSet<usize>; 3]>,
 }
 
 pub(crate) struct PhysicalImageTable {
@@ -59,6 +62,7 @@ impl<'a> Layout<'a> {
             spacing: crate::spacing::Spacing::new(analysis),
             pages: Some(&analysis.pages),
             derived: Default::default(),
+            centred: Default::default(),
             tables: analysis
                 .pages
                 .iter()
@@ -67,6 +71,16 @@ impl<'a> Layout<'a> {
                 .filter_map(|l| l.table.as_ref())
                 .collect(),
         }
+    }
+
+    pub fn set_centred(&self, centred: [std::collections::BTreeSet<usize>; 3]) {
+        *self.centred.borrow_mut() = centred;
+    }
+
+    /// Whether the paragraph of `field` starting at scalar `position` is
+    /// set in the middle of its column.
+    pub fn centred(&self, field: kanpo_parser::media::Field, position: Option<usize>) -> bool {
+        position.is_some_and(|p| self.centred.borrow()[crate::indents::index(field)].contains(&p))
     }
 
     pub fn label_gaps(&self, text: &str, prose: bool, field: kanpo_parser::media::Field) -> Vec<(usize, usize)> {
@@ -550,7 +564,8 @@ mod tests {
                     tables: vec![&s],
                     spacing: Default::default(),
                     pages: None,
-                    derived: Default::default()
+                    derived: Default::default(),
+                    centred: Default::default(),
                 }
                 .columns(&nested, 1000),
                 vec![100, 200, 200, 500]
@@ -670,6 +685,7 @@ mod tests {
                 spacing: Default::default(),
                 pages: None,
                 derived: Default::default(),
+                centred: Default::default(),
             }
             .columns(&model, 1000),
             vec![250; 4]
@@ -680,7 +696,8 @@ mod tests {
                 tables: vec![&a],
                 spacing: Default::default(),
                 pages: None,
-                derived: Default::default()
+                derived: Default::default(),
+                centred: Default::default(),
             }
             .columns(&model, 1000),
             vec![250; 4]

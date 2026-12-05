@@ -86,8 +86,16 @@ pub(crate) fn write_documents(
     crate::paragraph_gaps::apply_headings(analysis, &mut documents);
     crate::paragraph_gaps::apply_citation_joins(analysis, &mut documents);
     let signature_leading = crate::formalities::apply(analysis, &mut documents);
-    let indents = crate::indents::Indents::new(analysis, &documents, source_styles.rules());
+    // The page's paint is read through a binding of its own: the one the
+    // writer uses binds the documents after their lines are split.
+    let indents = crate::indents::Indents::new(
+        analysis,
+        &documents,
+        source_styles.rules(),
+        source_styles.bind(&documents).paint(),
+    );
     indents.split(&mut documents);
+    layout.set_centred(indents.centred());
     for (field, expected) in fields.into_iter().zip(&original) {
         let bag = |s: &str| {
             let mut b = std::collections::BTreeMap::new();
@@ -149,7 +157,9 @@ pub(crate) fn write_documents(
                 let text=line.iter().map(|r|r.0.as_str()).collect::<String>();
                 let size=styles.paragraph_font(Field::Paragraph,&text);
                 if let Some(size)=size{p=p.size(size);}
+                let centred = layout.centred(Field::Paragraph, styles.position(Field::Paragraph));
                 p=styles.indent_paragraph(p,Field::Paragraph,&text,size.unwrap_or_else(||styles.default_font()));
+                if centred { p = p.align(AlignmentType::Center); }
                 for (text, underline) in line {
                     p = styles.add_word_runs(p, Field::Paragraph, &text, underline, *first, 1.);
                 }
@@ -721,7 +731,9 @@ fn cell_line(line: Vec<(String, bool)>, header: bool, prose: bool, layout: &Layo
     let size=styles.paragraph_font(field,&line.iter().map(|r|r.0.as_str()).collect::<String>()).unwrap_or_else(||styles.default_font());p=p.size((size as f32*scale).round().max(1.) as usize);
     if !header {
         let text=line.iter().map(|r|r.0.as_str()).collect::<String>();
+        let centred = layout.centred(field, styles.position(field));
         p=styles.indent_paragraph(p,field,&text,(size as f32*scale).round().max(1.) as usize);
+        if centred { p = p.align(AlignmentType::Center); }
     }
     if header {
         p = p
@@ -3570,6 +3582,105 @@ mod tests {
             assert_eq!(found, notes);
             assert!(!body.split("</w:tbl>").last().unwrap().contains("備考"));
         }
+    }
+
+    #[test]
+    fn a_note_on_a_turned_page_ends_one_character_before_the_frame_the_foot_rule_fixes() {
+        let right = |ppr: &str, twips: i32| {
+            ppr.contains("<w:jc w:val=\"right\" />") && ppr.contains(&format!("w:right=\"{twips}\""))
+        };
+        // case-10-listed-2 p1 is shown turned a quarter: the paper's foot
+        // rule runs down its right side at x 793, so the body frame ends at
+        // 788.8. No body line reaches it; 「（傍線部分は改正部分）」 ends at
+        // 780.8, one em before it, 79 em below the column top.
+        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-2.pdf"));
+        let notes = ps.iter().filter(|p| p.1 == "（傍線部分は改正部分）").collect::<Vec<_>>();
+        assert_eq!(notes.len(), 1);
+        assert!(right(&notes[0].0, 160), "{}", notes[0].0);
+        // The lines above it stay provisions set from the column top.
+        let article = ps.iter().find(|p| p.1.starts_with("第一条")).unwrap();
+        assert!(article.0.contains("w:left=\"160\"") && !article.0.contains("w:jc"), "{}", article.0);
+        // case-17 p2–13 are turned too, set in two columns: each
+        // 「（単位：百万円）」 still ends one em before the end of its own
+        // column, and a line of the left column is not measured from the
+        // paper's frame.
+        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"));
+        let units = ps.iter().filter(|p| p.1 == "（単位：百万円）").collect::<Vec<_>>();
+        assert_eq!(units.len(), 15);
+        assert!(units.iter().all(|p| right(&p.0, 160)), "{units:?}");
+    }
+
+    #[test]
+    fn headings_in_the_middle_of_a_list_without_rules_are_centred_and_its_unit_stands_under_its_heading() {
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        // case-10-listed-2 p1: 「第11部　追補　⑺」 (144 pt) and 「内　用　薬」
+        // (120 pt) stand 100.2 pt and 112.2 pt from the top of the column and
+        // 100.0 pt and 112.0 pt from its end: two lengths about one middle.
+        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-2.pdf"));
+        for head in ["第11部追補（７）", "内用薬", "注射薬", "外用薬"] {
+            let found = ps.iter().filter(|p| compact(&p.1) == head).collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "{head}");
+            assert!(found[0].0.contains("<w:jc w:val=\"center\" />") && !found[0].0.contains("<w:ind "), "{head}: {}", found[0].0);
+        }
+        // 「円」 stands under the end of the heading row 「品　名　規　格　単
+        // 位　薬　価」, which reaches the end of the column: 10 pt (1.22 em)
+        // before it in the first and third list, at it in the second. Word
+        // ends the heading row where its characters end, so the unit is
+        // indented to that far before the end of the row's text: across
+        // 「薬」 and the blank after it, and under 「価」.
+        let left = |ppr: &str| {
+            let value = ppr.split_once("w:left=\"").and_then(|(_, v)| v.split('"').next());
+            value.and_then(|v| v.parse::<i32>().ok()).unwrap_or(0)
+        };
+        let mut units = vec![];
+        for (i, p) in ps.iter().enumerate().filter(|(_, p)| p.1 == "円") {
+            let heading = &ps[i - 1];
+            assert_eq!(compact(&heading.1), "品名規格単位薬価");
+            assert!(heading.0.contains("w:left=\"800\"") && !heading.0.contains("w:jc"), "{}", heading.0);
+            assert!(!p.0.contains("w:jc"), "{}", p.0);
+            let end = left(&heading.0) + 160 * heading.1.chars().count() as i32;
+            units.push(end - left(&p.0));
+        }
+        assert_eq!(units, [356, 160, 356]);
+        // The rows of the list keep their indents from the column top.
+        let mark = ps.iter().find(|p| p.1 == "（あ）").unwrap();
+        assert!(mark.0.contains("w:left=\"960\"") && !mark.0.contains("w:jc"), "{}", mark.0);
+        // 20260929h01797 p5: the one-line items 「（ii）」 and 「（viii）」 end
+        // as far from the end of their column as they start from its top,
+        // where the other items of the list start too: they are items at an
+        // indent, not centred.
+        let ps = placed(include_bytes!(
+            "../../kanpo-parser/tests/archive/pages/20260929h01797/20260929h017970005.pdf"
+        ));
+        let items = ps
+            .iter()
+            .filter(|p| p.1.starts_with("（ii）　歯科用アマルガムの使用を最小限") || p.1.starts_with("（viii）"))
+            .collect::<Vec<_>>();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|p| !p.0.contains("w:jc")), "{items:?}");
+    }
+
+    #[test]
+    fn heads_of_the_contents_keep_their_two_and_a_half_character_indent() {
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        // case-10-listed-1 p1: 「〔法規的告示〕」 (70 pt) and 「〔公　告〕」 (60 pt),
+        // in 10 pt type among 9 pt entries, both start 25 pt below the top of
+        // the tier.
+        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-1.pdf"));
+        for head in ["〔法規的告示〕", "〔公告〕"] {
+            let found = ps.iter().filter(|p| compact(&p.1) == head).collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "{head}");
+            assert!(
+                found[0].0.contains("<w:ind w:left=\"500\" w:right=\"0\" />") && !found[0].0.contains("w:jc"),
+                "{head}: {}",
+                found[0].0
+            );
+        }
+        // The entries and the smaller heads keep the em grid of the tier.
+        let head = ps.iter().find(|p| p.1 == "諸事項").unwrap();
+        assert!(head.0.contains("<w:ind w:left=\"720\" w:right=\"0\" />"), "{}", head.0);
+        let office = ps.iter().find(|p| p.1 == "官庁").unwrap();
+        assert!(!office.0.contains("<w:ind ") && !office.0.contains("w:jc"), "{}", office.0);
     }
 
     /// The top-level paragraphs of a document in order, empty ones included.
