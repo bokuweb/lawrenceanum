@@ -1386,9 +1386,10 @@ pub(crate) fn grid_table(g: &Grid, cols: Vec<Col>) -> Table {
             }
             return text;
         }
-        let geom: std::collections::HashMap<usize, (f32, f32)> = words.iter().map(|c| (c.id, (c.y1, c.x1 - c.x))).collect();
+        let geom: std::collections::HashMap<usize, (f32, f32, f32)> = words.iter().map(|c| (c.id, (c.y1, c.x1 - c.x, c.y))).collect();
         let lines: Vec<Line> = cell_lines(words);
         let bottom = |l: &Line| l.words.iter().filter_map(|w| geom.get(w)).map(|b| b.0).fold(f32::MIN, f32::max);
+        let top = |l: &Line| l.words.iter().filter_map(|w| geom.get(w)).map(|b| b.2).fold(f32::MAX, f32::min);
         let em = geom.values().map(|b| b.1).fold(f32::MAX, f32::min);
         let max_bottom = lines.iter().map(bottom).fold(f32::MIN, f32::max);
         // 空きを 2 つ以上含む項目（字間を空けた見出し「製　造　業　者　名」、氏名「代表取締役
@@ -1400,8 +1401,17 @@ pub(crate) fn grid_table(g: &Grid, cols: Vec<Col>) -> Table {
         };
         // セルの中の列の折り返しは連結し、文末（。）・列の途中で終わる短い項目（「大管工業㈱」）・
         // 空きのある項目の後で改行する。
+        // 字下げの戻り: 続きの行がどれも最初の行より下げて組まれた項目（「イ　…」の 2 行目以降が 1 字下がる）の
+        // 後で、次の行が最初の行の高さから始まれば、列末まで組まれていても次の項目（「ロ　…」）。
         let mut text = String::new();
+        let mut head: Option<f32> = None;
+        let mut hanging: Option<bool> = None;
         for (i, l) in lines.iter().enumerate() {
+            match head {
+                None => head = Some(top(l)),
+                Some(h) => hanging = Some(hanging.unwrap_or(true) && top(l) >= h + em * 0.5),
+            }
+            let returns = head.zip(hanging).zip(lines.get(i + 1)).is_some_and(|((h, hang), n)| hang && top(n) <= h + em * 0.5);
             text.push_str(&l.text);
             let short = bottom(l) < max_bottom - em * 1.5;
             // 数だけの短い列が並ぶ欄（無線の通信路の「一二」「一四」「六六」）は、列ごとに別の項目。
@@ -1410,8 +1420,10 @@ pub(crate) fn grid_table(g: &Grid, cols: Vec<Col>) -> Table {
                 (1..=4).contains(&t.chars().count()) && t.chars().all(|c| "〇一二三四五六七八九十百".contains(c) || c.is_ascii_digit() || ('０'..='９').contains(&c))
             };
             let numbers = lines.get(i + 1).is_some_and(|n| numeral(&l.text) && numeral(&n.text));
-            if i + 1 < lines.len() && (l.text.ends_with('。') || short || spaced(&l.text) || numbers) {
+            if i + 1 < lines.len() && (l.text.ends_with('。') || short || spaced(&l.text) || numbers || returns) {
                 text.push('\n');
+                head = None;
+                hanging = None;
             }
         }
         text
