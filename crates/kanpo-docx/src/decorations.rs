@@ -34,6 +34,9 @@ pub(crate) struct SourceStyles {
     /// The source pages as the PDF sets them: every glyph, whether or not
     /// the text kept it.
     pages: std::rc::Rc<Vec<kanpo_pdf::Page>>,
+    /// Per page, the (font, CID) of the glyphs the underline analysis bound
+    /// to a character as a piece of its rule (`GlyphBinding`).
+    rule_glyphs: std::rc::Rc<Vec<BTreeSet<(usize, u32)>>>,
 }
 struct SourceField {
     expected: String,
@@ -53,6 +56,7 @@ pub(crate) struct Styles {
     annotations: crate::annotations::Writer,
     borders: std::rc::Rc<crate::borders::Borders>,
     pages: std::rc::Rc<Vec<kanpo_pdf::Page>>,
+    rule_glyphs: std::rc::Rc<Vec<BTreeSet<(usize, u32)>>>,
     /// Unverified readings of painted characters, keyed by (field, scalar
     /// position of the source character they precede).
     insertions: RefCell<std::collections::BTreeMap<(usize, usize), String>>,
@@ -102,6 +106,18 @@ impl SourceStyles {
         out.borders = std::rc::Rc::new(crate::borders::Borders::from_media(pdf, source)?);
         let pages = kanpo_pdf::extract_pages(pdf).unwrap_or_default();
         out.rules = pages.iter().map(|p| kanpo_pdf::page_rules(p).horizontal).collect();
+        // A rule piece is named by its place among the page's glyphs; it
+        // counts only where that glyph's box holds the piece's ink.
+        let mut rule_glyphs = vec![BTreeSet::new(); pages.len()];
+        for binding in &source.underlines.glyph_bindings {
+            for piece in &binding.decoration_components {
+                let glyph = pages.get(binding.page).and_then(|p| p.glyphs.get(piece.glyph));
+                if let Some(g) = glyph.filter(|g| (0..2).all(|i| g.bbox[i] <= piece.bounds[i] + 0.5 && piece.bounds[i + 2] <= g.bbox[i + 2] + 0.5)) {
+                    rule_glyphs[binding.page].insert((g.font, g.cid));
+                }
+            }
+        }
+        out.rule_glyphs = std::rc::Rc::new(rule_glyphs);
         out.pages = std::rc::Rc::new(pages);
         for field in FIELDS {
             if !source.underlines.applied_fields.contains(&field) {
@@ -187,6 +203,7 @@ impl SourceStyles {
             framed: std::cell::Cell::new(false),
             borders: self.borders.clone(),
             pages: self.pages.clone(),
+            rule_glyphs: self.rule_glyphs.clone(),
             annotations: self.annotations.writer(),
             fields: std::array::from_fn(|i| {
                 let actual = documents
@@ -223,6 +240,11 @@ impl Styles {
     /// The source pages as the PDF sets them, indexed by page.
     pub fn pages(&self) -> &[kanpo_pdf::Page] {
         &self.pages
+    }
+    /// Per page, the (font, CID) of the glyphs that set a rule beside a
+    /// character.
+    pub fn rule_glyphs(&self) -> &[BTreeSet<(usize, u32)>] {
+        &self.rule_glyphs
     }
     /// What each source page paints, indexed by page.
     pub fn paint(&self) -> &[Option<Vec<[f64; 4]>>] {

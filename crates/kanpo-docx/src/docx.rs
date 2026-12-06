@@ -117,7 +117,7 @@ pub(crate) fn write_documents(
     }
     let styles = source_styles.bind(&documents);
     styles.set_insertions(painted);
-    let (streams, gaps) = crate::spacing::line_gaps(analysis, styles.paint(), styles.pages());
+    let (streams, gaps) = crate::spacing::line_gaps(analysis, styles.paint(), styles.pages(), styles.rule_glyphs());
     styles.set_gaps(&streams, gaps);
     styles.set_indents(indents);
     let unruled = crate::comparison_rules::Unruled::new(analysis, &documents, styles.paint(), styles.pages());
@@ -236,10 +236,10 @@ pub(crate) fn write_documents(
                         .as_ref()
                         .map_or(("改正後", "改正前"), |l| (l.after, l.before));
                     let field_width = width / 2;
-                    let labels = || {
+                    let labels = |bold: bool| {
                         (vec![
-                            cell_text(after, label_bold.unwrap_or(true)).width(field_width, WidthType::Dxa),
-                            cell_text(before, label_bold.unwrap_or(true)).width(width - field_width, WidthType::Dxa),
+                            cell_text(after, bold).width(field_width, WidthType::Dxa),
+                            cell_text(before, bold).width(width - field_width, WidthType::Dxa),
                         ], false)
                     };
                     // The page prints the captions above the table's first
@@ -265,7 +265,7 @@ pub(crate) fn write_documents(
                                 centred(b).width(width - field_width, WidthType::Dxa),
                             ], false)
                         }
-                        None => labels(),
+                        None => labels(label_bold.unwrap_or(true)),
                     }];
                     for (ri, row) in rows.iter().enumerate() {
                         // Whether the original draws no rule above this row.
@@ -336,7 +336,11 @@ pub(crate) fn write_documents(
                                     ));
                                     docx = docx
                                         .add_paragraph(Paragraph::new().page_break_before(true));
-                                    trs.push(labels());
+                                    // The page prints no captions here:
+                                    // the writer supplies this row, and
+                                    // no glyph gives its weight (bold, as
+                                    // every supplied caption).
+                                    trs.push(labels(true));
                                     // The rule under the labels stays.
                                     open = false;
                                 }
@@ -3163,9 +3167,14 @@ mod tests {
             .filter(|t| t.contains("日まで") && t.ends_with("計算書"))
             .collect::<Vec<_>>();
         assert_eq!(titles.len(), 7, "{titles:?}");
-        assert_eq!(titles[0], "第期　（年月　日から年月　日まで）損益計算書");
+        // The blanks of each row are as wide as printed (four characters
+        // after the bracket, two before 「月」 and 「日」), and the second row
+        // follows the first after the blank its first Word stands under.
+        // 「第」「期」 on the title's own row keep the parser's text (the
+        // blank of 「第　期」 is on hold).
+        assert_eq!(titles[0], "第期　（　　　　年　　月　　日から　　　　年　　月　　日まで）損益計算書");
         for title in &titles {
-            assert!(title.contains("（年月") && title.contains("日まで）"), "{title}");
+            assert!(title.contains("（　　　　年　　月　　日から　　　　年　　月　　日まで）"), "{title}");
         }
         assert_eq!(doc.matches("w:combine").count(), 1);
     }
@@ -3521,12 +3530,14 @@ mod tests {
         // sideways 「kHz」: the label's blank is measured along the line.
         let ps = text(include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf"));
         assert!(has(&ps, "注　九kHz以上"));
-        // case-17 p2: 「（資　産　の　部）」 spread one letter per Word. The
-        // blanks between the square letters are not measurable, so none of
-        // the line's blanks is written.
+        // case-17 p2: 「（資　産　の　部）」 and 「（負　債　の　部）」 spread
+        // one letter per Word, one character apart inside tight brackets
+        // (16pt from letter to letter in 8pt type; D21). 「（純資産の部）」
+        // is spread half a character apart and keeps no blank.
         let ps = text(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"));
-        assert!(has(&ps, "（資産の部）"));
-        assert!(!has(&ps, "（資　産"));
+        assert!(has(&ps, "（資　産　の　部）"));
+        assert!(has(&ps, "（負　債　の　部）"));
+        assert!(has(&ps, "（純資産の部）"));
         // A blank is as wide as printed, in whole characters of the line's
         // pitch. case-06 p2 附則第一条五: the law number to be given later.
         let ps = text(include_bytes!("../../kanpo-parser/tests/data/workbook/case-06.pdf"));
@@ -4167,5 +4178,79 @@ mod tests {
         found.sort();
         assert_eq!(found, ["H[２]遮断剤", "H[２]遮断剤", "I[２]製剤、", "I[２]製剤、"]);
         assert!(!doc.contains("superscript"));
+    }
+
+    #[test]
+    fn a_blank_in_a_vertical_line_is_underlined_only_where_the_side_rule_runs_across_it() {
+        let runs_of = |pdf: &[u8]| underlined_runs(&xml(&crate::convert(pdf, &[]).unwrap())).into_iter().map(|p| p.1).collect::<Vec<_>>();
+        // The last three runs of the paragraph that ends with `end`, each
+        // as its last four characters and whether it is underlined.
+        let tail = |all: &[Vec<(String, bool)>], end: &str| {
+            let runs = all.iter().find(|r| r.iter().map(|r| r.0.as_str()).collect::<String>().ends_with(end)).unwrap_or_else(|| panic!("no paragraph ends with {end}"));
+            runs[runs.len().saturating_sub(3)..]
+                .iter()
+                .map(|(t, u)| (t.chars().skip(t.chars().count().saturating_sub(4)).collect::<String>(), *u))
+                .collect::<Vec<_>>()
+        };
+        // Audit 5-a row 3 (case 03 pp.2-3, 第十五条の四の六 第5項, 改正後): the
+        // side rule, set with rule glyphs at the right of the line, ends
+        // with 「…十人未満の場合」 (at 571.3) and starts again at 「十人」
+        // (at 579.2), in all three items.
+        let all = runs_of(include_bytes!("../../kanpo-parser/tests/data/workbook/case-03.pdf"));
+        for (end, before, after) in [
+            ("十人未満の場合　十人", "満の場合", "十人"),
+            ("五百人未満の場合　出向先事業所被保険者数", "満の場合", "保険者数"),
+            ("五百人以上の場合　五百人", "上の場合", "五百人"),
+        ] {
+            assert_eq!(tail(&all, end), [(before.to_string(), true), ("　".to_string(), false), (after.to_string(), true)], "{end}");
+        }
+        // Case 01 p2, 改正後 第一条の七の六: one rule runs from the article
+        // name across the blank into its text (430.6 to 774.7).
+        let all = runs_of(include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf"));
+        let article = all.iter().find(|r| r[0].0.starts_with("第一条の七の六　令第四条第三号")).expect("the article name and its text are one run");
+        assert_eq!((article.len(), article[0].1), (1, true), "{article:?}");
+    }
+
+    #[test]
+    fn a_title_nine_characters_into_a_horizontal_form_keeps_its_indent() {
+        // Audit 5-c row 6 (case 17): the 貸借対照表 title starts 72pt (nine
+        // 8pt characters) right of its column on p2 and the 連結 title 64pt
+        // (eight) on p6 and p12. The glyph boxes are 8.18pt tall, so nine
+        // characters measure 8.8 boxes.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"), &[]).unwrap());
+        assert_eq!(indent_of(&doc, "第　　　期末（　　　年　　　月　　　日現在）貸借対照表"), Some((1600, 160, 16)));
+        assert_eq!(indent_of(&doc, "第　　　期末（　　　年　　　月　　　日現在）連結貸借対照表"), Some((1440, 160, 16)));
+    }
+
+    #[test]
+    fn a_caption_row_the_writer_supplies_is_bold_whatever_the_printed_captions_weigh() {
+        // Audit 5-a row 5 (case 04, D4a): the page prints 「変　更　後」
+        // 「変　更　前」 once, in the light face. The row the writer repeats
+        // above the paired nested tables has no glyphs of its own.
+        let runs = weighted_runs(&xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-04.pdf"), &[]).unwrap()));
+        let weights = |text: &str| runs.iter().filter(|(_, t)| t == text).map(|(b, _)| *b).collect::<Vec<_>>();
+        assert_eq!(weights("変　　　　更　　　　後"), [false]);
+        assert_eq!(weights("変　　　　更　　　　前"), [false]);
+        assert_eq!(weights("変更後"), [true]);
+        assert_eq!(weights("変更前"), [true]);
+    }
+
+    #[test]
+    fn a_first_line_counted_in_its_own_type_keeps_its_depth_and_a_start_off_the_grid_takes_none() {
+        let indent = |pdf: &[u8], start: &str| {
+            let doc = xml(&crate::convert(pdf, &[]).unwrap());
+            indent_of(&doc, start).map(|(left, hanging, _)| (left, hanging))
+        };
+        // 20260803h017600009: the signer 「関東財務局長　彦谷　直克」 stands
+        // nine 8pt characters (72pt) into its column and is joined to the
+        // 9pt heading after it. Its first line is nine 8pt characters in,
+        // not nine of the heading's 9pt (81pt).
+        let pdf = include_bytes!("../../kanpo-parser/tests/archive/pages/20260803h01760/20260803h017600009.pdf");
+        assert_eq!(indent(pdf, "関東財務局長　彦谷　直克前払式"), Some((0, -1440)));
+        // 20260903g001970080: the framed notice's lines start 4pt right of
+        // the column top the page's other regions share; its centred title
+        // 「緑の募金結果の公告」 stands 9.5 characters in, on no grid.
+        let pdf = include_bytes!("../../kanpo-parser/tests/archive/pages/20260903g00197/20260903g001970080.pdf");
+        assert_eq!(indent(pdf, "緑の募金結果の公告"), Some((0, 0)));
     }
 }
