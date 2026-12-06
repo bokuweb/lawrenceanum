@@ -427,6 +427,12 @@ impl Styles {
             None => p,
         }
     }
+    /// How far before the end of the text area the right tab stop of the
+    /// paragraph about to be written stands ([`crate::indents::Indents::tab_stop`]).
+    pub fn tab_stop(&self, field: Field, size: usize) -> Option<usize> {
+        let position = self.fields[index(field)].as_ref()?.borrow().position;
+        self.indents.borrow().tab_stop(field, position, size)
+    }
     /// Readings to insert, keyed by field and source scalar position.
     pub fn set_insertions(&self, insertions: &[(Field, usize, String)]) {
         *self.insertions.borrow_mut() = insertions.iter().map(|(f, p, t)| ((index(*f), *p), t.clone())).collect();
@@ -668,7 +674,15 @@ impl Styles {
         parts
             .into_iter()
             .map(|(text, underline, mark)| {
-                let mut r = docx_rs::Run::new().add_text(text);
+                let mut r = docx_rs::Run::new();
+                for (k, piece) in text.split('\t').enumerate() {
+                    if k > 0 {
+                        r = r.add_tab();
+                    }
+                    if !piece.is_empty() {
+                        r = r.add_text(piece);
+                    }
+                }
                 if mark.font == 0 && scale != 1. {
                     r = r.size((self.default_font() as f32 * scale).round().max(1.) as usize);
                 }
