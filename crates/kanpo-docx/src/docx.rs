@@ -2947,7 +2947,7 @@ mod tests {
         // ends one em above it. The column end is shown by a single wrapped
         // line.
         let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-03.pdf"));
-        let i = ps.iter().position(|p| p.1 == "令和八年十月二十二日厚生労働大臣　上野賢一郎").unwrap();
+        let i = ps.iter().position(|p| p.1 == "令和八年十月二十二日\t厚生労働大臣　上野賢一郎").unwrap();
         assert!(ps[i].0.contains("w:left=\"320\"") && !ps[i].0.contains("w:jc"));
         let note = ps.iter().find(|p| p.1 == "（傍線部分は改正部分）").unwrap();
         assert!(end(&note.0, 1), "{}", note.0);
