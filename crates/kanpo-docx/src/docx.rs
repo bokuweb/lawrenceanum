@@ -4521,6 +4521,10 @@ mod tests {
                 assert!((column - 2 * margin) / 160 >= *characters, "{grid:?} {margin} {printed:?}");
             }
         }
+        // Audit 7-a row 1: in 改正後 the cells across the second and third
+        // columns print 15 characters to the line (「第四十九条の二十三の八において」).
+        let (_, _, margin, grid) = &nested[0];
+        assert!((grid[1] + grid[2] - 2 * margin.unwrap_or(108)) / 160 >= 15, "{grid:?} {margin:?}");
     }
 
     #[test]
