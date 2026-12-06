@@ -872,23 +872,26 @@ fn framed_items(items: &[Item<'_>], styles: &Styles, field: Field) -> (Framed, F
 /// borders around its text, so the left one is set as far out as the text
 /// stands in from the table's edge (up to the 31 points Word allows), and
 /// the right one as far in as the table ends: both on the edges the table's
-/// rows are dashed at. `inset` tells how far in the table stands.
+/// rows are dashed at. `inset` tells how far in the table stands. The page
+/// sets the text at least [`FRAME_GAP`] inside the frame, as it sets the
+/// frame that far outside a table: text level with the table's edge, or
+/// less than that inside it, moves in to it, at both sides.
 fn frame_tail(p: Paragraph, size: u8, last: bool, inset: Inset) -> Paragraph {
     use docx_rs::{BorderType, ParagraphBorder, ParagraphBorderPosition as Side, ParagraphBorders, SpecialIndentType};
     let mut p = p;
-    if inset.after > 0 {
-        let indent = p.property.indent.get_or_insert_with(|| docx_rs::Indent::new(None, None, None, None));
-        indent.end = Some(indent.end.unwrap_or(0) + inset.after as i32);
-    }
-    let indent = p.property.indent.as_ref();
-    let start = indent.and_then(|i| i.start).unwrap_or(0);
-    let hanging = match indent.and_then(|i| i.special_indent) {
+    let indent = p.property.indent.get_or_insert_with(|| docx_rs::Indent::new(None, None, None, None));
+    indent.end = Some(indent.end.unwrap_or(0) + (inset.after + FRAME_GAP) as i32);
+    let hanging = match indent.special_indent {
         Some(SpecialIndentType::Hanging(v)) => v,
         _ => 0,
     };
-    let out = ((start - hanging - inset.before as i32).max(0) as usize / 20).min(31);
+    let lead = indent.start.unwrap_or(0) - hanging - inset.before as i32;
+    if (0..FRAME_GAP as i32).contains(&lead) {
+        indent.start = Some(indent.start.unwrap_or(0) + FRAME_GAP as i32 - lead);
+    }
+    let out = (if lead >= 0 { lead.max(FRAME_GAP as i32) } else { 0 } as usize / 20).min(31);
     let dashed = |side| ParagraphBorder::new(side).val(BorderType::Dashed).size(size as usize);
-    let mut borders = ParagraphBorders::with_empty().set(dashed(Side::Left).space(out)).set(dashed(Side::Right));
+    let mut borders = ParagraphBorders::with_empty().set(dashed(Side::Left).space(out)).set(dashed(Side::Right).space(FRAME_GAP / 20));
     if last {
         borders = borders.set(dashed(Side::Bottom));
     }
@@ -1429,6 +1432,61 @@ mod tests {
         for b in cells {
             assert!(b.contains("<w:top w:val=\"single\""), "{b}");
         }
+    }
+
+    /// No.17 p9: the 連結損益及び包括利益計算書 opens like the 連結包括利益計算書
+    /// on p7, cut short there. Each page holds one such table, so the table
+    /// is measured on its own page and set one character in at both ends,
+    /// as the page sets it and every other table of the document.
+    #[test]
+    fn a_table_opening_like_one_on_another_page_is_measured_on_its_own() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let tables = doc.split("<w:tbl>").skip(1).collect::<Vec<_>>();
+        assert_eq!(tables.len(), 15);
+        for t in tables {
+            assert!(t.contains("<w:tblW w:w=\"13116\"") && t.contains("<w:tblInd w:w=\"160\""), "{}", &t[..400.min(t.len())]);
+        }
+    }
+
+    /// No.9 p1: the 送信設備 tables set their header 「上限（パーセント）」 on
+    /// the coarser grid of p1 and their body on the finer grid of p2. The
+    /// header's printed lines count too: 「上限（パー」 is five characters,
+    /// so the column holds five characters to the line and the header takes
+    /// two lines, as printed, where it took three.
+    #[test]
+    fn a_header_set_on_the_next_page_s_grid_keeps_its_printed_lines() {
+        let pdf = include_bytes!("../../kanpo-parser/tests/data/workbook/case-09.pdf");
+        let doc = xml(&crate::convert(pdf, &[]).unwrap());
+        let headed = doc.split("<w:tbl>").skip(1).filter(|t| t.contains("上限（パーセント）")).collect::<Vec<_>>();
+        assert_eq!(headed.len(), 2);
+        for t in headed {
+            let grid = t.split("<w:gridCol w:w=\"").skip(1).map(|g| g.split('"').next().unwrap().parse::<usize>().unwrap()).collect::<Vec<_>>();
+            let margin = t.split("<w:tblCellMar>").nth(1).and_then(|m| m.split("<w:left w:w=\"").nth(1)).map(|m| m.split('"').next().unwrap().parse::<usize>().unwrap()).unwrap();
+            // The two last columns hold 「上限（パー」 and 「下限（パー」.
+            for w in &grid[grid.len() - 2..] {
+                assert!(w - 2 * margin >= 5 * 160, "{grid:?} {margin}");
+            }
+        }
+    }
+
+    /// No.11 item 4: the 注 after the table, inside the frame that starts in
+    /// the table, stands two points inside the frame (the page sets it level
+    /// with the table, the frame two points outside), not on its dashes.
+    #[test]
+    fn text_after_a_framed_table_stands_inside_the_frame() {
+        let p = Paragraph::new().indent(Some(480), Some(docx_rs::SpecialIndentType::Hanging(160)), None, None);
+        let p = frame_tail(p, 2, false, Inset { before: 320, after: 160 });
+        let indent = p.property.indent.clone().unwrap();
+        assert_eq!((indent.start, indent.end), (Some(520), Some(200)));
+        let mut out = std::io::Cursor::new(Vec::new());
+        Docx::new().add_paragraph(p).build().pack(&mut out).unwrap();
+        let doc = xml(&out.into_inner());
+        assert!(doc.contains("<w:left w:val=\"dashed\" w:space=\"2\""), "{doc}");
+        assert!(doc.contains("<w:right w:val=\"dashed\" w:space=\"2\""), "{doc}");
+        // Text further in keeps its place and its distance to the frame.
+        let p = frame_tail(Paragraph::new().indent(Some(800), None, None, None), 2, true, Inset { before: 320, after: 0 });
+        assert_eq!(p.property.indent.clone().unwrap().start, Some(800));
     }
 
     /// No.11 table 4: a dashed frame starts in the middle of the table, at the
@@ -4348,15 +4406,17 @@ mod tests {
         // draws one straight dashed line beside the framed rows and the 注
         // (frame 88.5pt, table 91pt). The table is indented two characters
         // and ends one before the column; the 注 starts two characters in,
-        // so its left border stands at its text and its right one a
-        // character in.
+        // level with the table, where the frame stands. Audit 6-b row 3:
+        // the page sets the 注 2.6pt inside the frame, so it moves two
+        // points in at both sides and its borders stay at the table's
+        // edges, two points out from its text.
         let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf"), &[]).unwrap());
         for note in [">注　七一〇<", ">注　九<"] {
             let at = doc.find(note).unwrap();
             let p = &doc[doc[..at].rfind("<w:p ").unwrap()..at];
-            assert!(p.contains("<w:ind w:left=\"480\" w:right=\"160\" w:hanging=\"160\" />"), "{p}");
-            assert!(p.contains("<w:left w:val=\"dashed\" w:space=\"0\""), "{p}");
-            assert!(p.contains("<w:right w:val=\"dashed\" w:space=\"0\""), "{p}");
+            assert!(p.contains("<w:ind w:left=\"520\" w:right=\"200\" w:hanging=\"160\" />"), "{p}");
+            assert!(p.contains("<w:left w:val=\"dashed\" w:space=\"2\""), "{p}");
+            assert!(p.contains("<w:right w:val=\"dashed\" w:space=\"2\""), "{p}");
         }
         let framed = table_geometry(&doc).into_iter().filter(|t| t.3 == [2106, 3912]).map(|t| (t.0, t.1)).collect::<Vec<_>>();
         assert_eq!(framed, [(6018, Some(320)), (6018, Some(320))]);

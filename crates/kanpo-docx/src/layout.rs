@@ -346,8 +346,10 @@ impl<'a> Layout<'a> {
     /// the fragment goes on in the next one). A cell of the fragment's last
     /// row may go on too: it spells the start of its cell of `t`. A table
     /// whose header was set on the grid of its next page
-    /// ([`Layout::register_origin`]) opens as that header did.
-    fn opening(&self, t: &NestedTable) -> Option<(&'a Table, &'a kanpo_parser::trace::PageTrace, usize)> {
+    /// ([`Layout::register_origin`]) opens as that header did. Only the
+    /// tables of `page` count: two tables of the document may open alike (a
+    /// statement printed twice, once cut short), but not two on one page.
+    fn opening(&self, t: &NestedTable, page: &'a kanpo_parser::trace::PageTrace) -> Option<(&'a Table, usize)> {
         let origin = self.origins.borrow().get(&serde_json::to_string(t).unwrap()).cloned();
         let t = match &origin {
             Some(origin) => origin.as_ref()?,
@@ -355,52 +357,50 @@ impl<'a> Layout<'a> {
         };
         let compact = |s: String| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         let mut found = vec![];
-        for page in self.pages? {
-            for source in page.regions.iter().flat_map(|r| &r.lines).filter_map(|l| l.table.as_ref()) {
-                let own = source.to_nested();
-                let n = own.rows.len();
-                if n == 0 || n > t.rows.len() || source.cells.iter().all(|c| c.text.trim().is_empty()) {
-                    continue;
-                }
-                let merges = t
-                    .merges
-                    .iter()
-                    .filter(|m| m.row < n)
-                    .map(|m| kanpo_parser::model::CellMerge { rowspan: m.rowspan.min(n - m.row), ..*m })
-                    .filter(|m| m.rowspan > 1 || m.colspan > 1)
-                    .collect::<Vec<_>>();
-                // The same merged cells, in whatever order each lists them.
-                let listed = |merges: &[kanpo_parser::model::CellMerge]| merges.iter().map(|m| (m.row, m.col, m.rowspan, m.colspan)).collect::<std::collections::BTreeSet<_>>();
-                if listed(&own.merges) != listed(&merges)
-                    || own.rows.iter().zip(&t.rows).enumerate().any(|(r, (a, b))| {
-                        a.len() != b.len()
-                            || a.iter().zip(b).any(|(a, b)| {
-                                let (a, b) = (compact(a.iter().map(|r| r.text.as_str()).collect()), (b.iter().any(|r| r.table.is_some()), compact(b.iter().map(|r| r.text.as_str()).collect())));
-                                b.0 || !(a == b.1 || (r + 1 == n && n < t.rows.len() && !a.is_empty() && b.1.starts_with(&a)))
-                            })
-                    })
-                {
-                    continue;
-                }
-                let mut transposed = source.clone();
-                for c in &mut transposed.cells {
-                    c.x0 = c.y0;
-                    c.x1 = c.y1;
-                }
-                let axis = match (column_edges(source).is_some(), column_edges(&transposed).is_some()) {
-                    (true, _) => Some(0),
-                    (false, true) => Some(1),
-                    _ => match (known_edges(source), known_edges(&transposed)) {
-                        (true, false) => Some(0),
-                        (false, true) => Some(1),
-                        _ => None,
-                    },
-                };
-                found.push((source, page, axis));
+        for source in page.regions.iter().flat_map(|r| &r.lines).filter_map(|l| l.table.as_ref()) {
+            let own = source.to_nested();
+            let n = own.rows.len();
+            if n == 0 || n > t.rows.len() || source.cells.iter().all(|c| c.text.trim().is_empty()) {
+                continue;
             }
+            let merges = t
+                .merges
+                .iter()
+                .filter(|m| m.row < n)
+                .map(|m| kanpo_parser::model::CellMerge { rowspan: m.rowspan.min(n - m.row), ..*m })
+                .filter(|m| m.rowspan > 1 || m.colspan > 1)
+                .collect::<Vec<_>>();
+            // The same merged cells, in whatever order each lists them.
+            let listed = |merges: &[kanpo_parser::model::CellMerge]| merges.iter().map(|m| (m.row, m.col, m.rowspan, m.colspan)).collect::<std::collections::BTreeSet<_>>();
+            if listed(&own.merges) != listed(&merges)
+                || own.rows.iter().zip(&t.rows).enumerate().any(|(r, (a, b))| {
+                    a.len() != b.len()
+                        || a.iter().zip(b).any(|(a, b)| {
+                            let (a, b) = (compact(a.iter().map(|r| r.text.as_str()).collect()), (b.iter().any(|r| r.table.is_some()), compact(b.iter().map(|r| r.text.as_str()).collect())));
+                            b.0 || !(a == b.1 || (r + 1 == n && n < t.rows.len() && !a.is_empty() && b.1.starts_with(&a)))
+                        })
+                })
+            {
+                continue;
+            }
+            let mut transposed = source.clone();
+            for c in &mut transposed.cells {
+                c.x0 = c.y0;
+                c.x1 = c.y1;
+            }
+            let axis = match (column_edges(source).is_some(), column_edges(&transposed).is_some()) {
+                (true, _) => Some(0),
+                (false, true) => Some(1),
+                _ => match (known_edges(source), known_edges(&transposed)) {
+                    (true, false) => Some(0),
+                    (false, true) => Some(1),
+                    _ => None,
+                },
+            };
+            found.push((source, axis));
         }
         match &found[..] {
-            &[(source, page, Some(axis))] => Some((source, page, axis)),
+            &[(source, Some(axis))] => Some((source, axis)),
             _ => None,
         }
     }
@@ -417,8 +417,8 @@ impl<'a> Layout<'a> {
     pub fn insets(&self, t: &NestedTable, column: Option<crate::indents::Column>) -> Option<(usize, usize)> {
         let column = column?;
         let page = self.pages?.get(column.page)?;
-        let (source, on, axis) = self.opening(t)?;
-        if !std::ptr::eq(on, page) || axis != column.axis {
+        let (source, axis) = self.opening(t, page)?;
+        if axis != column.axis {
             return None;
         }
         // The table's own first and last rule: the bounds of its cells. The
@@ -595,6 +595,49 @@ impl<'a> Layout<'a> {
             }
         }
         (candidates.len() == 1).then(|| candidates.remove(0))
+    }
+
+    /// The original table whose header `t` was made from on a finer grid
+    /// ([`Layout::register_origin`]), with its page, the axis its columns
+    /// run across, and its cells moved onto the columns of that grid: a
+    /// cell between two bounds of the grid spans the columns between them.
+    /// `None` when that header is not one table of the document or a bound
+    /// of it is not one bound of the grid.
+    pub(crate) fn origin_on_grid(&self, t: &NestedTable) -> Option<(Table, &'a kanpo_parser::trace::PageTrace, usize)> {
+        let key = serde_json::to_string(t).unwrap();
+        let origin = self.origins.borrow().get(&key).cloned()??;
+        let fine = self.derived.borrow().get(&key).cloned()??;
+        let mut found = vec![];
+        for page in self.pages? {
+            for source in page.regions.iter().flat_map(|r| &r.lines).filter_map(|l| l.table.as_ref()).filter(|s| s.to_nested() == origin) {
+                found.push((source, page));
+            }
+        }
+        let [(source, page)] = found[..] else { return None };
+        let mut turned = source.clone();
+        for c in &mut turned.cells {
+            c.x0 = c.y0;
+            c.x1 = c.y1;
+        }
+        let (axis, edges) = match column_edges(source) {
+            Some(edges) => (0, edges),
+            None => (1, column_edges(&turned)?),
+        };
+        let at = |x: f32| {
+            let mut near = fine.iter().enumerate().filter(|(_, f)| (*f - (x - edges[0])).abs() <= 1.).map(|(i, _)| i);
+            match (near.next(), near.next()) {
+                (Some(i), None) => Some(i),
+                _ => None,
+            }
+        };
+        let mut moved = source.clone();
+        moved.cols = fine.len() - 1;
+        for c in &mut moved.cells {
+            let (a, b) = (at(edges[c.col])?, at(edges[c.col + c.colspan])?);
+            (b > a).then_some(())?;
+            (c.col, c.colspan) = (a, b - a);
+        }
+        Some((moved, page, axis))
     }
 
     /// Record that `t` was made from the original table `origin` and the

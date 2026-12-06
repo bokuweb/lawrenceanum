@@ -251,6 +251,11 @@ pub(super) fn printed(layout: &Layout<'_>, t: &NestedTable, axis: usize) -> Opti
             }
         }
     }
+    // A header set on the grid of its next page prints its lines in the
+    // columns of that grid too.
+    if let Some((header, page, along)) = layout.origin_on_grid(t).filter(|o| o.2 == axis) {
+        tables.push(printed_columns(&header, page, along, layout.em.get())?);
+    }
     if axis == 1 {
         for (start, source, page, along) in layout.fragments(t) {
             if start > 0 && along == 1 && edges_down_the_page(source).is_some() {
