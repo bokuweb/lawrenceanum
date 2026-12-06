@@ -571,6 +571,120 @@ mod tests {
         assert_eq!(ruled(&[[99.5, 40., 99.9, 90.], [99.5, 122., 99.9, 170.]], &[], va, vb), Some(false));
         assert_eq!(ruled(&[[108.8, 40., 109.2, 170.]], &[], va, vb), None);
     }
+
+    #[test]
+    fn a_rule_set_with_glyphs_stands_at_the_right_of_a_vertical_line() {
+        // case-03 p2: 「…十人未満の場合」 ends at 571.1 and 「十人」 starts at
+        // 579.1 in a vertical line from 46.0 to 54.0. The rule is set with
+        // 8pt glyphs 5.5 right of the line, stepping 7.4.
+        let (fa, fb) = ([46.0, 459.1, 54.0, 571.1], [46.0, 579.1, 54.0, 595.1]);
+        let run = |from: f64, to: f64, x: f64| {
+            let n = ((to - from - 8.) / 7.5).ceil() as usize;
+            (0..=n).map(|i| from + (to - from - 8.) * i as f64 / n.max(1) as f64).map(|y| ([x, y, x + 8., y + 8.], '娣')).collect::<Vec<_>>()
+        };
+        // It ends with the first Word (571.3) and starts again at the
+        // second (579.2); or runs on across the blank.
+        let stops = [run(459.2, 571.3, 51.5), run(579.2, 595.3, 51.5)].concat();
+        assert_eq!(ruled_at(&[], &stops, fa, fb, true), Some(false));
+        assert_eq!(ruled_at(&[], &run(459.2, 595.3, 51.5), fa, fb, true), Some(true));
+        // The rule of the next line, one line to the left, and the rule of
+        // the line before, one line to the right, are not this line's.
+        assert_eq!(ruled_at(&[], &run(459.2, 595.3, 39.25), fa, fb, true), None);
+        assert_eq!(ruled_at(&[], &run(459.2, 595.3, 63.5), fa, fb, true), None);
+        // Under a line of horizontal type on a turned page the same glyphs
+        // would be the rule of the line before.
+        assert_eq!(ruled(&[], &stops, fa, fb), None);
+    }
+
+    #[test]
+    fn letters_spread_whole_characters_apart_beside_long_words_of_whole_cells_are_measured() {
+        let word = |id: usize, text: &str, raw: &str, x0: f32, x1: f32, y0: f32| Word {
+            id,
+            x0,
+            y0,
+            x1,
+            y1: y0 + 8.,
+            source_box: [x0, y0, x1, y0 + 8.],
+            raw: raw.into(),
+            text: text.into(),
+            status: WordStatus::Used,
+        };
+        let plain = |id: usize, text: &str, x0: f32, x1: f32| word(id, text, text, x0, x1, 156.);
+        let ids = [0, 1, 2, 3];
+        // case-17 p2 「（資　産　の　部）」: brackets tight, 16pt from one
+        // letter to the next in 8pt type.
+        let cells = vec![plain(0, "（資", 89.5, 105.5), plain(1, "産", 113.5, 121.5), plain(2, "の", 129.5, 137.5), plain(3, "部）", 145.5, 161.5)];
+        assert_eq!(lettered_pair(&cells, &ids, &cells[1], &cells[2]), Some(1));
+        // 「（純　資　産　の　部）」 half a character apart: spread to fill a
+        // width, no whole glyphs.
+        let half = vec![plain(0, "（純", 89.5, 105.5), plain(1, "資", 109.5, 117.5), plain(2, "産", 121.5, 129.5), plain(3, "の部）", 133.5, 157.5)];
+        assert_eq!(lettered_pair(&half, &ids, &half[1], &half[2]), None);
+        // One-cell Words alone show no axis; a sign set alone is no letter.
+        assert_eq!(lettered_pair(&cells[1..3], &[1, 2], &cells[1], &cells[2]), None);
+        let signed = vec![plain(0, "郵便番号", 89.5, 121.5), plain(1, "（", 145.5, 153.5), word(2, "－", "\u{E61C}", 161.5, 169.5, 156.), plain(3, "）", 177.5, 185.5)];
+        assert_eq!(lettered_pair(&signed, &ids, &signed[1], &signed[2]), None);
+        assert_eq!(lettered_pair(&signed, &ids, &signed[2], &signed[3]), None);
+        // Words of a second row in the line: the line is not one line of
+        // centres, and no tall bracket stacks the rows.
+        let rows = vec![plain(0, "科目の名称", 89.5, 129.5), plain(1, "年", 145.5, 153.5), plain(2, "月", 169.5, 177.5), word(3, "日まで", "日まで", 145.5, 169.5, 164.)];
+        assert_eq!(lettered_pair(&rows, &ids, &rows[1], &rows[2]), None);
+    }
+
+    #[test]
+    fn two_rows_stacked_inside_a_tall_bracket_are_measured_row_by_row_and_kept_apart() {
+        // case-17 p3: 「第　　　期（　　　　年　　月　　日から」 over
+        // 「年　　月　　日まで）」 before 「損益計算書」: the title's own row
+        // at 298.4, the two rows 4pt above and below it, read one after the
+        // other. 「（」 is the upper half of the tall bracket (U+EAED).
+        let word = |id: usize, text: &str, raw: &str, x0: f32, x1: f32, y0: f32| Word {
+            id,
+            x0,
+            y0,
+            x1,
+            y1: y0 + 8.,
+            source_box: [x0, y0, x1, y0 + 8.],
+            raw: raw.into(),
+            text: text.into(),
+            status: WordStatus::Used,
+        };
+        let title = |open: &str| {
+            vec![
+                word(0, "第", "第", 509., 517., 298.4),
+                word(1, "期", "期", 541., 549., 298.4),
+                word(2, "（", open, 549., 557., 294.4),
+                word(3, "年", "年", 589., 597., 294.4),
+                word(4, "月", "月", 613., 621., 294.4),
+                word(5, "日から", "日から", 637., 669., 294.4),
+                word(6, "年", "年", 589., 597., 302.4),
+                word(7, "月", "月", 613., 621., 302.4),
+                word(8, "日まで）", "日まで）", 637., 669., 302.4),
+                word(9, "損益計算書", "損益計算書", 669., 709., 298.4),
+            ]
+        };
+        let ids = (0..10).collect::<Vec<_>>();
+        let w = title("\u{EAED}");
+        assert_eq!(stacked(&w, &ids).map(|s| s.0), Some(0));
+        // 「第」 and 「期」 stand on the title's own row; the bracket and
+        // 「年」 on the first of the stacked rows.
+        let stack = stacked(&w, &ids).unwrap();
+        assert!(on_own_row(stack, &w[0]) && on_own_row(stack, &w[1]));
+        assert!(!on_own_row(stack, &w[2]) && !on_own_row(stack, &w[3]));
+        // Inside a row: four characters after the bracket, two between
+        // 「年」 and 「月」 of either row.
+        assert_eq!(lettered_pair(&w, &ids, &w[2], &w[3]), Some(4));
+        assert_eq!(lettered_pair(&w, &ids, &w[3], &w[4]), Some(2));
+        assert_eq!(lettered_pair(&w, &ids, &w[6], &w[7]), Some(2));
+        // The second row starts after 「日から」, under the first 「年」.
+        assert_eq!(lane_break(&w, &ids, &w[5], &w[6]), Some(Some(3)));
+        assert_eq!(lane_break(&w, &ids, &w[4], &w[5]), None);
+        assert_eq!(lane_break(&w, &ids, &w[8], &w[9]), None);
+        // Without the tall bracket the rows are not known to be stacked (a
+        // label wrapped onto two rows beside a Word set between them).
+        let plain = title("（");
+        assert_eq!(stacked(&plain, &ids), None);
+        assert_eq!(lettered_pair(&plain, &ids, &plain[3], &plain[4]), None);
+        assert_eq!(lane_break(&plain, &ids, &plain[5], &plain[6]), None);
+    }
 }
 
 /// The original rectangle of a Word in the glyph frame. Poppler reports a
@@ -749,17 +863,29 @@ pub(crate) struct LineGap {
 /// Whether a rule set beside a line runs on across the space between two
 /// Words that follow each other on it, given the boxes `fa` and `fb` of the
 /// Words' own glyphs (as [`filled`] takes them), what the page paints, and
-/// the glyphs it sets with their text. A rule beside the line stands under
-/// a horizontal line or at the left of a vertical one: a stroke thinner
-/// than a quarter of the line, at most four tenths of it outside the line
-/// or in its outer quarter, or a run of one private-use glyph repeated
-/// without a break, centred there or up to one line further out (官報 sets
-/// an underline with rule glyphs one line off). `Some(true)` when the rule
+/// the glyphs that may set a rule (`glyphs`: those of one private-use
+/// character, or of a glyph the underline analysis bound to a character as
+/// a piece of its rule), each with its character. A rule beside the line
+/// stands under a horizontal line or at the left of a vertical one (a line
+/// of horizontal type on a page turned a quarter, its baseline at its
+/// left): a stroke thinner than a quarter of the line, at most four tenths
+/// of it outside the line or in its outer quarter, or a run of one such
+/// glyph repeated without a break, centred there or up to one line further
+/// out (官報 sets an underline with rule glyphs one line off). `Some(true)` when the rule
 /// beside the end of the first Word reaches the start of the second;
 /// `Some(false)` when it stops at the first Word's end and another starts at
 /// the second; `None` when either Word has no rule beside it, or the rule
 /// stops elsewhere.
 fn ruled(paint: &[[f64; 4]], glyphs: &[([f64; 4], char)], fa: [f64; 4], fb: [f64; 4]) -> Option<bool> {
+    ruled_at(paint, glyphs, fa, fb, false)
+}
+
+/// [`ruled`], with the side of a vertical line its rule stands at: the left
+/// (a line of horizontal type on a turned page), or with `right` the right,
+/// where vertical writing sets its 傍線 (case-03 p2: rule glyphs of the
+/// vertical font, their boxes centred 0.19 of the line right of it; the
+/// rule at the left of the line is the next line's).
+fn ruled_at(paint: &[[f64; 4]], glyphs: &[([f64; 4], char)], fa: [f64; 4], fb: [f64; 4], right: bool) -> Option<bool> {
     let axis = if fb[1] >= fa[3] { 1 } else { 0 };
     let cross = 1 - axis;
     let (start, end) = (fa[axis + 2], fb[axis]);
@@ -771,7 +897,7 @@ fn ruled(paint: &[[f64; 4]], glyphs: &[([f64; 4], char)], fa: [f64; 4], fb: [f64
     let centre = |m: &[f64; 4]| (m[cross] + m[cross + 2]) / 2.;
     // Under a horizontal line and at the left of a vertical one: a rule
     // on the other side belongs to the line before.
-    let beside = |c: f64, reach: f64| if axis == 0 { c >= hi - em / 4. && c <= hi + reach } else { c <= lo + em / 4. && c >= lo - reach };
+    let beside = |c: f64, reach: f64| if axis == 0 || right { c >= hi - em / 4. && c <= hi + reach } else { c <= lo + em / 4. && c >= lo - reach };
     // Pieces of rules beside the line: (place across the line in tenths of
     // the line, the repeated glyph or none for a stroke, start, end).
     let mut pieces = paint
@@ -781,7 +907,7 @@ fn ruled(paint: &[[f64; 4]], glyphs: &[([f64; 4], char)], fa: [f64; 4], fb: [f64
         .chain(
             glyphs
                 .iter()
-                .filter(|(m, c)| ('\u{E000}'..='\u{F8FF}').contains(c) && beside(centre(m), em) && m[axis + 2] > m[axis])
+                .filter(|(m, _)| beside(centre(m), em) && m[axis + 2] > m[axis])
                 .map(|(m, c)| (((centre(m) - lo) / em * 10.).round() as i64, Some(*c), m[axis], m[axis + 2])),
         )
         .collect::<Vec<_>>();
@@ -822,6 +948,7 @@ pub(crate) fn line_gaps(
     analysis: &Analysis,
     paint: &[Option<Vec<[f64; 4]>>],
     sources: &[kanpo_pdf::Page],
+    rule_glyphs: &[std::collections::BTreeSet<(usize, u32)>],
 ) -> ([String; 3], Vec<LineGap>) {
     let (streams, offsets) = kanpo_parser::media::ruby::offsets(analysis);
     let mut out = Vec::new();
@@ -833,29 +960,38 @@ pub(crate) fn line_gaps(
             let set = |g: &&kanpo_pdf::Glyph| !g.invisible && !(!g.text.is_empty() && g.text.chars().all(char::is_whitespace));
             let glyphs = source.glyphs.iter().filter(set).map(|g| g.bbox).collect::<Vec<_>>();
             let boxes = page.words.iter().map(|w| w.source_box.map(f64::from)).collect::<Vec<_>>();
-            // The glyphs set as one private-use character, with it: a rule
-            // set beside a line is a run of one of them ([`ruled`]).
+            // The glyphs that may set a rule beside a line ([`ruled`]), each
+            // with its one character: a private-use character, or a glyph
+            // the underline analysis bound to a character as a piece of its
+            // rule (官報 also sets the rule with a glyph that carries the
+            // text of an ordinary character).
+            let certified = rule_glyphs.get(pi);
             let signs = source
                 .glyphs
                 .iter()
                 .filter(set)
                 .filter_map(|g| {
                     let mut text = g.text.chars();
-                    Some((g.bbox, text.next().filter(|_| text.next().is_none())?))
-                })
-                .collect::<Vec<_>>();
-            (paint, glyphs, kanpo_pdf::bbox::display_boxes(source, &boxes), signs)
+                    let c = text.next().filter(|_| text.next().is_none())?;
+                    (('\u{E000}'..='\u{F8FF}').contains(&c) || certified.is_some_and(|r| r.contains(&(g.font, g.cid)))).then_some((g.vertical, (g.bbox, c)))
+                });
+            // Rule glyphs of a vertical font set a 傍線 at the right of a
+            // vertical line; any other rule stands under its line.
+            let (upright, signs): (Vec<_>, Vec<_>) = signs.partition(|(vertical, _)| *vertical);
+            let side = |s: Vec<(bool, ([f64; 4], char))>| s.into_iter().map(|(_, g)| g).collect::<Vec<_>>();
+            (paint, glyphs, kanpo_pdf::bbox::display_boxes(source, &boxes), side(signs), side(upright))
         });
         let empty = |a: &Word, b: &Word| {
-            ink.as_ref().is_some_and(|(paint, glyphs, boxes, _)| {
+            ink.as_ref().is_some_and(|(paint, glyphs, boxes, _, _)| {
                 let own = |w: &Word| boxes.get(w.id).copied().flatten();
                 own(a).zip(own(b)).is_some_and(|(fa, fb)| !filled(paint, glyphs, fa, fb))
             })
         };
         let rule = |a: &Word, b: &Word| {
-            let (paint, _, boxes, signs) = ink.as_ref()?;
+            let (paint, _, boxes, signs, upright) = ink.as_ref()?;
             let own = |w: &Word| boxes.get(w.id).copied().flatten();
-            ruled(paint, signs, own(a)?, own(b)?)
+            let (fa, fb) = (own(a)?, own(b)?);
+            ruled(paint, signs, fa, fb).or_else(|| ruled_at(&[], upright, fa, fb, true))
         };
         let mut runs = |ids: &[usize]| {
             // Each blank found, and whether its space is known to be empty.
@@ -867,6 +1003,7 @@ pub(crate) fn line_gaps(
             // between its neighbours).
             let mut rescued = false;
             let spread = one_glyph_gaps(&page.words, ids);
+            let stack = stacked(&page.words, ids);
             for (k, pair) in ids.windows(2).enumerate() {
                 let (Some(a), Some(b)) = (page.words.get(pair[0]), page.words.get(pair[1])) else {
                     continue;
@@ -896,6 +1033,23 @@ pub(crate) fn line_gaps(
                 // spread across its cell) are not a label and its text.
                 // A line set one glyph per Word on whole glyph steps is
                 // measured by its glyphs (`one_glyph_gaps`).
+                // Two Words of the title's own row beside the stacked rows
+                // (「第」「期」 before the bracket) stay as the parser wrote
+                // them: their blank is not told apart from a spread word.
+                if stack.is_some_and(|s| on_own_row(s, a) && on_own_row(s, b)) {
+                    continue;
+                }
+                // The second of two rows stacked in the line starts here:
+                // the two are kept apart by the blank the first row sets
+                // before the Word `b` stands under, or by one.
+                if let Some(above) = lane_break(&page.words, ids, a, b) {
+                    let lead = above
+                        .and_then(|id| offsets.get(&(pi, id)))
+                        .and_then(|&(f, p)| found.iter().find(|(g, _): &&(LineGap, bool)| g.field == f && g.position == p))
+                        .map_or(1, |(g, _)| g.spaces.max(1));
+                    found.push((LineGap { field, position: next, spaces: lead, before, after, ruled: None }, true));
+                    continue;
+                }
                 let width = |n: usize| if n == 0 { 0 } else { blank_width(&page.words, ids, a, b) };
                 let spaces = match &spread {
                     Some(gaps) => Some(gaps[k]),
@@ -911,6 +1065,14 @@ pub(crate) fn line_gaps(
                         // emptiness (a rule between a label and its amount).
                         .or_else(|| {
                             let n = spaced_pair(&page.words, ids, a, b).filter(|&n| n == 0 || empty(a, b))?;
+                            rescued |= n > 0;
+                            Some(n)
+                        })
+                        // The same between two letters of a word spread
+                        // one character apart, the line's long Words being
+                        // parts of it (D21).
+                        .or_else(|| {
+                            let n = lettered_pair(&page.words, ids, a, b).filter(|&n| n == 0 || empty(a, b))?;
                             rescued |= n > 0;
                             Some(n)
                         })
@@ -935,9 +1097,10 @@ pub(crate) fn line_gaps(
                         found.push((LineGap { field, position: next, spaces, before, after, ruled: rule(a, b) }, empty(a, b)))
                     }
                     Some(_) => return,
-                    // Letters spread one per Word (「（資　産　の　部）」): a
-                    // blank between two square Words has no measurable axis,
-                    // so the line's blanks are not all known. Keep none.
+                    // Letters spread to fill a width (「（純　資　産　の　部）」
+                    // half a character apart) or two square Words with no
+                    // measurable axis: the line's blanks are not all known.
+                    // Keep none.
                     // A sign set alone (`sign`) is no letter of such a word:
                     // the blank beside it stays as the parser wrote it and
                     // the line keeps its other blanks.
@@ -1215,7 +1378,7 @@ fn one_glyph_gaps(words: &[Word], ids: &[usize]) -> Option<Vec<usize>> {
 /// Words show no axis themselves, letters spread to fill a width stand no
 /// whole glyphs apart, and the blank beside a sign set alone (`sign`) stays
 /// as the parser wrote it. A line whose long Words are all whole cells
-/// (「（資」「産」「の」「部）」) keeps none of its blanks, as before.
+/// (「（資」「産」「の」「部）」) is measured by [`lettered_pair`].
 fn spaced_pair(words: &[Word], ids: &[usize], a: &Word, b: &Word) -> Option<usize> {
     if !square(a) || !square(b) || sign(a) || sign(b) {
         return None;
@@ -1245,6 +1408,128 @@ fn spaced_pair(words: &[Word], ids: &[usize], a: &Word, b: &Word) -> Option<usiz
     }
     let n = (fb[axis] - fa[axis + 2]) / em;
     (n > -0.2 && (n - n.round()).abs() <= 0.2).then(|| (n.round().max(0.) as usize).min(4))
+}
+
+/// The blank between two one-cell Words of a line any of whose Words shows
+/// the axis (D21: 「（資」「産」「の」「部）」 set one character apart inside
+/// tight brackets): [`spaced_pair`] with the long Word free to be whole
+/// character cells, a part of the spread word itself. The line still stands
+/// on one line of centres, or stacks two rows inside a tall bracket and the
+/// pair shares one of them, and the two Words stand a whole number of their
+/// glyph size apart, four at most; letters spread to fill a width (「（純　資
+/// 産　の　部）」 half a character apart) stand no whole glyphs apart. The
+/// half of a tall bracket stands in its cell like a letter (「（　　　　年」).
+fn lettered_pair(words: &[Word], ids: &[usize], a: &Word, b: &Word) -> Option<usize> {
+    if !square(a) || !square(b) || (sign(a) && !bracket(a)) || (sign(b) && !bracket(b)) {
+        return None;
+    }
+    let line = ids
+        .iter()
+        .map(|&id| words.get(id).filter(|w| w.id == id && w.status == WordStatus::Used))
+        .collect::<Option<Vec<_>>>()?;
+    let frames = line.iter().map(|w| glyph_frame(w)).collect::<Vec<_>>();
+    let (fa, fb) = (glyph_frame(a), glyph_frame(b));
+    let size = |f: &[f32; 4], i: usize| f[i + 2] - f[i];
+    let centre = |f: &[f32; 4], i: usize| (f[i] + f[i + 2]) / 2.;
+    let shown = |axis: usize| frames.iter().any(|f| size(f, axis) > 1.5 * size(f, 1 - axis));
+    let axis = match (shown(0), shown(1)) {
+        (true, false) => 0,
+        (false, true) => 1,
+        _ => return None,
+    };
+    let em = size(&fa, axis).min(size(&fb, axis));
+    // The line stands on one line of centres. A line that stacks two rows
+    // inside a tall bracket ([`stacked`]) is measured row by row: the pair
+    // shares a row that shows the axis itself.
+    let in_row = |f: &[f32; 4]| (centre(f, 1 - axis) - centre(&fa, 1 - axis)).abs() <= 0.3 * em;
+    let one_row = frames.iter().all(in_row);
+    let own_row = || in_row(&fb) && frames.iter().any(|f| in_row(f) && size(f, axis) > 1.5 * size(f, 1 - axis)) && stacked(words, ids).is_some();
+    if em <= 0. || !(one_row || own_row()) {
+        return None;
+    }
+    let n = (fb[axis] - fa[axis + 2]) / em;
+    (n > -0.2 && (n - n.round()).abs() <= 0.2).then(|| (n.round().max(0.) as usize).min(4))
+}
+
+/// The two rows a line stacks about its own row inside a tall bracket (a
+/// form title's 「　年　月　日から」 over 「　年　月　日まで」 between
+/// 「第　期（」 and 「）損益計算書」, read one after the other; D12):
+/// `(axis, [first row, second row])` as centres across the axis. The line
+/// shows one axis; a Word of it is the opening half of a tall bracket the
+/// source sets with a private-use glyph, on the first row; every Word stands
+/// on the first row, on a second row after it (below in horizontal text, to
+/// the left in vertical text), or on the line's own row half way between
+/// them, which holds a Word. A label wrapped onto two rows beside a Word set
+/// between them has no such bracket.
+fn stacked(words: &[Word], ids: &[usize]) -> Option<(usize, [f32; 2])> {
+    let line = ids
+        .iter()
+        .map(|&id| words.get(id).filter(|w| w.id == id && w.status == WordStatus::Used))
+        .collect::<Option<Vec<_>>>()?;
+    let frames = line.iter().map(|w| glyph_frame(w)).collect::<Vec<_>>();
+    let size = |f: &[f32; 4], i: usize| f[i + 2] - f[i];
+    let centre = |f: &[f32; 4], i: usize| (f[i] + f[i + 2]) / 2.;
+    let shown = |axis: usize| frames.iter().any(|f| size(f, axis) > 1.5 * size(f, 1 - axis));
+    let axis = match (shown(0), shown(1)) {
+        (true, false) => 0,
+        (false, true) => 1,
+        _ => return None,
+    };
+    let cross = 1 - axis;
+    let open = line.iter().zip(&frames).find(|(w, _)| sign(w) && compact(&w.text) == "（")?.1;
+    let (first, em) = (centre(open, cross), size(open, cross));
+    let on = |f: &[f32; 4], row: f32| (centre(f, cross) - row).abs() <= 0.2 * em;
+    // Rows follow each other downwards in horizontal text and leftwards in
+    // vertical text.
+    let after = |f: &[f32; 4]| if axis == 0 { centre(f, cross) - first } else { first - centre(f, cross) };
+    let step = frames.iter().map(after).fold(0., f32::max);
+    if em <= 0. || !(0.7 * em..=1.6 * em).contains(&step) {
+        return None;
+    }
+    let second = if axis == 0 { first + step } else { first - step };
+    let own = (first + second) / 2.;
+    (frames.iter().any(|f| on(f, own)) && frames.iter().any(|f| on(f, second)) && frames.iter().all(|f| on(f, first) || on(f, second) || on(f, own)))
+        .then_some((axis, [first, second]))
+}
+
+/// Whether a Word stands on the line's own row, half way between the two
+/// rows it stacks ([`stacked`]).
+fn on_own_row((axis, [first, second]): (usize, [f32; 2]), w: &Word) -> bool {
+    let f = glyph_frame(w);
+    let cross = 1 - axis;
+    let em = f[cross + 2] - f[cross];
+    ((f[cross] + f[cross + 2]) / 2. - (first + second) / 2.).abs() <= 0.2 * em
+}
+
+/// Whether `b` opens the second of the two rows a line stacks ([`stacked`]),
+/// `a` closing the first: `b` starts before `a` ends along the line. Returns
+/// the Word of the first row that starts where `b` does, if one does: the
+/// two stand one above the other.
+fn lane_break(words: &[Word], ids: &[usize], a: &Word, b: &Word) -> Option<Option<usize>> {
+    let (axis, [first, second]) = stacked(words, ids)?;
+    let (fa, fb) = (glyph_frame(a), glyph_frame(b));
+    let cross = 1 - axis;
+    let em = (fa[cross + 2] - fa[cross]).min(fb[cross + 2] - fb[cross]);
+    let on = |f: &[f32; 4], row: f32| ((f[cross] + f[cross + 2]) / 2. - row).abs() <= 0.2 * em;
+    if !on(&fa, first) || !on(&fb, second) || fb[axis] > fa[axis + 2] - 0.5 * em {
+        return None;
+    }
+    Some(
+        ids.iter()
+            .filter_map(|&id| words.get(id))
+            .find(|w| {
+                let f = glyph_frame(w);
+                on(&f, first) && (f[axis] - fb[axis]).abs() <= 0.1 * em
+            })
+            .map(|w| w.id),
+    )
+}
+
+/// A one-cell Word that is a bracket the source sets with a private-use
+/// glyph (the half of a tall bracket around two stacked rows, D12): it
+/// stands in its character cell like a letter, unlike a sign set alone.
+fn bracket(w: &Word) -> bool {
+    matches!(compact(&w.text).as_str(), "（" | "）")
 }
 
 /// Whether another used Word overlaps the space between `a` and `b`.
