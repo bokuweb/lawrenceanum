@@ -90,13 +90,13 @@ pub(crate) fn write_documents(
     let signature_leading = crate::formalities::apply(analysis, &mut documents);
     // The page's paint is read through a binding of its own: the one the
     // writer uses binds the documents after their lines are split.
-    let indents = crate::indents::Indents::new(
+    let mut indents = crate::indents::Indents::new(
         analysis,
         &documents,
         source_styles.rules(),
         source_styles.bind(&documents).paint(),
     );
-    indents.split(&mut documents);
+    indents.split(&mut documents, width);
     layout.set_centred(indents.centred());
     for (field, expected) in fields.into_iter().zip(&original) {
         let bag = |s: &str| {
@@ -161,6 +161,9 @@ pub(crate) fn write_documents(
                 let size=styles.paragraph_font(Field::Paragraph,&text);
                 if let Some(size)=size{p=p.size(size);}
                 p=styles.indent_paragraph(p,Field::Paragraph,&text,size.unwrap_or_else(||styles.default_font()));
+                if let Some(end) = styles.tab_stop(Field::Paragraph, size.unwrap_or_else(|| styles.default_font())) {
+                    p = p.add_tab(docx_rs::Tab::new().val(docx_rs::TabValueType::Right).pos(width - end));
+                }
                 if centred { p = p.align(AlignmentType::Center); }
                 for (text, underline) in line {
                     p = styles.add_word_runs(p, Field::Paragraph, &text, underline, *first, 1.);
@@ -2938,21 +2941,16 @@ mod tests {
             ppr.contains("<w:jc w:val=\"right\" />") && ppr.contains(&format!("w:right=\"{}\"", em * 160))
         };
         // Case 03: the date heads the column and the signer stands two em
-        // above its foot in the same original line; the note 「（傍線部分は改正
-        // 部分）」 ends one em above it. The column end is shown by a single
-        // wrapped line.
+        // above its foot in the same original line, written as one paragraph
+        // with a tab (`a_date_and_signer_printed_on_one_line_are_one_word_paragraph`,
+        // case 01 the same with three em); the note 「（傍線部分は改正部分）」
+        // ends one em above it. The column end is shown by a single wrapped
+        // line.
         let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-03.pdf"));
-        let i = ps.iter().position(|p| p.1 == "令和八年十月二十二日").unwrap();
+        let i = ps.iter().position(|p| p.1 == "令和八年十月二十二日厚生労働大臣　上野賢一郎").unwrap();
         assert!(ps[i].0.contains("w:left=\"320\"") && !ps[i].0.contains("w:jc"));
-        assert_eq!(ps[i + 1].1, "厚生労働大臣　上野賢一郎");
-        assert!(end(&ps[i + 1].0, 2), "{}", ps[i + 1].0);
         let note = ps.iter().find(|p| p.1 == "（傍線部分は改正部分）").unwrap();
         assert!(end(&note.0, 1), "{}", note.0);
-        // Case 01: the same with the signer three em above the foot.
-        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf"));
-        let i = ps.iter().position(|p| p.1 == "令和八年九月十五日").unwrap();
-        assert_eq!(ps[i + 1].1, "環境大臣　石原　宏高");
-        assert!(end(&ps[i + 1].0, 3), "{}", ps[i + 1].0);
         // Case 13: the signer, set between the short lines of the
         // promulgation and sharing a row with none, is no column of its own.
         let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-13.pdf"));
@@ -2966,11 +2964,47 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(!hosts.is_empty());
         assert!(hosts.iter().all(|p| !p.0.contains("w:jc")), "{hosts:?}");
-        // Case 10-listed-1: the parser reads the signer as a region of its
-        // own; it is measured from the column above it.
-        let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-1.pdf"));
-        let signer = ps.iter().find(|p| p.1 == "厚生労働大臣　上野賢一郎").unwrap();
-        assert!(end(&signer.0, 2), "{}", signer.0);
+    }
+
+    #[test]
+    fn a_date_and_signer_printed_on_one_line_are_one_word_paragraph() {
+        // The page sets the date at the head of a column and the signer
+        // toward its foot in the same line: one Word paragraph, the signer
+        // after a tab, ending at a right tab stop as many em before the end
+        // of the text area as the signer ends before the foot (8pt: 160
+        // twips an em).
+        let one_line = |pdf: &[u8], date: &str, signer: &str, em: usize| {
+            let doc = xml(&crate::convert(pdf, &[]).unwrap());
+            let page = doc.split_once("<w:pgSz w:w=\"").and_then(|(_, r)| r.split_once('"')).unwrap().0;
+            let width = page.parse::<usize>().unwrap() - 2 * 1701;
+            let p = doc.split("</w:p>").find(|p| p.contains(&format!(">{date}"))).unwrap_or_else(|| panic!("{date}"));
+            let (ppr, body) = p.split_once("</w:pPr>").unwrap();
+            let text = body
+                .replace("<w:tab />", "<w:t xml:space=\"preserve\">\t</w:t>")
+                .split("<w:t xml:space=\"preserve\">")
+                .skip(1)
+                .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
+                .collect::<String>();
+            assert_eq!(text, format!("{date}\t{signer}"));
+            let stop = format!("<w:tab w:val=\"right\" w:pos=\"{}\" />", width - em * 160);
+            assert!(ppr.contains(&stop) && !ppr.contains("w:jc"), "{date}: {ppr}");
+            doc
+        };
+        one_line(include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf"), "令和八年九月十五日", "環境大臣　石原　宏高", 3);
+        one_line(include_bytes!("../../kanpo-parser/tests/data/workbook/case-03.pdf"), "令和八年十月二十二日", "厚生労働大臣　上野賢一郎", 2);
+        // Case 10 reads the signer as a line of its own, case 10-listed-1 as
+        // a region of its own: the page still sets it in the date's line.
+        one_line(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10.pdf"), "令和八年五月二十一日", "厚生労働大臣　上野賢一郎", 3);
+        one_line(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-1.pdf"), "令和八年十月十三日", "厚生労働大臣　上野賢一郎", 2);
+        // Case 17: the second signer stands in a line of its own.
+        let doc = one_line(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"), "令和八年九月十六日", "内閣総理大臣　高市　早苗", 2);
+        let ps = all_paragraphs(&doc);
+        let i = ps.iter().position(|(_, t)| t.starts_with("令和八年九月十六日")).unwrap();
+        assert_eq!(ps[i + 1].1.chars().filter(|c| !c.is_whitespace()).collect::<String>(), "財務大臣片山さつき");
+        // A promulgation sets the date and the signer in lines of their own:
+        // two paragraphs, as `promulgation_seal_date_and_signature_have_independent_word_paragraphs` pins.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-08.pdf"), &[]).unwrap());
+        assert!(!doc.contains("<w:tab w:val=\"right\""));
     }
 
     #[test]
@@ -3067,18 +3101,19 @@ mod tests {
             })
             .collect::<Vec<_>>();
         // The date heads the column and the first signer stands at its foot
-        // in the same original line: two paragraphs, as for the second signer.
-        let i = ps.iter().position(|s| s == "令和八年九月十六日").unwrap();
-        assert_eq!(ps[i + 1], "内閣総理大臣　高市　早苗");
+        // in the same original line: one paragraph, the signer after a tab
+        // (`a_date_and_signer_printed_on_one_line_are_one_word_paragraph`).
+        // The second signer has a line of its own.
+        let i = ps.iter().position(|s| s == "令和八年九月十六日内閣総理大臣　高市　早苗").unwrap();
         assert_eq!(
-            ps[i + 2]
+            ps[i + 1]
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect::<String>(),
             "財務大臣片山さつき"
         );
-        assert_eq!(ps[i + 3], "株式会社国際協力銀行の会計に関する命令");
-        assert_eq!(ps[i + 4], "（目的）");
+        assert_eq!(ps[i + 2], "株式会社国際協力銀行の会計に関する命令");
+        assert_eq!(ps[i + 3], "（目的）");
         assert!(
             ps.iter().any(|p| p.starts_with("一　財務諸表　貸借対照表")),
             "the two original eight-point gaps separate the item, defined term, and definition"
@@ -3819,11 +3854,17 @@ mod tests {
         // case-17 p2–13 are turned too, set in two columns: each
         // 「（単位：百万円）」 still ends one em before the end of its own
         // column, and a line of the left column is not measured from the
-        // paper's frame.
+        // paper's frame. Three of them share the line of their 「第１号様式」
+        // heading: they follow it after a tab, the right tab stop one em
+        // before the end of the landscape text area (16838 − 2 × 1701).
         let ps = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"));
         let units = ps.iter().filter(|p| p.1 == "（単位：百万円）").collect::<Vec<_>>();
-        assert_eq!(units.len(), 15);
+        assert_eq!(units.len(), 12);
         assert!(units.iter().all(|p| right(&p.0, 160)), "{units:?}");
+        let headed = ps.iter().filter(|p| p.1.starts_with('第') && p.1.ends_with("（単位：百万円）")).collect::<Vec<_>>();
+        assert_eq!(headed.len(), 3, "{headed:?}");
+        let stop = format!("<w:tab w:val=\"right\" w:pos=\"{}\" />", 16838 - 2 * 1701 - 160);
+        assert!(headed.iter().all(|p| p.0.contains(&stop) && !p.0.contains("w:jc")), "{headed:?}");
     }
 
     #[test]
