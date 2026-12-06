@@ -91,6 +91,7 @@ fn joined(a: &Table, b: &Table, layout: &Layout<'_>) -> Option<Table> {
     }));
     out.seams.extend(b.seams.iter().map(|r| r + offset));
     layout.register_columns(&plain_table(&out), fine);
+    layout.register_origin(&plain_table(&out), ap);
     Some(out)
 }
 

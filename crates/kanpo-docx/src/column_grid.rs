@@ -9,8 +9,12 @@
 //!
 //! Word gives a table another width than the page does and its own cell
 //! margins. Where its columns still hold every printed line, the cells
-//! break as printed. Where they do not, the printed shares are used only
-//! when they make the table no longer than equal shares do.
+//! break as printed. Where they do not, the grid is fitted to the printed
+//! lines ([`fitted`]): each column keeps the characters of its longest
+//! line and only the room beyond them is scaled, for tables read across
+//! the page too. Where the width cannot hold the lines at all, the printed
+//! shares are used only when they make the table no longer than equal
+//! shares do.
 use super::{column_edges, scale_columns, supports_prefix, Layout};
 use kanpo_parser::{
     model::NestedTable,
@@ -43,6 +47,19 @@ fn drawn(rules: &[HRule], y: f32, x0: f32, x1: f32) -> bool {
     reach >= x1 - 1.
 }
 
+/// Whether the page draws a rule within `near` of height `y` over `x0` to
+/// `x1`, less `near` at both ends.
+fn drawn_near(rules: &[HRule], y: f32, near: f32, x0: f32, x1: f32) -> bool {
+    let at = rules.iter().filter(|h| (h.y - y).abs() <= near).copied().collect::<Vec<_>>();
+    drawn(&at, y, x0 + near, x1 - near)
+}
+
+/// How far a bound the parser gives a table may stand from the rule it
+/// names: the parser sets a bound between the table's own rule and the
+/// dashed frame drawn two points outside it, at a third of the way from
+/// either.
+const FRAME_PULL: f32 = 1.5;
+
 /// The column bounds of `source` where each is a rule the page draws along
 /// every cell it bounds. A table cut at the end of its tier has an end no
 /// rule closes: the cut is not the place of a column rule.
@@ -55,34 +72,283 @@ fn ruled_edges(source: &Table, rules: &[HRule]) -> Option<Vec<f32>> {
         .then_some(edges)
 }
 
-/// The longest printed line of a column's own cells and the size of its
-/// largest glyph across the line.
-#[derive(Clone, Copy)]
-struct Printed {
+/// The column bounds of `source`, each moved to the one rule the page draws
+/// along its cells within [`FRAME_PULL`] of it. Of two such rules at the
+/// first or last bound, the frame is the outer and the table's own the
+/// inner one. `None` when a bound has no such rule, or an inner bound two.
+fn rules_at_edges(source: &Table, rules: &[HRule]) -> Option<Vec<f32>> {
+    let edges = edges_down_the_page(source)?;
+    let last = edges.len() - 1;
+    let moved = edges
+        .iter()
+        .enumerate()
+        .map(|(k, &edge)| {
+            let mut found: Vec<f32> = vec![];
+            for h in rules.iter().filter(|h| (h.y - edge).abs() <= FRAME_PULL) {
+                if found.iter().all(|y| (y - h.y).abs() > 0.3)
+                    && source
+                        .cells
+                        .iter()
+                        .filter(|c| c.col == k || c.col + c.colspan == k)
+                        .all(|c| drawn_near(rules, h.y, 0.3, c.x0 + FRAME_PULL, c.x1 - FRAME_PULL))
+                {
+                    found.push(h.y);
+                }
+            }
+            match &found[..] {
+                &[y] => Some(y),
+                [_, _, ..] if k == 0 => found.into_iter().reduce(f32::max),
+                [_, _, ..] if k == last => found.into_iter().reduce(f32::min),
+                _ => None,
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    moved.windows(2).all(|p| p[1] > p[0]).then_some(moved)
+}
+
+/// The column bounds of a box of one row with a cell broken at the foot of
+/// its tier, which goes on at the head of the next line (the line to the
+/// left). Either the last cell is broken: the cells before it stand in one
+/// line between rules, it begins at the rule that ends them, runs to the
+/// foot of the column with no rule to close it, and ends at the first rule
+/// the page draws across the next line. Or the first cell is: it begins at
+/// the last rule across its line, and goes on from the head of the next
+/// line, with no rule before the one that begins the other cells there.
+/// The broken cell is as long as its two pieces together, so the bounds
+/// are given as if the box stood in one line.
+///
+/// Returned with the column of the broken cell. The parser bounds that
+/// cell by both lines and the whole column, which are not rules: its
+/// length counts only with a closed box as long ([`closed_box`]).
+fn broken_box_edges(source: &Table, rules: &[HRule]) -> Option<(Vec<f32>, usize)> {
+    if source.rows != 1 || source.cols < 2 || source.cells.len() != source.cols {
+        return None;
+    }
+    let mut cells = source.cells.iter().collect::<Vec<_>>();
+    cells.sort_by_key(|c| c.col);
+    if cells.iter().enumerate().any(|(i, c)| c.col != i || c.colspan != 1) {
+        return None;
+    }
+    let same = |a: f32, b: f32| (a - b).abs() <= 1.;
+    // Cells that stand in one line, each between rules, one after another.
+    let in_line = |whole: &[&kanpo_parser::trace::TableCell]| {
+        whole.iter().all(|c| same(c.x0, whole[0].x0) && same(c.x1, whole[0].x1) && drawn(rules, c.y0, c.x0, c.x1) && drawn(rules, c.y1, c.x0, c.x1))
+            && whole.windows(2).all(|p| same(p[0].y1, p[1].y0))
+    };
+    // The rules across the line from `x0` to `x1` between heights `y0` and `y1`.
+    let across = |x0: f32, x1: f32, y0: f32, y1: f32| {
+        rules.iter().filter(move |h| h.y > y0 + 1. && h.y < y1 - 1. && h.x0 >= x0 - 1. && h.x1 <= x1 + 1. && h.x1 - h.x0 >= 0.8 * (x1 - x0)).map(|h| h.y)
+    };
+    let (last, before) = cells.split_last()?;
+    let (first, after) = cells.split_first()?;
+    let (edges, broken) = if in_line(before) && same(last.x1, before[0].x1) && last.x0 < before[0].x0 - 1. && last.y0 < before[0].y0 {
+        let divider = before[before.len() - 1].y1;
+        // Nothing closes the first piece before the foot of the column.
+        if last.y1 <= divider || across(before[0].x0, before[0].x1, divider, last.y1 + 2.).next().is_some() {
+            return None;
+        }
+        let end = across(last.x0, before[0].x0, last.y0, last.y1).reduce(f32::min)?;
+        let mut edges = before.iter().map(|c| c.y0).collect::<Vec<_>>();
+        edges.extend([divider, divider + (last.y1 - divider) + (end - last.y0)]);
+        (edges, source.cols - 1)
+    } else if in_line(after) && same(first.x0, after[0].x0) && first.x1 > after[0].x1 + 1. && first.y1 > after[after.len() - 1].y1 {
+        let divider = after[0].y0;
+        // Nothing begins the second piece after the head of the column.
+        if first.y0 >= divider || across(after[0].x0, after[0].x1, first.y0 - 2., divider).next().is_some() {
+            return None;
+        }
+        let start = across(after[0].x1, first.x1, first.y0, first.y1).reduce(f32::max)?;
+        let mut edges = vec![divider - (first.y1 - start) - (divider - first.y0), divider];
+        edges.extend(after.iter().map(|c| c.y1));
+        (edges, 0)
+    } else {
+        return None;
+    };
+    edges.windows(2).all(|p| p[1] > p[0]).then_some((edges, broken))
+}
+
+/// Whether the document prints a closed box of one row and `cols` cells
+/// whose cell `col` is `length` long, to a point (`pages` with the
+/// `drawn_on` rules of each).
+fn closed_box(pages: &[PageTrace], drawn_on: &[Vec<HRule>], cols: usize, col: usize, length: f32) -> bool {
+    pages.iter().zip(drawn_on).any(|(page, rules)| {
+        page.regions.iter().flat_map(|r| &r.lines).filter_map(|l| l.table.as_ref()).any(|other| {
+            other.rows == 1 && other.cols == cols && ruled_edges(other, rules).is_some_and(|e| (e[col + 1] - e[col] - length).abs() <= 1.)
+        })
+    })
+}
+
+/// The longest printed line of a column's own cells and the size of the
+/// glyphs most of its text is set in.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Printed {
     line: f32,
     em: f32,
 }
 
-/// Per column of `source`, its printed lines from the glyphs the page sets;
-/// `None` for a column without text of its own. Nothing is known when a
-/// glyph of the table has no original bounds.
-fn printed_columns(source: &Table, page: &PageTrace) -> Option<Vec<Option<Printed>>> {
-    let mut columns: Vec<Option<Printed>> = vec![None; source.cols];
+/// Per column of `source`, its printed lines from the glyphs the page sets
+/// along `axis` (0 across the page, 1 down it); `None` for a column without
+/// text of its own. `body` is the size of the document's text in points,
+/// 0 when unknown. Nothing is known when a glyph of the table has no
+/// original bounds.
+fn printed_columns(source: &Table, page: &PageTrace, axis: usize, body: f32) -> Option<Vec<Option<Printed>>> {
+    let mut lines = vec![0f32; source.cols];
+    // Per column, the size and length of each of its words.
+    let mut sizes = vec![vec![]; source.cols];
     for c in source.cells.iter().filter(|c| c.colspan == 1) {
-        let (mut top, mut bottom, mut em) = (f32::MAX, f32::MIN, 0f32);
+        let (mut top, mut bottom) = (f32::MAX, f32::MIN);
         for w in c.words.iter().filter_map(|id| page.words.get(*id)).filter(|w| !w.text.trim().is_empty()) {
             let b = page.original_glyph_bounds(w.id)?;
-            top = top.min(b[1]);
-            bottom = bottom.max(b[3]);
-            em = em.max(b[2] - b[0]);
+            top = top.min(b[axis]);
+            bottom = bottom.max(b[axis + 2]);
+            // A word set sideways in its line (「MHz」 in vertical writing)
+            // is as wide as its letters together and one glyph long.
+            let (across, along) = (b[3 - axis] - b[1 - axis], b[axis + 2] - b[axis]);
+            sizes.get_mut(c.col)?.push((across.min(along), across.max(along)));
         }
-        if bottom > top && em > 0. {
-            let p = columns.get_mut(c.col)?.get_or_insert(Printed { line: 0., em: 0. });
-            p.line = p.line.max(bottom - top);
-            p.em = p.em.max(em);
+        if bottom > top {
+            let line = lines.get_mut(c.col)?;
+            *line = line.max(bottom - top);
         }
     }
-    Some(columns)
+    // The box of a glyph is up to a tenth taller than its em in some
+    // fonts, and differs between them: columns set in about the size of
+    // the table's text are set in that size, and text of about the
+    // document's size in that.
+    let table = crate::indents::body_em(sizes.iter().flatten().copied());
+    let like = |em: f32, to: f32| if to > 0. && (em - to).abs() <= 0.1 * to { to } else { em };
+    Some(
+        lines
+            .into_iter()
+            .zip(sizes)
+            .map(|(line, sizes)| {
+                let em = like(like(crate::indents::body_em(sizes.into_iter())?, table?), body);
+                Some(Printed { line, em }).filter(|p| p.line > 0. && p.em > 0.)
+            })
+            .collect(),
+    )
+}
+
+/// Per column, the longest line and largest glyph any of `tables` prints.
+fn longest(tables: &[Vec<Option<Printed>>]) -> Vec<Option<Printed>> {
+    let cols = tables.iter().map(Vec::len).max().unwrap_or(0);
+    (0..cols)
+        .map(|c| {
+            tables.iter().filter_map(|t| *t.get(c)?).reduce(|a, b| Printed { line: a.line.max(b.line), em: a.em.max(b.em) })
+        })
+        .collect()
+}
+
+/// The printed lines of the columns of `t` along `axis`, over the original
+/// tables that open it and, down the page, its later fragments.
+pub(super) fn printed(layout: &Layout<'_>, t: &NestedTable, axis: usize) -> Option<Vec<Option<Printed>>> {
+    let mut tables = vec![];
+    for page in layout.pages? {
+        for source in page.regions.iter().flat_map(|r| &r.lines).filter_map(|l| l.table.as_ref()).filter(|s| supports_prefix(s, t)) {
+            let along = if column_edges(source).is_some() { 0 } else { 1 };
+            if along == axis {
+                tables.push(printed_columns(source, page, axis, layout.em.get())?);
+            }
+        }
+    }
+    if axis == 1 {
+        for (start, source, page, along) in layout.fragments(t) {
+            if start > 0 && along == 1 && edges_down_the_page(source).is_some() {
+                tables.push(printed_columns(source, page, 1, layout.em.get())?);
+            }
+        }
+    }
+    (!tables.is_empty()).then(|| longest(&tables))
+}
+
+/// The least margin a fitted grid leaves at the sides of a cell, in twips:
+/// a point and a half. With less, the text touches the rules, where the
+/// page leaves it about four points.
+const LEAST_MARGIN: usize = 30;
+
+/// The characters of a column's longest printed line. A line that ends
+/// half a character past a whole one ends in punctuation hung outside the
+/// measure, as Word hangs it.
+fn characters(p: Printed) -> f32 {
+    (p.line / p.em - 0.05).round()
+}
+
+/// The twips a column's longest printed line takes in Word.
+fn needed(p: Printed) -> f32 {
+    characters(p) * p.em * 20.
+}
+
+/// A grid of `width` for columns printed between `edges` (in points) that
+/// holds, in every column, the longest line the page prints in it, where a
+/// grid in the printed shares would not: Word gives the table another
+/// width than the page, and a column a few points narrower loses a
+/// character of every line. The room a column has beyond its longest line
+/// is what the page gives it too, and only that room is scaled, alike in
+/// every column. `None` when the page itself gives a column less than its
+/// line, when `width` leaves the cells less than [`LEAST_MARGIN`] at their
+/// sides, or when it is no narrower than the page.
+fn fitted(edges: &[f32], printed: &[Option<Printed>], width: usize) -> Option<Vec<usize>> {
+    let widths = edges.windows(2).map(|b| (b[1] - b[0]) * 20.).collect::<Vec<_>>();
+    let own = printed.iter().map(|p| p.map_or(0., needed)).collect::<Vec<_>>();
+    // Columns the page prints alike (to half a point) come out alike: each
+    // keeps the longest line of any of them, and so the same room.
+    let alike = |w: f32| widths.iter().zip(&own).filter(|(v, _)| (*v - w).abs() <= 10.).map(|(_, n)| *n).fold(0f32, f32::max);
+    let mut need = vec![];
+    let mut room = vec![];
+    for &printed_width in &widths {
+        let own = alike(printed_width);
+        if own > printed_width + 0.5 {
+            return None;
+        }
+        need.push(own);
+        room.push((printed_width - own).max(0.));
+    }
+    let (needs, rooms) = (need.iter().sum::<f32>(), room.iter().sum::<f32>());
+    let spare = width as f32 - needs;
+    if rooms <= 0. || spare >= rooms {
+        return None;
+    }
+    // Columns printed alike come out alike: each is rounded by itself and
+    // the one with the most room takes what the rounding leaves over.
+    let mut grid = need.iter().zip(&room).map(|(need, room)| (need + room * spare / rooms).round() as usize).collect::<Vec<_>>();
+    let roomiest = (0..grid.len()).max_by(|&a, &b| room[a].total_cmp(&room[b]))?;
+    grid[roomiest] = (grid[roomiest] + width).checked_sub(grid.iter().sum())?;
+    let least = printed.iter().zip(&grid).filter_map(|(p, &w)| Some(w as f32 - needed((*p)?))).reduce(f32::min)?;
+    (least >= (2 * LEAST_MARGIN) as f32 && !grid.contains(&0)).then_some(grid)
+}
+
+/// The side margin of the cells of a table with columns `grid`, where the
+/// margin the page shows (`given`, or Word's own when `None`) would cost a
+/// column a character of its longest printed line: the widest margin with
+/// which every column holds its line, when that is [`LEAST_MARGIN`] or
+/// more. `given` otherwise.
+pub(super) fn margin(printed: &[Option<Printed>], grid: &[usize], given: Option<usize>) -> Option<usize> {
+    let wanted = given.unwrap_or(DEFAULT_MARGIN);
+    if holds(printed, grid, wanted) {
+        return given;
+    }
+    let most = printed
+        .iter()
+        .zip(grid)
+        .filter_map(|(p, &w)| Some(((w as f32 - needed((*p)?)) / 2.).floor()))
+        .reduce(f32::min)?;
+    if most < LEAST_MARGIN as f32 {
+        return given;
+    }
+    let margin = (most as usize).min(wanted);
+    holds(printed, grid, margin).then_some(margin).or(given)
+}
+
+/// The grid of a table whose originals give `grid` in the printed shares of
+/// `edges`: that grid where its columns hold their printed lines, else one
+/// [`fitted`] to them.
+pub(super) fn holding(layout: &Layout<'_>, t: &NestedTable, edges: &[f32], grid: Vec<usize>, width: usize) -> Vec<usize> {
+    let Some(printed) = printed(layout, t, 0).or_else(|| printed(layout, t, 1)).filter(|p| p.len() == grid.len()) else { return grid };
+    let margin = layout.padding(t, width).unwrap_or(DEFAULT_MARGIN);
+    if holds(&printed, &grid, margin) {
+        return grid;
+    }
+    fitted(edges, &printed, width).unwrap_or(grid)
 }
 
 /// The characters of size `em` Word sets to the line in a cell `width`
@@ -97,7 +363,7 @@ fn holds(printed: &[Option<Printed>], grid: &[usize], margin: usize) -> bool {
     printed
         .iter()
         .zip(grid)
-        .all(|(p, &w)| p.is_none_or(|p| held(w, margin, p.em) >= (p.line / p.em).round()))
+        .all(|(p, &w)| p.is_none_or(|p| held(w, margin, p.em) >= characters(p)))
 }
 
 /// The lines the rows of `t` take in columns of `grid`: a paragraph of a
@@ -158,7 +424,9 @@ const DEFAULT_MARGIN: usize = 108;
 pub(super) fn columns(layout: &Layout<'_>, t: &NestedTable, width: usize) -> Option<Vec<usize>> {
     let pages = layout.pages?;
     let rules = layout.rules.borrow();
-    let mut grids = vec![];
+    // Per original: its bounds as the parser gives them, where they stand
+    // on rules or the original is a later fragment, and moved to the rules.
+    let mut bounds = vec![];
     let mut printed = vec![];
     for (i, page) in pages.iter().enumerate() {
         for source in page
@@ -168,24 +436,40 @@ pub(super) fn columns(layout: &Layout<'_>, t: &NestedTable, width: usize) -> Opt
             .filter_map(|l| l.table.as_ref())
             .filter(|source| supports_prefix(source, t))
         {
-            grids.push(scale_columns(&ruled_edges(source, rules.get(i)?)?, width)?);
-            printed.push(printed_columns(source, page)?);
+            let rules = rules.get(i)?;
+            let found = (ruled_edges(source, rules).or_else(|| {
+                let (edges, col) = broken_box_edges(source, rules)?;
+                closed_box(pages, &layout.rules.borrow(), source.cols, col, edges[col + 1] - edges[col]).then_some(edges)
+            }), rules_at_edges(source, rules));
+            if found.0.is_none() && found.1.is_none() {
+                return None;
+            }
+            bounds.push(found);
+            printed.push(printed_columns(source, page, 1, layout.em.get())?);
         }
     }
     for (start, source, page, axis) in layout.fragments(t) {
         if start > 0 && axis == 1 {
             if let Some(edges) = edges_down_the_page(source) {
-                grids.push(scale_columns(&edges, width)?);
-                printed.push(printed_columns(source, page)?);
+                let moved = pages.iter().position(|p| std::ptr::eq(p, page)).and_then(|i| rules_at_edges(source, rules.get(i)?));
+                bounds.push((Some(edges), moved));
+                printed.push(printed_columns(source, page, 1, layout.em.get())?);
             }
         }
     }
-    let grid = grids.first()?.clone();
-    if grids.iter().any(|g| *g != grid) {
-        return None;
-    }
+    // The originals agree on the grid as the parser bounds them, or else
+    // all at the rules themselves.
+    let agreed = |grids: Vec<Vec<usize>>| grids.first().filter(|first| grids.iter().all(|g| g == *first)).cloned();
+    let given = bounds.iter().map(|(given, moved)| scale_columns(given.as_ref().or(moved.as_ref())?, width)).collect::<Option<Vec<_>>>()?;
+    let (grid, edges) = match agreed(given) {
+        Some(grid) => (grid, bounds[0].0.as_ref().or(bounds[0].1.as_ref())?),
+        None => (agreed(bounds.iter().map(|(_, moved)| scale_columns(moved.as_ref()?, width)).collect::<Option<Vec<_>>>()?)?, bounds[0].1.as_ref()?),
+    };
     let margin = layout.padding(t, width).unwrap_or(DEFAULT_MARGIN);
     if printed.iter().all(|p| holds(p, &grid, margin)) {
+        return Some(grid);
+    }
+    if let Some(grid) = fitted(edges, &longest(&printed), width) {
         return Some(grid);
     }
     let cols = grid.len();
@@ -252,6 +536,78 @@ mod tests {
         assert!(!holds(&printed, &[466, 4600, 100], 42));
         // (4400 - 216) twips hold 26 of the 28.
         assert!(!holds(&printed, &[800, 4400, 100], 108));
+    }
+
+    #[test]
+    fn a_bound_set_between_a_frame_and_the_table_s_rule_moves_to_the_rule() {
+        // The first bound stands at 9.1, between a dashed frame at 8 and
+        // the table's own rule at 10; the strip's side is given 1.3 too far
+        // out as well.
+        let mut pulled = strip();
+        for c in &mut pulled.cells {
+            c.x1 = 131.3;
+        }
+        pulled.cells[0].y0 = 8.67;
+        let rules = [rule(8., 100., 132.), rule(10., 100., 130.), rule(50., 100., 130.), rule(120., 100., 130.)];
+        assert_eq!(ruled_edges(&pulled, &rules), None);
+        assert_eq!(rules_at_edges(&pulled, &rules), Some(vec![10., 50., 120.]));
+        // Two rules at an inner bound name no one bound.
+        let double = [rule(10., 100., 130.), rule(49.4, 100., 130.), rule(50.6, 100., 130.), rule(120., 100., 130.)];
+        assert_eq!(rules_at_edges(&strip(), &double), None);
+        // No rule within reach of a bound.
+        assert_eq!(rules_at_edges(&strip(), &rules[..3]), None);
+    }
+
+    #[test]
+    fn a_grid_fitted_to_the_printed_lines_scales_only_the_room_beyond_them() {
+        // Columns of 32, 64, 64 and 168pt printing lines of 3, 7, 7 and 20
+        // characters of 8pt, the last two with hung punctuation.
+        let edges = [83.25, 115.25, 179.25, 243.25, 411.25];
+        let printed = [24., 56., 60., 164.].map(|line| Some(Printed { line, em: 8. }));
+        assert_eq!(printed.map(|p| characters(p.unwrap())), [3., 7., 7., 20.]);
+        // In the printed shares 6178 twips cost every column a character.
+        assert!(!holds(&printed, &[603, 1205, 1206, 3164], 75));
+        let grid = fitted(&edges, &printed, 6178).unwrap();
+        assert_eq!(grid, [545, 1185, 1185, 3263]);
+        // The margin the page shows (75) is cut to what the columns leave.
+        assert_eq!(margin(&printed, &grid, Some(75)), Some(31));
+        assert!(holds(&printed, &grid, 31));
+        // A margin that costs nothing stays; so does one no cut can help.
+        assert_eq!(margin(&printed, &[640, 1280, 1280, 3360], Some(75)), Some(75));
+        assert_eq!(margin(&printed, &[400, 1205, 1206, 3164], Some(75)), Some(75));
+        // Word's own margin (none declared) is cut the same way.
+        assert_eq!(margin(&printed, &grid, None), Some(31));
+        // No fit where the lines alone need more than the width, and none
+        // needed where Word's table is as wide as the page's.
+        assert_eq!(fitted(&edges, &printed, 5930), None);
+        assert_eq!(fitted(&edges, &printed, 6560), None);
+    }
+
+    #[test]
+    fn a_broken_box_is_as_long_as_its_two_pieces() {
+        let cell = |col: usize, x0: f32, x1: f32, y0: f32, y1: f32| TableCell { row: 0, col, rowspan: 1, colspan: 1, x0, x1, y0, y1, text: "字".into(), words: vec![] };
+        let boxed = |cells: Vec<TableCell>| Table { x0: 0., y0: 0., x1: 0., y1: 0., rows: 1, cols: 2, cells };
+        // The second cell runs from its rule at 305.5 to the foot of the
+        // column (421) and from its head (61) to the first rule across the
+        // next line, at 88.5: 115.5 + 27.5 = 143.
+        let last = boxed(vec![cell(0, 231., 264., 193.5, 305.5), cell(1, 195., 264., 61., 421.)]);
+        let rules = vec![rule(193.5, 231., 264.), rule(305.5, 231., 264.), rule(88.5, 195., 228.), rule(109.5, 195., 228.)];
+        assert_eq!(broken_box_edges(&last, &rules), Some((vec![193.5, 305.5, 448.5], 1)));
+        // A rule that closes the first piece: the box is not broken there.
+        let mut shut = rules.clone();
+        shut.push(rule(400., 231., 264.));
+        assert_eq!(broken_box_edges(&last, &shut), None);
+        // A rule of the line after the next does not end the cell.
+        let further = vec![rule(193.5, 231., 264.), rule(305.5, 231., 264.), rule(88.5, 160., 193.)];
+        assert_eq!(broken_box_edges(&last, &further), None);
+        // The first cell runs from its rule at 401.5 to the foot (421) and
+        // from the head (61) to the rule that begins the second at 153.
+        let first = boxed(vec![cell(0, 201., 354., 61., 421.), cell(1, 201., 274., 153., 296.5)]);
+        let rules = vec![rule(401.5, 281., 354.), rule(153., 201., 274.), rule(296.5, 201., 274.)];
+        assert_eq!(broken_box_edges(&first, &rules), Some((vec![41.5, 153., 296.5], 0)));
+        // A closed box is not a broken one.
+        let closed = boxed(vec![cell(0, 46., 191., 161.5, 273.5), cell(1, 46., 191., 273.5, 416.5)]);
+        assert_eq!(broken_box_edges(&closed, &[rule(161.5, 46., 191.), rule(273.5, 46., 191.), rule(416.5, 46., 191.)]), None);
     }
 
     #[test]

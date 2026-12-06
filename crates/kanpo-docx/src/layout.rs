@@ -47,6 +47,10 @@ pub(crate) struct Layout<'a> {
     spacing: crate::spacing::Spacing,
     pages: Option<&'a [kanpo_parser::trace::PageTrace]>,
     derived: std::cell::RefCell<std::collections::BTreeMap<String, Option<Vec<f32>>>>,
+    /// The size of the document's text in points, 0 until set.
+    em: std::cell::Cell<f32>,
+    /// Per table joined on a finer grid, the original table that opens it.
+    origins: std::cell::RefCell<std::collections::BTreeMap<String, Option<NestedTable>>>,
     /// Per field, the start positions of the paragraphs set in the middle of
     /// their column (`Indents::centred`).
     centred: std::cell::RefCell<[std::collections::BTreeSet<usize>; 3]>,
@@ -66,6 +70,8 @@ impl<'a> Layout<'a> {
             spacing: crate::spacing::Spacing::new(analysis),
             pages: Some(&analysis.pages),
             derived: Default::default(),
+            origins: Default::default(),
+            em: Default::default(),
             centred: Default::default(),
             rules: Default::default(),
             tables: analysis
@@ -80,6 +86,10 @@ impl<'a> Layout<'a> {
 
     pub fn set_rules(&self, rules: &[Vec<kanpo_pdf::rules::HRule>]) {
         *self.rules.borrow_mut() = rules.to_vec();
+    }
+
+    pub fn set_em(&self, points: f32) {
+        self.em.set(points);
     }
 
     pub fn set_centred(&self, centred: [std::collections::BTreeSet<usize>; 3]) {
@@ -103,25 +113,20 @@ impl<'a> Layout<'a> {
             .get(&serde_json::to_string(t).unwrap())
         {
             if let Some(columns) = scale_columns(edges, width) {
-                return columns;
+                return column_grid::holding(self, t, edges, columns, width);
             }
         }
         let cols = t.rows.iter().map(Vec::len).max().unwrap_or(0);
-        let candidates = self
-            .tables
-            .iter()
-            .filter_map(|source| {
-                if !supports_prefix(source, t) {
-                    return None;
-                }
-                physical_columns(source, width)
-            })
-            .collect::<Vec<_>>();
+        let sources = self.tables.iter().filter(|source| supports_prefix(source, t) && column_edges(source).is_some()).collect::<Vec<_>>();
+        let candidates = sources.iter().filter_map(|source| physical_columns(source, width)).collect::<Vec<_>>();
         if let Some(first) = candidates
             .first()
             .filter(|first| candidates.iter().all(|c| c == *first))
         {
-            return first.clone();
+            return match sources.first().and_then(|source| column_edges(source)) {
+                Some(edges) => column_grid::holding(self, t, &edges, first.clone(), width),
+                None => first.clone(),
+            };
         }
         if candidates.is_empty() {
             if let Some(columns) = column_grid::columns(self, t, width) {
@@ -184,13 +189,16 @@ impl<'a> Layout<'a> {
                 };
                 let mut starts = vec![];
                 for start in 0..=t.rows.len() - n {
+                    // A cell merged over a break is in each fragment as
+                    // many rows long as the fragment holds of it.
                     let merges = t
                         .merges
                         .iter()
-                        .filter(|m| m.row >= start && m.row < start + n)
-                        .map(|m| kanpo_parser::model::CellMerge { row: m.row - start, ..*m })
-                        .collect::<Vec<_>>();
-                    if own.merges != merges
+                        .filter(|m| m.row < start + n && m.row + m.rowspan > start)
+                        .map(|m| (m.row.max(start) - start, m.col, (m.row + m.rowspan).min(start + n) - m.row.max(start), m.colspan))
+                        .filter(|m| m.2 > 1 || m.3 > 1)
+                        .collect::<std::collections::BTreeSet<_>>();
+                    if own.merges.iter().map(|m| (m.row, m.col, m.rowspan, m.colspan)).collect::<std::collections::BTreeSet<_>>() != merges
                         || own.rows.iter().zip(&t.rows[start..]).any(|(a, b)| {
                             a.len() != b.len()
                                 || a.iter().zip(b).any(|(a, b)| {
@@ -251,6 +259,23 @@ impl<'a> Layout<'a> {
                         map.entry(key).or_insert(Alignment::Left);
                     }
                 }
+                // A caption cell whose lines fill it is set as the caption
+                // cells of its row that show their alignment and start as
+                // far in as it does, where those all agree.
+                let leads = alignment::leads(source, page, axis);
+                let like = |a: &(usize, usize), b: &(usize, usize)| {
+                    a.0 == b.0 && matches!((leads.get(a), leads.get(b)), (Some(x), Some(y)) if (x - y).abs() <= 0.1)
+                };
+                let decided = alignment::filled(source, page, axis)
+                    .into_iter()
+                    .filter(|key| key.0 + start < captions && !map.contains_key(key))
+                    .filter_map(|key| {
+                        let mut shown = map.iter().filter(|(other, _)| like(&key, other)).map(|(_, v)| *v);
+                        let first = shown.next()?;
+                        shown.all(|v| v == first).then_some((key, first))
+                    })
+                    .collect::<Vec<_>>();
+                map.extend(decided);
                 (start..start + source.rows, map.into_iter().map(|((r, c), v)| ((r + start, c), v)).collect())
             })
             .collect::<Vec<_>>();
@@ -318,8 +343,16 @@ impl<'a> Layout<'a> {
     /// the one table of the document whose rows, not all blank, spell the
     /// first rows of `t` cell by cell and whose merged cells are those of
     /// `t` as far as its rows reach (a cell merged over the break that ends
-    /// the fragment goes on in the next one).
+    /// the fragment goes on in the next one). A cell of the fragment's last
+    /// row may go on too: it spells the start of its cell of `t`. A table
+    /// whose header was set on the grid of its next page
+    /// ([`Layout::register_origin`]) opens as that header did.
     fn opening(&self, t: &NestedTable) -> Option<(&'a Table, &'a kanpo_parser::trace::PageTrace, usize)> {
+        let origin = self.origins.borrow().get(&serde_json::to_string(t).unwrap()).cloned();
+        let t = match &origin {
+            Some(origin) => origin.as_ref()?,
+            None => t,
+        };
         let compact = |s: String| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         let mut found = vec![];
         for page in self.pages? {
@@ -336,13 +369,14 @@ impl<'a> Layout<'a> {
                     .map(|m| kanpo_parser::model::CellMerge { rowspan: m.rowspan.min(n - m.row), ..*m })
                     .filter(|m| m.rowspan > 1 || m.colspan > 1)
                     .collect::<Vec<_>>();
-                if own.merges != merges
-                    || own.rows.iter().zip(&t.rows).any(|(a, b)| {
+                // The same merged cells, in whatever order each lists them.
+                let listed = |merges: &[kanpo_parser::model::CellMerge]| merges.iter().map(|m| (m.row, m.col, m.rowspan, m.colspan)).collect::<std::collections::BTreeSet<_>>();
+                if listed(&own.merges) != listed(&merges)
+                    || own.rows.iter().zip(&t.rows).enumerate().any(|(r, (a, b))| {
                         a.len() != b.len()
                             || a.iter().zip(b).any(|(a, b)| {
-                                b.iter().any(|r| r.table.is_some())
-                                    || compact(a.iter().map(|r| r.text.as_str()).collect())
-                                        != compact(b.iter().map(|r| r.text.as_str()).collect())
+                                let (a, b) = (compact(a.iter().map(|r| r.text.as_str()).collect()), (b.iter().any(|r| r.table.is_some()), compact(b.iter().map(|r| r.text.as_str()).collect())));
+                                b.0 || !(a == b.1 || (r + 1 == n && n < t.rows.len() && !a.is_empty() && b.1.starts_with(&a)))
                             })
                     })
                 {
@@ -387,11 +421,38 @@ impl<'a> Layout<'a> {
         if !std::ptr::eq(on, page) || axis != column.axis {
             return None;
         }
-        let (start, far) = if axis == 1 { (source.y0, source.y1) } else { (source.x0, source.x1) };
+        // The table's own first and last rule: the bounds of its cells. The
+        // bounds of a table cut at a break can reach to a frame around it.
+        let along = |c: &kanpo_parser::trace::TableCell| if axis == 1 { (c.y0, c.y1) } else { (c.x0, c.x1) };
+        let start = source.cells.iter().map(|c| along(c).0).reduce(f32::min)?;
+        let far = source.cells.iter().map(|c| along(c).1).reduce(f32::max)?;
         let em = crate::indents::body_em(source.cells.iter().flat_map(|c| &c.words).filter_map(|&id| {
             let b = page.original_glyph_bounds(id)?;
             Some(if axis == 1 { (b[2] - b[0], b[3] - b[1]) } else { (b[3] - b[1], b[2] - b[0]) })
         }))?;
+        // A table set inside its column has its lines to itself: a box
+        // that follows other text on its line stands where that text ends.
+        // (Text before the table's first rule or after its last.)
+        let across = |b: [f32; 4]| if axis == 1 { (b[0], b[2]) } else { (b[1], b[3]) };
+        let (near, off) = source.cells.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), c| {
+            let (a, b) = across([c.x0, c.y0, c.x1, c.y1]);
+            (lo.min(a), hi.max(b))
+        });
+        let own = source.cells.iter().flat_map(|c| &c.words).collect::<std::collections::BTreeSet<_>>();
+        if page.words.iter().any(|w| {
+            let b = [w.x0, w.y0, w.x1, w.y1];
+            let (a, z) = across(b);
+            let (lo, hi) = if axis == 1 { (b[1], b[3]) } else { (b[0], b[2]) };
+            !own.contains(&w.id)
+                && !w.text.trim().is_empty()
+                && w.status == kanpo_parser::trace::WordStatus::Used
+                && a.max(near) + 1. < z.min(off)
+                && (hi <= start + 1. || lo >= far - 1.)
+                && hi > column.top
+                && lo < column.end
+        }) {
+            return None;
+        }
         let whole = |v: f32| ((v - v.round()).abs() <= 0.25).then_some(v.round());
         let before = whole((start - column.top) / em).filter(|v| (1. ..=10.).contains(v))?;
         let after = whole((column.end - far) / em).filter(|v| (0. ..=10.).contains(v)).unwrap_or(0.);
@@ -491,6 +552,17 @@ impl<'a> Layout<'a> {
         candidates.iter().all(|v| *v == first).then_some(first)
     }
 
+    /// The side margin of the cells of `t` written with columns `grid`:
+    /// [`Layout::padding`], or less where that would cost a column a
+    /// character of its longest printed line ([`column_grid::margin`]).
+    pub fn margin(&self, t: &NestedTable, width: usize, grid: &[usize]) -> Option<usize> {
+        let given = self.padding(t, width);
+        match column_grid::printed(self, t, 0).or_else(|| column_grid::printed(self, t, 1)) {
+            Some(printed) if printed.len() == grid.len() => column_grid::margin(&printed, grid, given),
+            _ => given,
+        }
+    }
+
     pub fn source_columns(
         &self,
         t: &NestedTable,
@@ -523,6 +595,21 @@ impl<'a> Layout<'a> {
             }
         }
         (candidates.len() == 1).then(|| candidates.remove(0))
+    }
+
+    /// Record that `t` was made from the original table `origin` and the
+    /// table after it, on a finer grid than `origin` has.
+    pub fn register_origin(&self, t: &NestedTable, origin: NestedTable) {
+        let key = serde_json::to_string(t).unwrap();
+        self.origins
+            .borrow_mut()
+            .entry(key)
+            .and_modify(|old| {
+                if old.as_ref() != Some(&origin) {
+                    *old = None
+                }
+            })
+            .or_insert(Some(origin));
     }
 
     pub fn register_columns(&self, t: &NestedTable, edges: Vec<f32>) {
@@ -716,6 +803,8 @@ mod tests {
                     spacing: Default::default(),
                     pages: None,
                     derived: Default::default(),
+                    origins: Default::default(),
+                    em: Default::default(),
                     centred: Default::default(),
                     rules: Default::default(),
                 }
@@ -837,6 +926,8 @@ mod tests {
                 spacing: Default::default(),
                 pages: None,
                 derived: Default::default(),
+                origins: Default::default(),
+                em: Default::default(),
                 centred: Default::default(),
                 rules: Default::default(),
             }
@@ -850,6 +941,8 @@ mod tests {
                 spacing: Default::default(),
                 pages: None,
                 derived: Default::default(),
+                origins: Default::default(),
+                em: Default::default(),
                 centred: Default::default(),
                 rules: Default::default(),
             }
