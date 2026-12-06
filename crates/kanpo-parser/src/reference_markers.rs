@@ -1,4 +1,4 @@
-//! Restore CFF-verified parenthesized A/B/C references after layout, without rebuilding text.
+//! Restore CFF-verified parenthesized A–G references after layout, without rebuilding text.
 use crate::trace::{Line, TableCell, Unit, Word, WordStatus};
 use std::collections::{BTreeMap, BTreeSet};
 fn marker(c: char) -> Option<&'static str> {
@@ -6,6 +6,11 @@ fn marker(c: char) -> Option<&'static str> {
         '\u{E94F}' => Some("(A)"),
         '\u{E950}' => Some("(B)"),
         '\u{E951}' => Some("(C)"),
+        // CID 25774–25777: the same parenthesized capitals, D to G.
+        '\u{E952}' => Some("(D)"),
+        '\u{E953}' => Some("(E)"),
+        '\u{E954}' => Some("(F)"),
+        '\u{E955}' => Some("(G)"),
         _ => None,
     }
 }
@@ -13,7 +18,7 @@ fn mapped(w: &Word) -> Option<String> {
     // Do not turn a formula with other unknown reference letters into a partly restored formula.
     if w.raw
         .chars()
-        .any(|c| ('\u{E952}'..='\u{E968}').contains(&c))
+        .any(|c| ('\u{E956}'..='\u{E968}').contains(&c))
     {
         return None;
     }
@@ -534,10 +539,23 @@ mod tests {
         }
     }
     #[test]
+    fn a_formula_of_verified_references_d_to_g_is_restored_whole() {
+        let mut units = plain("＋＝−", &[0]);
+        let mut words = vec![word(0, "\u{E952}＋\u{E953}＝\u{E955}−\u{E954}", "＋＝−", 0., 0.)];
+        restore(&mut units, &mut words);
+        assert_eq!(rendered(&units), ["(D)＋(E)＝(G)−(F)"]);
+        assert_eq!(words[0].text, "(D)＋(E)＝(G)−(F)");
+        // A later, unverified reference letter still keeps the formula as it was.
+        unchanged(
+            plain("＝＋", &[0]),
+            vec![word(0, "\u{E956}＝\u{E94F}＋\u{E950}", "＝＋", 0., 0.)],
+        );
+    }
+    #[test]
     fn unknown_later_reference_keeps_formula_atomic() {
         unchanged(
             plain("−−", &[0]),
-            vec![word(0, "\u{E952}=\u{E94F}−\u{E950}−\u{E951}", "−−", 0., 0.)],
+            vec![word(0, "\u{E956}=\u{E94F}−\u{E950}−\u{E951}", "−−", 0., 0.)],
         );
     }
     #[test]

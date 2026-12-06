@@ -162,13 +162,20 @@ fn unowned_header_symbols_are_not_attached_to_nearby_road_records() {
 #[test]
 fn unknown_reference_d_keeps_the_existing_formula_and_owner_unchanged() {
     let pdf=include_bytes!("archive/pages/20260902g00196/20260902g001960133.pdf");
-    let a = kanpo_parser::analyze_item(&kanpo_parser::page_inputs(pdf).unwrap());
+    // U+E952 (D) is read now. Put the next, still unread reference code (U+E956) in its place in the
+    // page's own words, so that the formula again holds an unknown symbol.
+    let mut inputs = kanpo_parser::page_inputs(pdf).unwrap();
+    for p in &mut inputs {
+        assert!(p.xhtml.contains('\u{E952}'));
+        p.xhtml = p.xhtml.replace('\u{E952}', "\u{E956}");
+    }
+    let a = kanpo_parser::analyze_item(&inputs);
     let formula = a.pages[0]
         .words
         .iter()
-        .find(|w| w.raw == "\u{E952}＝\u{E94F}＋\u{E950}＋\u{E951}")
+        .find(|w| w.raw == "\u{E956}＝\u{E94F}＋\u{E950}＋\u{E951}")
         .unwrap();
-    // This PDF still has a pre-existing unstructured table and unknown D..G symbols.
+    // This PDF still has a pre-existing unstructured table.
     // Do not certify its broken output as correct: assert only that this candidate leaves the
     // partly unknown formula atomic and retains its existing explicit source owner.
     assert!(
@@ -181,6 +188,29 @@ fn unknown_reference_d_keeps_the_existing_formula_and_owner_unchanged() {
         .words
         .iter()
         .filter(|w| matches!(w.raw.as_str(), "\u{E94F}" | "\u{E950}" | "\u{E951}"))
+    {
+        assert!(w.text.is_empty());
+        assert_eq!(owners(&a, w.id), 0);
+    }
+}
+#[test]
+fn formulas_of_verified_references_a_to_g_are_restored_whole_with_their_owner() {
+    let pdf=include_bytes!("archive/pages/20260902g00196/20260902g001960133.pdf");
+    let a = kanpo_parser::analyze_item(&kanpo_parser::page_inputs(pdf).unwrap());
+    for (raw, text) in [
+        ("\u{E952}＝\u{E94F}＋\u{E950}＋\u{E951}", "(D)＝(A)＋(B)＋(C)"),
+        ("\u{E952}＋\u{E953}＝\u{E955}−\u{E954}", "(D)＋(E)＝(G)−(F)"),
+    ] {
+        let formula = a.pages[0].words.iter().find(|w| w.raw == raw).unwrap();
+        assert_eq!(formula.text, text);
+        assert_eq!(owners(&a, formula.id), 1);
+        assert_eq!(a.text.matches(text).count(), 1);
+    }
+    // The reference letters set alone in the heading cells have no proven place and stay unread.
+    for w in a.pages[0]
+        .words
+        .iter()
+        .filter(|w| w.raw.chars().count() == 1 && w.raw.chars().all(|c| ('\u{E94F}'..='\u{E955}').contains(&c)))
     {
         assert!(w.text.is_empty());
         assert_eq!(owners(&a, w.id), 0);

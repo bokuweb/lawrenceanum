@@ -489,7 +489,7 @@
       "source_sha256": "bd30c98d82fde36699db545ff11968e3bdfd1a158af474359a33d41e995b1208",
       "image_sha256": "1e1e368548af66db5897b20d128141a90ccc94c7b59ec6f878c4d414bf4f21f1",
       "before_sha256": "8e854ed360b5352bf9321a74492f76c993cc2fb6e9aa832668b69e5eeb1f2138",
-      "after_sha256": "c30fd019febe348f6c42ccccbbb27b75aee835ee97ee7e01080b61adf0086f0a"
+      "after_sha256": "5b65a2a0caf16711b4656982e3552c9bdf666f50866f4318f8e119a705714d26"
     },
     {
       "page": "20260820g001860020",
@@ -790,7 +790,7 @@
       "kind": "inline_quotes",
       "source_sha256": "bd30c98d82fde36699db545ff11968e3bdfd1a158af474359a33d41e995b1208",
       "before_sha256": "8e854ed360b5352bf9321a74492f76c993cc2fb6e9aa832668b69e5eeb1f2138",
-      "after_sha256": "c30fd019febe348f6c42ccccbbb27b75aee835ee97ee7e01080b61adf0086f0a",
+      "after_sha256": "5b65a2a0caf16711b4656982e3552c9bdf666f50866f4318f8e119a705714d26",
       "all_source_raw_ID_bbox_exact": true,
       "all_original_owner_ID_multiplicities_preserved": true,
       "duplicate_IDs": 0,
@@ -1408,7 +1408,7 @@
         "after34_output": ".cache/kanpo-227/after34/20260803g001740046.txt",
         "sha256": {
           "source": "bd30c98d82fde36699db545ff11968e3bdfd1a158af474359a33d41e995b1208",
-          "fresh_after34_output": "c30fd019febe348f6c42ccccbbb27b75aee835ee97ee7e01080b61adf0086f0a",
+          "fresh_after34_output": "5b65a2a0caf16711b4656982e3552c9bdf666f50866f4318f8e119a705714d26",
           "image": "1e1e368548af66db5897b20d128141a90ccc94c7b59ec6f878c4d414bf4f21f1",
           "review_file": "ad724e8851dc8bf6b87fa0b55ede57ecc9c8bf17b3b5ac34b073ae82544cce84",
           "pending_snapshot": "ad724e8851dc8bf6b87fa0b55ede57ecc9c8bf17b3b5ac34b073ae82544cce84"

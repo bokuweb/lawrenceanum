@@ -111,6 +111,22 @@ fn paren_number(c: char) -> Option<String> {
         0xE741 => Some("（注）".to_string()),
         0xE82F..=0xE837 => char::from_u32(0x2160 + code - 0xE82F).map(|r| format!("（{r}）")),
         0xE839..=0xE842 => char::from_u32(0x2170 + code - 0xE839).map(|r| format!("（{r}）")),
+        // CID 25524–25526: the same outlines as the untagged ㈠〜㈢ of [`cid_glyph`].
+        0xE858..=0xE85A => "一二三"
+            .chars()
+            .nth((code - 0xE858) as usize)
+            .map(|k| format!("（{k}）")),
+        // Parenthesized katakana past （キ）, each checked against its embedded outline (CID 25940, 25942, 25946,
+        // 25949, 25950, 25960, 25963; the untagged font has the same glyphs at the same CIDs).
+        0xE9F8 => Some("（ト）".to_string()),
+        0xE9FA => Some("（ニ）".to_string()),
+        0xE9FE => Some("（ハ）".to_string()),
+        0xEA01 => Some("（ヘ）".to_string()),
+        0xEA02 => Some("（ホ）".to_string()),
+        0xEA0C => Some("（リ）".to_string()),
+        0xEA0F => Some("（ロ）".to_string()),
+        // CID 25465: the Roman numeral thirteen in one em (「Article ⅩⅢ 1.」「ⅩⅢ．収益認識に関する注記」).
+        0xE81D => Some("ⅩⅢ".to_string()),
         _ => None,
     }
 }
@@ -168,6 +184,22 @@ fn private_use_char(c: char) -> Option<char> {
         '\u{E6F0}' => Some('△'),
         // CID 25068: the cubic-metre unit (「0.28㎥」「（㎏／㎥）」), one outline in every font program that has it.
         '\u{E690}' => Some('㎥'),
+        // CID 25066: the square-kilometre unit (「4,000人／㎢以上」), next to ㎠ (25064) and ㎡ (25065).
+        '\u{E68E}' => Some('㎢'),
+        // Name and address kanji of DF Heisei Mincho/Gothic set through the private-use ToUnicode entry. Each code
+        // has one CID and one embedded outline in every corpus file that prints it. A variant form reads as its
+        // standard character, like 辻 above: 逢 (CID 23071), 櫛 (23104), 噌 (23147), 禰 (23175). 芦 (U+E40E), 葛 (U+E41F)
+        // and 樋 (U+E47F) stay with the page's own alias relation (`source_font_alias`).
+        '\u{E40D}' => Some('逢'),
+        '\u{E42E}' => Some('櫛'),
+        '\u{E459}' => Some('噌'),
+        '\u{E475}' => Some('禰'),
+        // MFRoman (CID 23580, 23583, 23618): the apostrophe of 「’84」, 「Frigorífico」, 「Fußball」.
+        '\u{E200}' => Some('’'),
+        '\u{E203}' => Some('í'),
+        '\u{E226}' => Some('ß'),
+        // MFItalic CID 23664: the density symbol of a formula (「ρair」).
+        '\u{E254}' => Some('ρ'),
         _ => None,
     }
 }
@@ -441,6 +473,20 @@ fn identity_only_glyph(code: u32) -> Option<(u8, String)> {
         0x5A7B => "鄭",
         // Identity CID の字形を原本・埋込 CFF で確認した姓名。タグの無い通常本文は対象外。
         0x5A72 => "樽",
+        // Embedded outlines of the untagged DF Heisei Mincho program, one per CID in the corpus (汲沢・櫛田・味噌・
+        // 楢木野・禰宜元・徐福廟・製簾・塚口・公朗). A variant form reads as its standard character.
+        0x5A38 => "汲",
+        0x5A40 => "櫛",
+        0x5A6B => "噌",
+        0x5A86 => "楢",
+        0x5A87 => "禰",
+        0x5A8A => "這",
+        0x5A96 => "廟",
+        0x5AAD => "簾",
+        0x5B0C => "塚",
+        0x5B19 => "朗",
+        // The Roman numeral thirteen in one em (CID 25465).
+        0x6379 => "ⅩⅢ",
         0x4239 => "濰",
         0x5347 => "團",
         0x5AA1 => "蓬",
@@ -694,6 +740,55 @@ mod tests {
         assert_eq!(word_text("\u{E6F0}"), "△");
         assert_eq!(word_text("\u{E68B}"), "");
         assert_eq!(word_text("\u{E68D}"), "");
+    }
+
+    #[test]
+    fn outline_verified_private_use_codes_read_as_the_printed_characters() {
+        for (raw, text) in [
+            ("000人／\u{E68E}以上", "000人／㎢以上"),
+            ("大字\u{E40D}束８０６番地", "大字逢束８０６番地"),
+            ("\u{E42E}田", "櫛田"),
+            ("ひかり味\u{E459}株式会社", "ひかり味噌株式会社"),
+            ("\u{E475}宜元隆文", "禰宜元隆文"),
+            ("\u{E200}84ソルベストＭ", "’84ソルベストＭ"),
+            ("Frigor\u{E203}fico", "Frigorífico"),
+            ("Fu\u{E226}ball", "Fußball"),
+            ("\u{E254}", "ρ"),
+            ("臨床救急医学各論\u{E858}（臓器器官別", "臨床救急医学各論（一）（臓器器官別"),
+            ("第５号\u{E859}のもの", "第５号（二）のもの"),
+            ("各論\u{E85A}", "各論（三）"),
+            ("\u{E9E6}から\u{E9FE}までに掲げる者", "（イ）から（ハ）までに掲げる者"),
+            ("\u{E9F8}", "（ト）"),
+            ("\u{E9FA}", "（ニ）"),
+            ("\u{EA01}", "（ヘ）"),
+            ("\u{EA02}", "（ホ）"),
+            ("\u{EA0C}", "（リ）"),
+            ("記\u{E9E6}及び記\u{EA0F}にかかわらず", "記（イ）及び記（ロ）にかかわらず"),
+            ("\u{E81D}．収益認識に関する注記", "ⅩⅢ．収益認識に関する注記"),
+        ] {
+            assert_eq!(word_text(raw), text);
+        }
+        // The same glyphs of the font program without a ToUnicode map.
+        for (cid, text) in [
+            (0x5A38, "汲"),
+            (0x5A40, "櫛"),
+            (0x5A6B, "噌"),
+            (0x5A86, "楢"),
+            (0x5A87, "禰"),
+            (0x5A8A, "這"),
+            (0x5A96, "廟"),
+            (0x5AAD, "簾"),
+            (0x5B0C, "塚"),
+            (0x5B19, "朗"),
+            (0x6379, "ⅩⅢ"),
+        ] {
+            let tagged = char::from_u32(kanpo_pdf::bbox::IDENTITY_CID_BASE + cid).unwrap();
+            assert_eq!(word_text(&tagged.to_string()), text);
+        }
+        // Accent pieces, a drawn oval and a rule piece are not characters; neighbouring codes stay unread.
+        for raw in ["\u{E21B}", "\u{E21D}", "\u{E21F}", "\u{E222}", "\u{E623}", "\u{E66B}", "\u{E85B}", "\u{E9F9}"] {
+            assert_eq!(word_text(raw), "");
+        }
     }
 
     #[test]
