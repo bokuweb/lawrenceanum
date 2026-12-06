@@ -11,10 +11,10 @@
 //! margins. Where its columns still hold every printed line, the cells
 //! break as printed. Where they do not, the grid is fitted to the printed
 //! lines ([`fitted`]): each column keeps the characters of its longest
-//! line and only the room beyond them is scaled, for tables read across
-//! the page too. Where the width cannot hold the lines at all, the printed
-//! shares are used only when they make the table no longer than equal
-//! shares do.
+//! line, the columns a cell spans keep its longest line together, and only
+//! the room beyond them is scaled, for tables read across the page too.
+//! Where the width cannot hold the lines at all, the printed shares are
+//! used only when they make the table no longer than equal shares do.
 use super::{column_edges, scale_columns, supports_prefix, Layout};
 use kanpo_parser::{
     model::NestedTable,
@@ -186,17 +186,46 @@ pub(super) struct Printed {
     em: f32,
 }
 
-/// Per column of `source`, its printed lines from the glyphs the page sets
-/// along `axis` (0 across the page, 1 down it); `None` for a column without
-/// text of its own. `body` is the size of the document's text in points,
-/// 0 when unknown. Nothing is known when a glyph of the table has no
-/// original bounds.
-fn printed_columns(source: &Table, page: &PageTrace, axis: usize, body: f32) -> Option<Vec<Option<Printed>>> {
-    let mut lines = vec![0f32; source.cols];
-    // Per column, the size and length of each of its words.
-    let mut sizes = vec![vec![]; source.cols];
-    for c in source.cells.iter().filter(|c| c.colspan == 1) {
+/// The printed lines of a table: per column, those of its own cells
+/// (`None` for a column without text of its own), and those of each cell
+/// across more than one column, with the columns it spans.
+#[derive(Clone, Debug)]
+pub(super) struct Lines {
+    columns: Vec<Option<Printed>>,
+    spans: Vec<(std::ops::Range<usize>, Printed)>,
+}
+
+impl Lines {
+    pub(super) fn len(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// The lines of the columns' own cells only. A grid is fitted to these
+    /// where it cannot hold the lines of the spanning cells as well.
+    fn own(&self) -> Lines {
+        Lines { columns: self.columns.clone(), spans: vec![] }
+    }
+}
+
+/// The printed lines of `source` from the glyphs the page sets along `axis`
+/// (0 across the page, 1 down it). `body` is the size of the document's
+/// text in points, 0 when unknown. Nothing is known when a glyph of a
+/// column's own cells has no original bounds; a spanning cell with such a
+/// glyph is left out.
+///
+/// The line of a column is as long as the page prints it, from its first
+/// glyph to its last. A cell across columns, often a heading spaced out
+/// over them (「区　　　分」), needs only the length of its words on the
+/// line, without the space the page puts between them.
+fn printed_columns(source: &Table, page: &PageTrace, axis: usize, body: f32) -> Option<Lines> {
+    // The longest line of a cell from its first glyph to its last, the
+    // length of its words in its longest line, and the size and length of
+    // each of its words.
+    let cell_lines = |c: &kanpo_parser::trace::TableCell| -> Option<(f32, f32, Vec<(f32, f32)>)> {
         let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+        let mut sizes = vec![];
+        // Each word's place across the line and its length along it.
+        let mut placed = vec![];
         for w in c.words.iter().filter_map(|id| page.words.get(*id)).filter(|w| !w.text.trim().is_empty()) {
             let b = page.original_glyph_bounds(w.id)?;
             top = top.min(b[axis]);
@@ -204,11 +233,35 @@ fn printed_columns(source: &Table, page: &PageTrace, axis: usize, body: f32) -> 
             // A word set sideways in its line (「MHz」 in vertical writing)
             // is as wide as its letters together and one glyph long.
             let (across, along) = (b[3 - axis] - b[1 - axis], b[axis + 2] - b[axis]);
-            sizes.get_mut(c.col)?.push((across.min(along), across.max(along)));
+            sizes.push((across.min(along), across.max(along)));
+            placed.push((b[1 - axis], b[3 - axis], along));
         }
-        if bottom > top {
-            let line = lines.get_mut(c.col)?;
-            *line = line.max(bottom - top);
+        // Words on one line overlap across it by more than half.
+        placed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut words, mut longest, mut line) = (0f32, 0f32, (f32::MIN, f32::MIN));
+        for &(from, to, along) in &placed {
+            if from < line.1 - 0.5 * (to - from).min(line.1 - line.0) {
+                line.1 = line.1.max(to);
+                words += along;
+            } else {
+                line = (from, to);
+                words = along;
+            }
+            longest = longest.max(words);
+        }
+        Some(((bottom - top).max(0.), longest, sizes))
+    };
+    let mut lines = vec![0f32; source.cols];
+    // Per column, the size and length of each of its words.
+    let mut sizes = vec![vec![]; source.cols];
+    let mut spans = vec![];
+    for c in &source.cells {
+        if c.colspan == 1 {
+            let (line, _, own) = cell_lines(c)?;
+            *lines.get_mut(c.col)? = lines.get(c.col)?.max(line);
+            sizes.get_mut(c.col)?.extend(own);
+        } else if let Some((_, words, own)) = cell_lines(c).filter(|(_, words, _)| *words > 0.) {
+            spans.push((c.col..c.col + c.colspan, words, own));
         }
     }
     // The box of a glyph is up to a tenth taller than its em in some
@@ -217,31 +270,41 @@ fn printed_columns(source: &Table, page: &PageTrace, axis: usize, body: f32) -> 
     // document's size in that.
     let table = crate::indents::body_em(sizes.iter().flatten().copied());
     let like = |em: f32, to: f32| if to > 0. && (em - to).abs() <= 0.1 * to { to } else { em };
-    Some(
-        lines
+    let printed = |line: f32, sizes: Vec<(f32, f32)>| {
+        let em = like(like(crate::indents::body_em(sizes.into_iter())?, table?), body);
+        Some(Printed { line, em }).filter(|p| p.line > 0. && p.em > 0.)
+    };
+    Some(Lines {
+        columns: lines.into_iter().zip(sizes).map(|(line, sizes)| printed(line, sizes)).collect(),
+        spans: spans
             .into_iter()
-            .zip(sizes)
-            .map(|(line, sizes)| {
-                let em = like(like(crate::indents::body_em(sizes.into_iter())?, table?), body);
-                Some(Printed { line, em }).filter(|p| p.line > 0. && p.em > 0.)
-            })
+            .filter(|(cols, ..)| cols.end <= source.cols)
+            .filter_map(|(cols, line, sizes)| Some((cols, printed(line, sizes)?)))
             .collect(),
-    )
+    })
 }
 
-/// Per column, the longest line and largest glyph any of `tables` prints.
-fn longest(tables: &[Vec<Option<Printed>>]) -> Vec<Option<Printed>> {
-    let cols = tables.iter().map(Vec::len).max().unwrap_or(0);
-    (0..cols)
-        .map(|c| {
-            tables.iter().filter_map(|t| *t.get(c)?).reduce(|a, b| Printed { line: a.line.max(b.line), em: a.em.max(b.em) })
-        })
-        .collect()
+/// Per column and per spanned range of columns, the longest line and
+/// largest glyph any of `tables` prints.
+fn longest(tables: &[Lines]) -> Lines {
+    let cols = tables.iter().map(Lines::len).max().unwrap_or(0);
+    let wider = |a: Printed, b: Printed| Printed { line: a.line.max(b.line), em: a.em.max(b.em) };
+    let mut spans: Vec<(std::ops::Range<usize>, Printed)> = vec![];
+    for (cols, p) in tables.iter().flat_map(|t| &t.spans) {
+        match spans.iter_mut().find(|(c, _)| c == cols) {
+            Some((_, q)) => *q = wider(*q, *p),
+            None => spans.push((cols.clone(), *p)),
+        }
+    }
+    Lines {
+        columns: (0..cols).map(|c| tables.iter().filter_map(|t| *t.columns.get(c)?).reduce(wider)).collect(),
+        spans: spans.into_iter().filter(|(c, _)| c.end <= cols).collect(),
+    }
 }
 
 /// The printed lines of the columns of `t` along `axis`, over the original
 /// tables that open it and, down the page, its later fragments.
-pub(super) fn printed(layout: &Layout<'_>, t: &NestedTable, axis: usize) -> Option<Vec<Option<Printed>>> {
+pub(super) fn printed(layout: &Layout<'_>, t: &NestedTable, axis: usize) -> Option<Lines> {
     let mut tables = vec![];
     for page in layout.pages? {
         for source in page.regions.iter().flat_map(|r| &r.lines).filter_map(|l| l.table.as_ref()).filter(|s| supports_prefix(s, t)) {
@@ -287,20 +350,53 @@ fn needed(p: Printed) -> f32 {
 /// holds, in every column, the longest line the page prints in it, where a
 /// grid in the printed shares would not: Word gives the table another
 /// width than the page, and a column a few points narrower loses a
-/// character of every line. The room a column has beyond its longest line
-/// is what the page gives it too, and only that room is scaled, alike in
-/// every column. `None` when the page itself gives a column less than its
-/// line, when `width` leaves the cells less than [`LEAST_MARGIN`] at their
-/// sides, or when it is no narrower than the page.
-fn fitted(edges: &[f32], printed: &[Option<Printed>], width: usize) -> Option<Vec<usize>> {
+/// character of every line. A cell across columns needs its line in them
+/// together; what its line needs beyond theirs is taken from the room the
+/// page gives each of them, as the page sets that line in that room. The
+/// room a column has beyond what it needs is what the page gives it too,
+/// and only that room is scaled, alike in every column. `None` when the
+/// page itself gives a column or cell less than its line, when `width`
+/// leaves the cells less than [`LEAST_MARGIN`] at their sides, or when it
+/// is no narrower than the page.
+fn fitted(edges: &[f32], printed: &Lines, width: usize) -> Option<Vec<usize>> {
     let widths = edges.windows(2).map(|b| (b[1] - b[0]) * 20.).collect::<Vec<_>>();
-    let own = printed.iter().map(|p| p.map_or(0., needed)).collect::<Vec<_>>();
+    // Whether every line in `lines` leaves the least margin at both sides.
+    let roomy = |lines: &Lines, grid: &[usize]| left(lines, grid).reduce(f32::min).is_some_and(|l| l >= (2 * LEAST_MARGIN) as f32);
+    let own = printed.columns.iter().map(|p| p.map_or(0., needed)).collect::<Vec<_>>();
+    // Spanning cells that the columns fitted to their own lines hold take
+    // nothing from them.
+    if let Some(grid) = scaled(&widths, &own, width).filter(|g| roomy(printed, g)) {
+        return Some(grid);
+    }
+    let mut own = own;
+    for (cols, p) in &printed.spans {
+        let (page, have) = (widths.get(cols.clone())?, own.get(cols.clone())?);
+        let short = needed(*p) - have.iter().sum::<f32>();
+        if needed(*p) > page.iter().sum::<f32>() + 0.5 {
+            return None;
+        }
+        let rooms = page.iter().zip(have).map(|(w, n)| (w - n).max(0.)).collect::<Vec<_>>();
+        let total = rooms.iter().sum::<f32>();
+        if short > 0. && total > 0. {
+            for (n, room) in own[cols.clone()].iter_mut().zip(rooms) {
+                *n += short * room / total;
+            }
+        }
+    }
+    scaled(&widths, &own, width).filter(|g| roomy(printed, g))
+}
+
+/// Columns of `widths` twips on the page, each needing `own` of them, in a
+/// grid of `width` that keeps what each needs and scales the room beyond.
+/// `None` when the page gives a column less than it needs, or when `width`
+/// is no narrower than the page.
+fn scaled(widths: &[f32], own: &[f32], width: usize) -> Option<Vec<usize>> {
     // Columns the page prints alike (to half a point) come out alike: each
     // keeps the longest line of any of them, and so the same room.
-    let alike = |w: f32| widths.iter().zip(&own).filter(|(v, _)| (*v - w).abs() <= 10.).map(|(_, n)| *n).fold(0f32, f32::max);
+    let alike = |w: f32| widths.iter().zip(own).filter(|(v, _)| (*v - w).abs() <= 10.).map(|(_, n)| *n).fold(0f32, f32::max);
     let mut need = vec![];
     let mut room = vec![];
-    for &printed_width in &widths {
+    for &printed_width in widths {
         let own = alike(printed_width);
         if own > printed_width + 0.5 {
             return None;
@@ -318,8 +414,15 @@ fn fitted(edges: &[f32], printed: &[Option<Printed>], width: usize) -> Option<Ve
     let mut grid = need.iter().zip(&room).map(|(need, room)| (need + room * spare / rooms).round() as usize).collect::<Vec<_>>();
     let roomiest = (0..grid.len()).max_by(|&a, &b| room[a].total_cmp(&room[b]))?;
     grid[roomiest] = (grid[roomiest] + width).checked_sub(grid.iter().sum())?;
-    let least = printed.iter().zip(&grid).filter_map(|(p, &w)| Some(w as f32 - needed((*p)?))).reduce(f32::min)?;
-    (least >= (2 * LEAST_MARGIN) as f32 && !grid.contains(&0)).then_some(grid)
+    (!grid.contains(&0)).then_some(grid)
+}
+
+/// What each column and spanning cell of `grid` leaves beside the longest
+/// line the page prints in it, in twips.
+fn left<'p>(printed: &'p Lines, grid: &'p [usize]) -> impl Iterator<Item = f32> + 'p {
+    let columns = printed.columns.iter().zip(grid).filter_map(|(p, &w)| Some(w as f32 - needed((*p)?)));
+    let spans = printed.spans.iter().filter_map(|(cols, p)| Some(grid.get(cols.clone())?.iter().sum::<usize>() as f32 - needed(*p)));
+    columns.chain(spans)
 }
 
 /// The side margin of the cells of a table with columns `grid`, where the
@@ -327,21 +430,19 @@ fn fitted(edges: &[f32], printed: &[Option<Printed>], width: usize) -> Option<Ve
 /// column a character of its longest printed line: the widest margin with
 /// which every column holds its line, when that is [`LEAST_MARGIN`] or
 /// more. `given` otherwise.
-pub(super) fn margin(printed: &[Option<Printed>], grid: &[usize], given: Option<usize>) -> Option<usize> {
+pub(super) fn margin(printed: &Lines, grid: &[usize], given: Option<usize>) -> Option<usize> {
     let wanted = given.unwrap_or(DEFAULT_MARGIN);
-    if holds(printed, grid, wanted) {
-        return given;
+    for lines in [printed, &printed.own()] {
+        if holds(lines, grid, wanted) {
+            return given;
+        }
+        let Some(most) = left(lines, grid).reduce(f32::min).map(|l| (l / 2.).floor()) else { continue };
+        let margin = (most as usize).min(wanted);
+        if most >= LEAST_MARGIN as f32 && holds(lines, grid, margin) {
+            return Some(margin);
+        }
     }
-    let most = printed
-        .iter()
-        .zip(grid)
-        .filter_map(|(p, &w)| Some(((w as f32 - needed((*p)?)) / 2.).floor()))
-        .reduce(f32::min)?;
-    if most < LEAST_MARGIN as f32 {
-        return given;
-    }
-    let margin = (most as usize).min(wanted);
-    holds(printed, grid, margin).then_some(margin).or(given)
+    given
 }
 
 /// The grid of a table whose originals give `grid` in the printed shares of
@@ -350,10 +451,15 @@ pub(super) fn margin(printed: &[Option<Printed>], grid: &[usize], given: Option<
 pub(super) fn holding(layout: &Layout<'_>, t: &NestedTable, edges: &[f32], grid: Vec<usize>, width: usize) -> Vec<usize> {
     let Some(printed) = printed(layout, t, 0).or_else(|| printed(layout, t, 1)).filter(|p| p.len() == grid.len()) else { return grid };
     let margin = layout.padding(t, width).unwrap_or(DEFAULT_MARGIN);
-    if holds(&printed, &grid, margin) {
-        return grid;
+    for lines in [&printed, &printed.own()] {
+        if holds(lines, &grid, margin) {
+            return grid;
+        }
+        if let Some(fit) = fitted(edges, lines, width) {
+            return fit;
+        }
     }
-    fitted(edges, &printed, width).unwrap_or(grid)
+    grid
 }
 
 /// The characters of size `em` Word sets to the line in a cell `width`
@@ -362,13 +468,12 @@ fn held(width: usize, margin: usize, em: f32) -> f32 {
     (width.saturating_sub(2 * margin) as f32 / 20. / em + 1e-3).floor()
 }
 
-/// Whether every column of `grid` holds the longest line the page prints
-/// in it.
-fn holds(printed: &[Option<Printed>], grid: &[usize], margin: usize) -> bool {
-    printed
-        .iter()
-        .zip(grid)
-        .all(|(p, &w)| p.is_none_or(|p| held(w, margin, p.em) >= characters(p)))
+/// Whether every column and spanning cell of `grid` holds the longest line
+/// the page prints in it.
+fn holds(printed: &Lines, grid: &[usize], margin: usize) -> bool {
+    let holding = |w: usize, p: Printed| held(w, margin, p.em) >= characters(p);
+    printed.columns.iter().zip(grid).all(|(p, &w)| p.is_none_or(|p| holding(w, p)))
+        && printed.spans.iter().all(|(cols, p)| grid.get(cols.clone()).is_some_and(|g| holding(g.iter().sum(), *p)))
 }
 
 /// The lines the rows of `t` take in columns of `grid`: a paragraph of a
@@ -471,16 +576,19 @@ pub(super) fn columns(layout: &Layout<'_>, t: &NestedTable, width: usize) -> Opt
         None => (agreed(bounds.iter().map(|(_, moved)| scale_columns(moved.as_ref()?, width)).collect::<Option<Vec<_>>>()?)?, bounds[0].1.as_ref()?),
     };
     let margin = layout.padding(t, width).unwrap_or(DEFAULT_MARGIN);
-    if printed.iter().all(|p| holds(p, &grid, margin)) {
-        return Some(grid);
-    }
-    if let Some(grid) = fitted(edges, &longest(&printed), width) {
-        return Some(grid);
+    let own = printed.iter().map(Lines::own).collect::<Vec<_>>();
+    for printed in [&printed, &own] {
+        if printed.iter().all(|p| holds(p, &grid, margin)) {
+            return Some(grid);
+        }
+        if let Some(grid) = fitted(edges, &longest(printed), width) {
+            return Some(grid);
+        }
     }
     let cols = grid.len();
     let equal = (0..cols).map(|c| width * (c + 1) / cols - width * c / cols).collect::<Vec<_>>();
     let ems = (0..cols)
-        .map(|c| printed.iter().filter_map(|p| Some(p.get(c)?.as_ref()?.em)).reduce(f32::max))
+        .map(|c| printed.iter().filter_map(|p| Some(p.columns.get(c)?.as_ref()?.em)).reduce(f32::max))
         .collect::<Vec<_>>();
     (lines(t, &ems, &grid, margin)? <= lines(t, &ems, &equal, margin)?).then_some(grid)
 }
@@ -534,7 +642,7 @@ mod tests {
     #[test]
     fn a_column_holds_its_printed_lines_when_it_sets_as_many_characters_to_the_line() {
         // Lines of 4 and 28 characters of 8pt; the third column is empty.
-        let printed = [Some(Printed { line: 32., em: 8. }), Some(Printed { line: 224., em: 8. }), None];
+        let printed = Lines { columns: vec![Some(Printed { line: 32., em: 8. }), Some(Printed { line: 224., em: 8. }), None], spans: vec![] };
         assert!(holds(&printed, &[800, 4600, 100], 55));
         // (466 - 84) twips hold two characters of the four.
         assert_eq!(held(466, 42, 8.), 2.);
@@ -568,8 +676,9 @@ mod tests {
         // Columns of 32, 64, 64 and 168pt printing lines of 3, 7, 7 and 20
         // characters of 8pt, the last two with hung punctuation.
         let edges = [83.25, 115.25, 179.25, 243.25, 411.25];
-        let printed = [24., 56., 60., 164.].map(|line| Some(Printed { line, em: 8. }));
-        assert_eq!(printed.map(|p| characters(p.unwrap())), [3., 7., 7., 20.]);
+        let columns = [24., 56., 60., 164.].map(|line| Some(Printed { line, em: 8. }));
+        assert_eq!(columns.map(|p| characters(p.unwrap())), [3., 7., 7., 20.]);
+        let printed = Lines { columns: columns.to_vec(), spans: vec![] };
         // In the printed shares 6178 twips cost every column a character.
         assert!(!holds(&printed, &[603, 1205, 1206, 3164], 75));
         let grid = fitted(&edges, &printed, 6178).unwrap();
@@ -586,6 +695,35 @@ mod tests {
         // needed where Word's table is as wide as the page's.
         assert_eq!(fitted(&edges, &printed, 5930), None);
         assert_eq!(fitted(&edges, &printed, 6560), None);
+    }
+
+    #[test]
+    fn a_grid_fitted_to_the_printed_lines_holds_the_lines_of_cells_across_columns() {
+        // Case 09 p2, 改正後: columns of 104, 64, 64, 48 and 48pt printing
+        // lines of 12, 7, 7, 5 and 5 characters of 8pt, and cells across
+        // the second and third printing lines of 15.
+        let edges = [0., 104., 168., 232., 280., 328.];
+        let p = |line: f32| Printed { line, em: 8. };
+        let mut printed = Lines { columns: [96., 56., 56., 40., 40.].map(|l| Some(p(l))).to_vec(), spans: vec![] };
+        // Fitted to the lines of the columns alone, the two columns hold
+        // 14 characters together with the margin left to the others.
+        let alone = fitted(&edges, &printed, 6178).unwrap();
+        assert_eq!(alone, [2004, 1204, 1204, 884, 882]);
+        printed.spans.push((1..3, p(120.)));
+        assert!(!holds(&printed, &alone, 41));
+        // Their 15 characters are taken from the room the page gives the
+        // two columns, alike; the short columns give up room for them.
+        let grid = fitted(&edges, &printed, 6178).unwrap();
+        assert_eq!(grid, [1985, 1232, 1232, 865, 864]);
+        assert_eq!(margin(&printed, &grid, None), Some(32));
+        assert!(holds(&printed, &grid, 32));
+        // A cell whose line the page does not give room for: no fit to all
+        // the lines (the caller then fits the grid to the columns' own).
+        printed.spans.push((3..5, p(100.)));
+        assert_eq!(fitted(&edges, &printed, 6178), None);
+        // The margin of a grid fitted to the columns' own lines is cut as
+        // those lines allow, as though the cell were not there.
+        assert_eq!(margin(&printed, &alone, None), Some(41));
     }
 
     #[test]
