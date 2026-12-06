@@ -58,6 +58,12 @@ pub(crate) struct Indents {
     /// so far down a column it may stand off the grid from one top and on
     /// it from another.
     deep: [std::collections::BTreeSet<usize>; 3],
+    /// Per field: start position of every line whose level counts
+    /// characters of the type size of its glyphs ([`type_sizes`]) → that
+    /// size in half-points. It may differ from the size of a paragraph
+    /// joined from lines of several sizes (a signer in 8pt and the 9pt
+    /// heading after it).
+    typed: [BTreeMap<usize, usize>; 3],
     /// Per field: start positions of the lines set in the middle of their
     /// column ([`Indents::centred`]).
     centred: [std::collections::BTreeSet<usize>; 3],
@@ -440,6 +446,47 @@ fn along(page: &PageTrace, id: usize, axis: usize) -> Option<Extent> {
     }
     let b = page.original_glyph_bounds(id)?;
     Some(if axis == 1 { (b[1], b[3], b[2] - b[0], [b[0], b[2]]) } else { (b[0], b[2], b[3] - b[1], [b[1], b[3]]) })
+}
+
+/// The type sizes of a page's horizontal text: (height of a glyph box,
+/// type size) for each box height the page sets solid Words in. A
+/// horizontal font's glyph box runs from its ascent to its descent, a few
+/// hundredths of the type size taller than the step from one character to
+/// the next (8.18 pt boxes on an 8 pt pitch), and the lines of a form stand
+/// on the grid of that step: nine characters in is 8.8 box heights. The
+/// type size of a box height is the step per character of most Words of
+/// three or more full-width characters set in it (a Word spread or squeezed
+/// to fill a measure steps otherwise), known when at least three Words and
+/// half of them agree on it within a half per cent and it is no larger than
+/// the box and at most a tenth smaller.
+fn type_sizes(page: &PageTrace) -> Vec<(f32, f32)> {
+    let wide = |c: char| matches!(c, '\u{3000}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF01}'..='\u{FF60}' | '\u{FFE0}'..='\u{FFE6}');
+    // (box height, step per character) of each solid horizontal Word.
+    let mut steps = page
+        .words
+        .iter()
+        .filter(|w| w.status == WordStatus::Used)
+        .filter_map(|w| {
+            let text = compact(&w.text);
+            let n = text.chars().count();
+            let b = page.original_glyph_bounds(w.id)?;
+            let (width, height) = (b[2] - b[0], b[3] - b[1]);
+            (n >= 3 && text.chars().all(wide) && width > 1.5 * height).then_some((height, width / n as f32))
+        })
+        .collect::<Vec<_>>();
+    steps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = vec![];
+    for group in steps.chunk_by(|a, b| b.0 - a.0 <= 0.005 * a.0) {
+        let height = group[0].0;
+        let agree = |step: f32| group.iter().filter(|s| (s.1 - step).abs() <= 0.005 * step).count();
+        let Some(step) = group.iter().map(|s| s.1).max_by(|a, b| agree(*a).cmp(&agree(*b)).then(b.total_cmp(a))) else {
+            continue;
+        };
+        if agree(step) >= 3 && 2 * agree(step) >= group.len() && step <= height && step >= 0.9 * height {
+            out.push((height, step));
+        }
+    }
+    out
 }
 
 /// A line set below this share of the em its region's lines mostly use is
@@ -855,6 +902,7 @@ impl Indents {
             tables: Vec<Beside>,
         }
         let mut regions = vec![];
+        let sizes = analysis.pages.iter().map(type_sizes).collect::<Vec<_>>();
         let mut tops: BTreeMap<(usize, usize), Vec<f32>> = BTreeMap::new();
         // Per field: the column tops of vertical regions on upright pages,
         // with the page's height. A page shown turned a quarter (a form set
@@ -1124,6 +1172,22 @@ impl Indents {
             for (c, top) in column_tops {
                 out.frames.push((r.field, r.axis, *top, column_ends.get(c).copied()));
             }
+            // Per column: how many of its horizontal lines set in a type
+            // size the page shows ([`type_sizes`]) stand a whole number of
+            // characters of it from the column top, and how many there are.
+            let mut grid = BTreeMap::<usize, (usize, usize)>::new();
+            for (l, c) in r.lines.iter().zip(columns) {
+                let (Some((s, _, e, _)), Some(c), false, 0) = (l.extent, *c, l.square, r.axis) else {
+                    continue;
+                };
+                let Some(size) = sizes.get(r.page).and_then(|t| t.iter().find(|t| (t.0 - e).abs() <= 0.005 * e)).map(|t| t.1) else {
+                    continue;
+                };
+                let depth = (s - column_tops[&c]) / size;
+                let g = grid.entry(c).or_default();
+                g.0 += usize::from((depth - depth.round()).abs() <= 0.05);
+                g.1 += 1;
+            }
             for (l, c) in r.lines.iter().zip(columns) {
                 if let (Some((_, _, _, cross)), Some(c)) = (l.extent, c) {
                     let origin = (r.page, r.axis, (cross[0] + cross[1]) / 2., column_tops[c]);
@@ -1155,6 +1219,27 @@ impl Indents {
                 Some((s - column_tops[&c]) / e)
                     .filter(|l| (l - l.round()).abs() <= 0.2 && *l > -0.5)
                     .map(|l| l.round() as i32)
+            };
+            // A horizontal line the box height places on no step, standing
+            // a whole number of characters of its type size from the top
+            // ([`type_sizes`]), to a twentieth of a character and no deeper
+            // than a provision: the box overstates the step, so a line nine
+            // characters in measures 8.8 boxes. Returns the level and the
+            // type size in half-points: the level counts characters of that
+            // size.
+            let typed_level = |c: usize, s: f32, e: f32| {
+                let size = sizes.get(r.page)?.iter().find(|t| r.axis == 0 && (t.0 - e).abs() <= 0.005 * e)?.1;
+                // Most of the column's lines in such type stand on that grid:
+                // in a column most of whose lines stand off it (a framed
+                // notice set half a character off the top it shares with
+                // other regions) a line on it is there by chance (a centred
+                // title).
+                if grid.get(&c).is_none_or(|&(on, all)| 2 * on < all) {
+                    return None;
+                }
+                Some((s - column_tops[&c]) / size)
+                    .filter(|l| (l - l.round()).abs() <= 0.05 && *l > -0.5 && l.round() as i32 <= MAX_LEVEL)
+                    .map(|l| (l.round() as i32, (2. * size).round() as usize))
             };
             // A run set like a neighboring line (or, for a line's second
             // part, like the run that ends one), from the same start to the
@@ -1266,7 +1351,11 @@ impl Indents {
                     }
                 }
                 let level = match (s, *c) {
-                    (Some((s, _, e, _)), Some(c)) => level(c, s, e),
+                    (Some((s, _, e, _)), Some(c)) => level(c, s, e).or_else(|| {
+                        let (level, size) = typed_level(c, s, e)?;
+                        out.typed[r.field].insert(position, size);
+                        Some(level)
+                    }),
                     _ => None,
                 };
                 let place = |c: usize, start: f32, end: f32, em: f32| {
@@ -1532,12 +1621,17 @@ impl Indents {
         if first == 0 && rest == 0 {
             return None;
         }
+        // A first line counted in the type size of its own glyphs (a signer
+        // in 8pt joined to a 9pt heading) stands that many of its own
+        // characters in.
+        let first_em = self.typed[fi].get(&position).map_or(em, |&s| s as i32 * 10);
+        let (first, rest) = (first * first_em, rest * em);
         let special = match first.cmp(&rest) {
-            std::cmp::Ordering::Greater => Some(docx_rs::SpecialIndentType::FirstLine((first - rest) * em)),
-            std::cmp::Ordering::Less => Some(docx_rs::SpecialIndentType::Hanging((rest - first) * em)),
+            std::cmp::Ordering::Greater => Some(docx_rs::SpecialIndentType::FirstLine(first - rest)),
+            std::cmp::Ordering::Less => Some(docx_rs::SpecialIndentType::Hanging(rest - first)),
             std::cmp::Ordering::Equal => None,
         };
-        Some((rest * em, special))
+        Some((rest, special))
     }
 
     /// A paragraph whose original lines all start deeper than any provision
