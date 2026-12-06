@@ -28,6 +28,8 @@ use kanpo_parser::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod levels;
+
 /// One original line of a comparison field.
 #[derive(Clone)]
 struct Source {
@@ -1988,19 +1990,36 @@ pub(crate) fn next_line_starts(analysis: &Analysis, documents: &[Document]) -> B
     out
 }
 
-/// The space the page leaves above a lone mark (「（新設）」「（削る）」) that
-/// begins a comparison cell, in points, by (document, block, row, field: 0
-/// after, 1 before).
+/// A lone mark (「（新設）」「（削る）」「［新設］」) of a comparison row
+/// with the lines of the facing field the page prints level with it.
 ///
-/// The page sets the mark beside the provision it answers, on the printed
-/// line of a later paragraph of the facing cell (an article under its
-/// caption), while Word starts both cells of a row at the row's top. The
-/// space is the printed distance from the facing cell's first line to the
-/// mark's line. Only where both lines are measured on one page, the mark is
-/// a paragraph of its own and stands level with a line that begins a
-/// paragraph of the facing cell, in the region of that cell's first line.
-pub(crate) fn mark_drops(analysis: &Analysis, documents: &[Document]) -> BTreeMap<(usize, usize, usize, usize), f32> {
-    let mut out = BTreeMap::new();
+/// The page sets a mark beside the provision it answers, on the printed line
+/// of a paragraph of the facing cell, while Word stacks the paragraphs of
+/// each cell from the cell's top. [`levels::level`] gives the mark the space
+/// that sets it level with that paragraph in Word.
+pub(crate) struct Mark {
+    /// The field of the mark: 0 after, 1 before.
+    pub(crate) field: usize,
+    /// Where the mark starts in its field's stream.
+    pub(crate) pos: usize,
+    /// Where the lines printed on the mark's line start in the facing
+    /// field's stream.
+    pub(crate) faces: Vec<usize>,
+    /// For a mark that begins its cell: the printed distance, in points,
+    /// from the first line of the facing cell to the mark's line.
+    pub(crate) drop: Option<f32>,
+}
+
+/// The lone marks of each comparison row, by (document, block, row).
+///
+/// A mark that begins its cell is taken where both it and the first line of
+/// the facing cell are measured on one page, it is a paragraph of its own
+/// and it stands level with a line that begins a later paragraph of the
+/// facing cell, in the region of that cell's first line. A mark inside a
+/// table of its cell is taken with every line inside the tables of the
+/// facing cell that the same page prints level with it.
+pub(crate) fn marks(analysis: &Analysis, documents: &[Document]) -> BTreeMap<(usize, usize, usize), Vec<Mark>> {
+    let mut out = BTreeMap::<_, Vec<Mark>>::new();
     let bound = |field: Field| {
         sources(analysis, field)
             .filter(|(_, stream)| *stream == documents.iter().map(|d| d.field_text(field)).collect::<String>())
@@ -2022,17 +2041,123 @@ pub(crate) fn mark_drops(analysis: &Analysis, documents: &[Document]) -> BTreeMa
                 continue;
             }
             let (Some(gm), Some(g0)) = (place(mark), place(first)) else { continue };
-            let level = lines[other].iter().any(|s| {
-                span.start[other] < s.pos
-                    && s.pos < span.end[other]
-                    && starts[other].contains(&s.pos)
-                    && (s.page, s.region) == (first.page, first.region)
-                    && place(s).is_some_and(|g| aligned(&g, &gm))
-            });
+            let faces = lines[other]
+                .iter()
+                .filter(|s| {
+                    span.start[other] < s.pos
+                        && s.pos < span.end[other]
+                        && starts[other].contains(&s.pos)
+                        && (s.page, s.region) == (first.page, first.region)
+                        && place(s).is_some_and(|g| aligned(&g, &gm))
+                })
+                .map(|s| s.pos)
+                .collect::<Vec<_>>();
             // Vertical lines run right to left, horizontal ones top to bottom.
             let drop = if gm.axis == 1 { cross_center(&g0) - cross_center(&gm) } else { cross_center(&gm) - cross_center(&g0) };
-            if level && similar(&g0, &gm) && drop >= 0.75 * gm.em.min(g0.em) {
-                out.insert((span.doc, span.block, span.row, fi), drop);
+            if !faces.is_empty() && similar(&g0, &gm) && drop >= 0.75 * gm.em.min(g0.em) {
+                out.entry((span.doc, span.block, span.row)).or_default().push(Mark { field: fi, pos: mark.pos, faces, drop: Some(drop) });
+            }
+        }
+    }
+    let cells = [cell_lines(analysis, Field::After, &lines[0]), cell_lines(analysis, Field::Before, &lines[1])];
+    for fi in 0..2 {
+        let other = 1 - fi;
+        for mark in cells[fi].iter().filter(|l| lone_mark(&l.text)) {
+            let Some(span) = spans.iter().find(|s| (s.start[fi]..s.end[fi]).contains(&mark.pos)) else { continue };
+            let faces = cells[other]
+                .iter()
+                .filter(|l| {
+                    l.page == mark.page && (span.start[other]..span.end[other]).contains(&l.pos) && aligned(&l.geometry, &mark.geometry)
+                })
+                .map(|l| l.pos)
+                .collect::<Vec<_>>();
+            if !faces.is_empty() {
+                out.entry((span.doc, span.block, span.row)).or_default().push(Mark { field: fi, pos: mark.pos, faces, drop: None });
+            }
+        }
+    }
+    out
+}
+
+/// A printed line inside a cell of a table of a comparison field.
+struct CellLine {
+    page: usize,
+    /// Where it starts in the field's stream.
+    pos: usize,
+    text: String,
+    geometry: Geometry,
+}
+
+/// The printed lines inside the table cells of `field`, whose lines are
+/// `src`. A table is read where its cells spell its line of the stream, a
+/// cell where its Words spell the cell and are all measured; the Words, in
+/// reading order, start a new line where they leave the band across the
+/// table's axis of the Word before. A table whose Words show no axis is
+/// left out.
+fn cell_lines(analysis: &Analysis, field: Field, src: &[Source]) -> Vec<CellLine> {
+    let role = if field == Field::After { Role::After } else { Role::Before };
+    let mut out: Vec<CellLine> = vec![];
+    let mut sources = src.iter();
+    for (pi, page) in analysis.pages.iter().enumerate() {
+        for region in page.regions.iter().filter(|r| r.role == role) {
+            for line in &region.lines {
+                let Some(source) = sources.next().filter(|s| s.text == line.text) else { return vec![] };
+                let Some(table) = &line.table else { continue };
+                let mut order = table.cells.iter().collect::<Vec<_>>();
+                order.sort_by_key(|c| (c.row, c.col));
+                if order.iter().map(|c| compact(&c.text)).collect::<String>() != compact(&line.text) {
+                    continue;
+                }
+                let cells = order
+                    .iter()
+                    .map(|c| {
+                        c.words
+                            .iter()
+                            .map(|&id| Some((compact(&page.words.get(id)?.text), page.original_glyph_bounds(id)?)))
+                            .collect::<Option<Vec<_>>>()
+                            .filter(|words| words.iter().map(|w| w.0.as_str()).collect::<String>() == compact(&c.text))
+                    })
+                    .collect::<Vec<_>>();
+                let mut axes = [0usize; 2];
+                for (_, b) in cells.iter().flatten().flatten() {
+                    let (w, h) = (b[2] - b[0], b[3] - b[1]);
+                    if w > 1.5 * h {
+                        axes[0] += 1;
+                    } else if h > 1.5 * w {
+                        axes[1] += 1;
+                    }
+                }
+                if axes[0] == axes[1] {
+                    continue;
+                }
+                let axis = if axes[1] > axes[0] { 1 } else { 0 };
+                let cross = 1 - axis;
+                let mut at = source.pos;
+                for (cell, words) in order.iter().zip(&cells) {
+                    let mut offset = 0;
+                    let mut band: Option<[f32; 2]> = None;
+                    for (text, b) in words.iter().flatten() {
+                        let here = [b[cross], b[cross + 2]];
+                        let joins = band.is_some_and(|p| p[1].min(here[1]) - p[0].max(here[0]) > 0.25 * (p[1] - p[0]).min(here[1] - here[0]));
+                        match out.last_mut().filter(|_| joins) {
+                            Some(l) => {
+                                l.text.push_str(text);
+                                let g = &mut l.geometry;
+                                g.bounds = [g.bounds[0].min(b[0]), g.bounds[1].min(b[1]), g.bounds[2].max(b[2]), g.bounds[3].max(b[3])];
+                                g.em = g.em.min(here[1] - here[0]);
+                            }
+                            None => out.push(CellLine {
+                                page: pi,
+                                pos: at + offset,
+                                text: text.clone(),
+                                geometry: Geometry { bounds: *b, em: here[1] - here[0], axis },
+                            }),
+                        }
+                        band = Some(here);
+                        offset += text.chars().count();
+                    }
+                    at += compact(&cell.text).chars().count();
+                }
             }
         }
     }

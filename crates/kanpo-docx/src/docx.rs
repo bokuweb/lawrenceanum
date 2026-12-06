@@ -116,7 +116,8 @@ pub(crate) fn write_documents(
     // The writer parts articles with an empty paragraph, except where the
     // page sets the next article on the very next line.
     let next_line_starts = crate::comparison_geometry::next_line_starts(analysis, &documents);
-    let mark_drops = crate::comparison_geometry::mark_drops(analysis, &documents);
+    let marks = crate::comparison_geometry::marks(analysis, &documents);
+    crate::comparison_geometry::levels::clear();
     let mut article_start = 0usize;
     for (k, (article, document)) in analysis.articles.iter().zip(&documents).enumerate() {
         if k > 0 && !next_line_starts.contains(&article_start) {
@@ -259,13 +260,13 @@ pub(crate) fn write_documents(
                     for (ri, row) in rows.iter().enumerate() {
                         // Whether the original draws no rule above this row.
                         let mut open = unruled.contains(&(k, bi, ri));
-                        // A lone mark the page sets lines below the row's top.
-                        let dropped = |mut cell: TableCell, fi: usize| {
-                            if let (Some(&pt), Some(TableCellContent::Paragraph(p))) = (mark_drops.get(&(k, bi, ri, fi)), cell.children.first_mut()) {
-                                let spacing = p.property.line_spacing.take().unwrap_or_default();
-                                p.property.line_spacing = Some(spacing.before((pt * 20.).round() as u32));
+                        // Lone marks the page sets level with a paragraph
+                        // of the facing cell.
+                        let levelled = |mut after: TableCell, mut before: TableCell| {
+                            if let Some(marks) = marks.get(&(k, bi, ri)) {
+                                crate::comparison_geometry::levels::level([&mut after, &mut before], marks, styles.default_font());
                             }
-                            cell
+                            vec![after, before]
                         };
                         let side = |runs: &[Inline], t: Option<&MediaTable>, field: Field| {
                             let mut runs = runs.to_vec();
@@ -316,16 +317,19 @@ pub(crate) fn write_documents(
                                         .add_paragraph(Paragraph::new().page_break_before(true));
                                     trs.push(labels());
                                 }
-                                trs.push((vec![
-                                    side(a, at, Field::After),
-                                    side(b, bt, Field::Before),
-                                ], std::mem::take(&mut open)));
+                                trs.push((
+                                    levelled(side(a, at, Field::After), side(b, bt, Field::Before)),
+                                    std::mem::take(&mut open),
+                                ));
                             }
                         } else {
-                            trs.push((vec![
-                                dropped(side(&row.after, row.after_table.as_ref(), Field::After), 0),
-                                dropped(side(&row.before, row.before_table.as_ref(), Field::Before), 1),
-                            ], open));
+                            trs.push((
+                                levelled(
+                                    side(&row.after, row.after_table.as_ref(), Field::After),
+                                    side(&row.before, row.before_table.as_ref(), Field::Before),
+                                ),
+                                open,
+                            ));
                         }
                     }
                     // The original's last, full-width row inside the frame.
@@ -718,6 +722,7 @@ fn cell_line(line: Vec<(String, bool)>, header: bool, prose: bool, layout: &Layo
     let line = source_label_spaces(line, layout, prose, field);
     let line = styles.place_gaps(field, line);
     let mut p = Paragraph::new();
+    crate::comparison_geometry::levels::note(&p, field, styles.position(field));
     let size=styles.paragraph_font(field,&line.iter().map(|r|r.0.as_str()).collect::<String>()).unwrap_or_else(||styles.default_font());p=p.size((size as f32*scale).round().max(1.) as usize);
     if !header {
         let text=line.iter().map(|r|r.0.as_str()).collect::<String>();
@@ -3606,10 +3611,12 @@ mod tests {
 
     #[test]
     fn a_new_article_mark_stands_level_with_the_article_not_with_its_caption() {
-        // Audit 3-a row 2: the page sets 「（新設）」 on the printed line of the
-        // facing article 「第一条の二の三」, one line (12.29pt) after the line of
-        // its caption. Word starts both cells at the row's top, so the mark
-        // takes the printed distance as space before it.
+        // Audit 3-a row 2, audit 4-a row 2: the page sets 「（新設）」 on the
+        // printed line of the facing article 「第一条の二の三」, one line after
+        // the line of its caption. Word starts both cells at the row's top
+        // and wraps the caption (34 characters, 24 to a line of the cell) to
+        // two lines, so the mark takes the height of those two lines as
+        // space before it: twice 1.3 times 8pt.
         let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf"), &[]).unwrap());
         let before = |p: &str| {
             p.split_once("<w:spacing w:before=\"").and_then(|(_, s)| s.split_once('"')).map(|(n, _)| n.parse::<u32>().unwrap())
@@ -3624,11 +3631,114 @@ mod tests {
         assert_eq!(before(after.split("</w:p>").next().unwrap()), None);
         assert!(mark.contains("（新設）"));
         let space = before(mark.split("</w:p>").next().unwrap()).expect("space before the mark");
-        assert!((236..=256).contains(&space), "{space} twips");
+        assert_eq!(space, 416);
         // A mark printed level with the first line of the facing cell (the
         // new item 「一の二」) starts at the top like it.
         let row = doc.split("<w:tr>").find(|r| r.contains("法第六条の二第三項前段に")).unwrap();
         assert!(row.contains("（新設）"));
         assert!(row.split("<w:tc>").skip(1).all(|c| before(c.split("</w:p>").next().unwrap()).is_none()));
+    }
+
+    /// The space before each paragraph of the cell (the text up to the next
+    /// `<w:tc>`) that holds `start`, with the paragraph's text.
+    fn spaces_before(doc: &str, start: &str) -> Vec<(String, Option<u32>)> {
+        let cell = doc.split("<w:tc>").find(|c| c.contains(start)).unwrap();
+        cell.split("</w:p>")
+            .filter(|p| p.contains("<w:t "))
+            .map(|p| {
+                let text = p.split("<w:t xml:space=\"preserve\">").skip(1).map(|t| t.split('<').next().unwrap()).collect::<String>();
+                let space = p.split_once("<w:spacing w:before=\"").and_then(|(_, s)| s.split_once('"')).map(|(n, _)| n.parse().unwrap());
+                (text, space)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_mark_stands_below_the_lines_the_facing_paragraphs_take_in_word() {
+        // Audit 4-a row 2: the page sets a lone mark on the printed line of
+        // the article it answers, below that article's caption. The Word
+        // cell is narrower than the printed column (24 characters to an
+        // indented line of 8pt against 43), so the caption takes more lines
+        // there than on the page, and the mark must stand below all of them:
+        // 208 twips (1.3 times 8pt) for each.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-01.pdf"), &[]).unwrap());
+        let space = |caption: &str| {
+            let row = doc.split("<w:tr>").find(|r| r.contains(caption)).unwrap();
+            let marks = row
+                .split("<w:tc>")
+                .skip(1)
+                .map(|c| c.split("</w:p>").next().unwrap())
+                .filter(|p| p.contains("（新設）") || p.contains("（削る）"))
+                .collect::<Vec<_>>();
+            let [mark] = marks[..] else { panic!("{} marks beside {caption}", marks.len()) };
+            mark.split_once("<w:spacing w:before=\"").and_then(|(_, s)| s.split_once('"')).map(|(n, _)| n.parse::<u32>().unwrap())
+        };
+        // One printed line and one Word line (p6, 22 characters).
+        assert_eq!(space("（非常災害廃棄物最終処分場に係る指定の申請）"), Some(208));
+        // One printed line, two Word lines (p7, 31 characters): the printed
+        // distance left 「（新設）」 beside the caption's second line.
+        assert_eq!(space("（一般廃棄物最終処分場又は産業廃棄物最終処分場の技術上の基準）"), Some(416));
+        // Two printed lines, three Word lines (p6, 62 characters): the mark
+        // stood beside the third line, one above 「第五条の十の十八」.
+        assert_eq!(
+            space("（事前届出を要しない特別管理一般廃棄物である非常災害廃棄物の処分の委託を受けた者の設置に係る一般廃棄物処理施設に係る軽微な変更）"),
+            Some(624)
+        );
+        // A deletion mark of the after field beside a caption of the before
+        // field (p3, 24 characters and both brackets: two Word lines).
+        assert_eq!(space("（法第七条の二第五項の規定による欠格要件に係る届出）"), Some(416));
+    }
+
+    #[test]
+    fn marks_inside_a_nested_table_stand_level_with_the_items_they_face() {
+        // Audit 4-a row 1: in the 変更前 table, row ワイヤレス固定電話, the page
+        // (p2 to p4) sets each 「［新設］」 on the printed line of the item of
+        // the 変更後 table it answers. Word stacks the paragraphs of a cell,
+        // so each mark takes the lines the facing items above it take in
+        // Word, less those above the mark in its own cell (208 twips each).
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-04.pdf"), &[]).unwrap());
+        let before = spaces_before(&doc, "上欄第１、第２及び第４の規定について");
+        let shown = before.iter().map(|(t, s)| (t.chars().take(7).collect::<String>(), *s)).collect::<Vec<_>>();
+        let expect = |t: &str, s: Option<u32>| (t.to_string(), s);
+        assert_eq!(
+            shown[..7],
+            [
+                // Two lines in both tables.
+                expect("第１　上欄第１", None),
+                // Beside 「１　利用者が緊急通報…」, right under the two lines.
+                expect("［新設］", None),
+                // Beside 「２　電話転送役務…」, under the seven lines of 「１」:
+                // six more than the mark above.
+                expect("［新設］", Some(1248)),
+                // Beside 「第２　番号ポータビリティ…」, under the sixteen
+                // lines of 「２」.
+                expect("［新設］", Some(3120)),
+                expect("第２　ワイヤレ", None),
+                // Beside 「［１〜３　略］」.
+                expect("［１〜３　同左", Some(2496)),
+                // Beside 「４　利用者の端末設備等…」, the next paragraph in
+                // both tables.
+                expect("［新設］", None),
+            ]
+        );
+        // The last mark, beside 「第５　電話転送役務…」.
+        assert_eq!(before.last().map(|(t, s)| (t.as_str(), *s)), Some(("［新設］", Some(416))));
+        // The facing cell starts every item where Word puts it.
+        assert!(spaces_before(&doc, "重要通信の取扱いについては、次のとおりとする。").iter().all(|(_, s)| s.is_none()));
+    }
+
+    #[test]
+    fn a_mark_the_rows_above_already_set_level_gets_no_space() {
+        // The page sets the first 「（新設）」 of the 改正前 table on the
+        // printed line of 「那覇検疫所平良出張所」, the second paragraph of the
+        // same row and column of the 改正後 table, under its 「（略）」. In
+        // Word the mark's row starts one line lower than that row: the two
+        // rows above it hold three lines (「（略）」 and an office, then
+        // 「（略）」) against two (「（略）」, then 「（削る）」). So the mark
+        // stands level as it is, and a line of space measured inside the
+        // two cells alone would set it too low.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/native-marker-records/stroke-inside.pdf"), &[]).unwrap());
+        assert_eq!(doc.matches("（新設）").count(), 4);
+        assert!(!doc.contains("<w:spacing w:before="));
     }
 }
