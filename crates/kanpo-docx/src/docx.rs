@@ -118,7 +118,7 @@ pub(crate) fn write_documents(
     }
     let styles = source_styles.bind(&documents);
     styles.set_insertions(painted);
-    let (streams, gaps) = crate::spacing::line_gaps(analysis, styles.paint(), styles.pages(), styles.rule_glyphs());
+    let (streams, gaps) = crate::spacing::line_gaps(analysis, styles.paint(), styles.pages(), styles.rule_glyphs(), &documents);
     styles.set_gaps(&streams, gaps);
     styles.set_indents(indents);
     let unruled = crate::comparison_rules::Unruled::new(analysis, &documents, styles.paint(), styles.pages());
@@ -150,8 +150,9 @@ pub(crate) fn write_documents(
             let mut out = vec![];
             for line in split_source_heading(line, if *first { source_heading } else { None }) {
                 let line = source_label_spaces(line, &layout, true, Field::Paragraph);
-                let line = styles.place_gaps(Field::Paragraph, line);
-                let mut p = Paragraph::new();
+                let centred = layout.centred(Field::Paragraph, styles.position(Field::Paragraph));
+                let (line, stops) = styles.place_columns(Field::Paragraph, line, (!centred).then_some((width, 1.)));
+                let mut p = tab_stops(Paragraph::new(), &stops);
                 if let Some(&twips) = signature_leading[k].get(paragraph_cursor) {
                     p = p.line_spacing(docx_rs::LineSpacing::new().line_rule(docx_rs::LineSpacingType::Exact).line(twips as i32));
                 }
@@ -159,7 +160,6 @@ pub(crate) fn write_documents(
                 let text=line.iter().map(|r|r.0.as_str()).collect::<String>();
                 let size=styles.paragraph_font(Field::Paragraph,&text);
                 if let Some(size)=size{p=p.size(size);}
-                let centred = layout.centred(Field::Paragraph, styles.position(Field::Paragraph));
                 p=styles.indent_paragraph(p,Field::Paragraph,&text,size.unwrap_or_else(||styles.default_font()));
                 if centred { p = p.align(AlignmentType::Center); }
                 for (text, underline) in line {
@@ -723,7 +723,7 @@ fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], tai
             match item {
                 Item::Line(line) => {
                     after_table = false;
-                    let mut p = cell_line(line, header, prose, layout, styles, field, scale);
+                    let mut p = cell_line(line, width, header, prose, layout, styles, field, scale);
                     if let (Some(frame), Some(indent)) = (framed, p.property.indent.as_mut()) {
                         let hanging = match indent.special_indent {
                             Some(docx_rs::SpecialIndentType::Hanging(v)) => v,
@@ -791,10 +791,24 @@ fn inset_table(t: &MediaTable, width: usize, layout: &Layout<'_>, pictures: &Pic
     }
 }
 
-fn cell_line(line: Vec<(String, bool)>, header: bool, prose: bool, layout: &Layout<'_>, styles: &Styles, field: Field, scale: f32) -> Paragraph {
+/// Paragraph `p` with tab stops at `stops` (twips from its text area's
+/// start).
+fn tab_stops(p: Paragraph, stops: &[(crate::tabs::Stop, usize)]) -> Paragraph {
+    stops.iter().fold(p, |p, &(stop, at)| {
+        let kind = match stop {
+            crate::tabs::Stop::Left => docx_rs::TabValueType::Left,
+            crate::tabs::Stop::Right => docx_rs::TabValueType::Right,
+            crate::tabs::Stop::Decimal => docx_rs::TabValueType::Decimal,
+        };
+        p.add_tab(docx_rs::Tab::new().val(kind).pos(at))
+    })
+}
+
+fn cell_line(line: Vec<(String, bool)>, width: usize, header: bool, prose: bool, layout: &Layout<'_>, styles: &Styles, field: Field, scale: f32) -> Paragraph {
     let line = source_label_spaces(line, layout, prose, field);
-    let line = styles.place_gaps(field, line);
-    let mut p = Paragraph::new();
+    let centred = header || layout.centred(field, styles.position(field));
+    let (line, stops) = styles.place_columns(field, line, (!centred).then_some((width, scale)));
+    let mut p = tab_stops(Paragraph::new(), &stops);
     let size=styles.paragraph_font(field,&line.iter().map(|r|r.0.as_str()).collect::<String>()).unwrap_or_else(||styles.default_font());p=p.size((size as f32*scale).round().max(1.) as usize);
     if !header {
         let text=line.iter().map(|r|r.0.as_str()).collect::<String>();
@@ -1908,6 +1922,30 @@ mod tests {
     }
 
     #[test]
+    fn columns_of_an_unruled_list_are_set_with_tabs_at_their_printed_edges() {
+        // D25, 掲載2 p1: in the 改正後 cell the price list sets 品名 flush left
+        // and 規格単位, 薬価 against fixed ends (363.3, 419.3) after names of
+        // different lengths; whole-character blanks zigzag. Each line and
+        // the heading over it get right stops at those ends, kept from the
+        // column end where Word's cell (6498 twips) is narrower than the
+        // page's (75.1 to 419.3). The 傍線 stays under the words.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-2.pdf"), &[]).unwrap());
+        let paragraphs = doc.split("</w:p>").collect::<Vec<_>>();
+        let stops = "<w:tabs><w:tab w:val=\"right\" w:pos=\"5378\" /><w:tab w:val=\"right\" w:pos=\"6498\" /></w:tabs>";
+        for line in ["ブメリティカプセル231㎎\t231㎎１カプセル\t2,066.00", "リンヴォック内用液0.1％（１㎎／mL）\t180㎎180mL１瓶\t343,101.60", "ラプシド錠25㎎\t25㎎１錠\t929.00", "品　　　　名\t規　　格　　単　　位\t薬　価"] {
+            let p = paragraphs.iter().find(|p| xml_text(p) == line).unwrap_or_else(|| panic!("{line}"));
+            assert!(p.contains(stops), "{p}");
+            // A run holding a tab is not underlined.
+            assert!(p.split("<w:r>").filter(|r| r.contains("<w:tab />")).all(|r| !r.contains("<w:u ")), "{p}");
+        }
+        assert_eq!(paragraphs.iter().filter(|p| p.contains(stops)).count(), 17);
+        // A signer set against the end of its column keeps its blanks: the
+        // paragraph's end alignment lines the names up already.
+        let signed = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-12.pdf"), &[]).unwrap());
+        assert!(!signed.contains("<w:tabs>"));
+    }
+
+    #[test]
     fn wrapped_body_lines_continue_their_paragraph() {
         // 一次確認（添付一覧 No.7・No.13・No.14）: 段落の途中の行が「次項」「別警戒区域」「ただし」で始まると、
         // 別の段落になっていた。原本では前の行が列末まで組まれ、次の行は段落の続きの字下げにある。
@@ -2318,15 +2356,20 @@ mod tests {
             .into_iter()
             .map(|p| p.1)
             .collect::<Vec<_>>();
+        // Its columns line up at their ends on the page, which the blanks do
+        // not reproduce: they are tabs (D25).
         for row in [
-            "イムルリオ錠200㎎　　　　200㎎１錠　　　27,551.80",
-            "ヒアニュオ錠10㎎　　　　10㎎１錠　　　6,941.00",
-            "イムシブリー皮下注10㎎　　　　10㎎１mL１瓶　　　349,863",
+            "イムルリオ錠200㎎\t200㎎１錠\t27,551.80",
+            "ヒアニュオ錠10㎎\t10㎎１錠\t6,941.00",
+            "イムシブリー皮下注10㎎\t10㎎１mL１瓶\t349,863",
         ] {
             assert!(rows.iter().any(|r| r == row), "{row}: {rows:?}");
         }
         // case-10-listed-1: a page number set ten or more em after its entry
         // keeps four blanks; one set just past the entry's end keeps one.
+        // The page numbers line up at the foot of the contents column, but
+        // the entries between these lines run into that foot: no column
+        // stands clear down the page (D25), so the blanks stay.
         let entries = placed(include_bytes!("../../kanpo-parser/tests/data/workbook/case-10-listed-1.pdf"))
             .into_iter()
             .map(|p| p.1)
@@ -2862,6 +2905,20 @@ mod tests {
     }
 
     /// Every paragraph of the document as (pPr, text).
+    /// The text of a paragraph's or a run's XML: its `w:t` texts, and a tab
+    /// for each `w:tab` of a run.
+    fn xml_text(x: &str) -> String {
+        let mut out = String::new();
+        for piece in x.split('<').skip(1) {
+            if piece.starts_with("w:tab />") {
+                out.push('\t');
+            } else if let Some(t) = piece.strip_prefix("w:t xml:space=\"preserve\">") {
+                out.push_str(t);
+            }
+        }
+        out
+    }
+
     fn placed(pdf: &[u8]) -> Vec<(String, String)> {
         xml(&crate::convert(pdf, &[]).unwrap())
             .split("</w:p>")
@@ -2870,12 +2927,7 @@ mod tests {
                     .split_once("<w:pPr>")
                     .and_then(|(_, r)| r.split_once("</w:pPr>"))
                     .map_or(String::new(), |(ppr, _)| ppr.to_string());
-                let text = p
-                    .split("<w:t xml:space=\"preserve\">")
-                    .skip(1)
-                    .filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s))
-                    .collect::<String>();
-                (ppr, text)
+                (ppr, xml_text(p))
             })
             .collect()
     }
@@ -3788,24 +3840,21 @@ mod tests {
         }
         // 「円」 stands under the end of the heading row 「品　名　規　格　単
         // 位　薬　価」, which reaches the end of the column: 10 pt (1.22 em)
-        // before it in the first and third list, at it in the second. Word
-        // ends the heading row where its characters end, so the unit is
-        // indented to that far before the end of the row's text: across
-        // 「薬」 and the blank after it, and under 「価」.
-        let left = |ppr: &str| {
-            let value = ppr.split_once("w:left=\"").and_then(|(_, v)| v.split('"').next());
-            value.and_then(|v| v.parse::<i32>().ok()).unwrap_or(0)
-        };
+        // before it in the first and third list, at it in the second. The
+        // heading's 「薬　価」 ends at the end of Word's column too, on the
+        // price column's tab stop (D25), so the unit is set that far before
+        // the end: across 「薬」 and the blank after it, and under 「価」.
         let mut units = vec![];
         for (i, p) in ps.iter().enumerate().filter(|(_, p)| p.1 == "円") {
             let heading = &ps[i - 1];
             assert_eq!(compact(&heading.1), "品名規格単位薬価");
             assert!(heading.0.contains("w:left=\"800\"") && !heading.0.contains("w:jc"), "{}", heading.0);
-            assert!(!p.0.contains("w:jc"), "{}", p.0);
-            let end = left(&heading.0) + 160 * heading.1.chars().count() as i32;
-            units.push(end - left(&p.0));
+            assert!(heading.0.contains("<w:tab w:val=\"right\" w:pos=\"6498\" />"), "{}", heading.0);
+            assert!(p.0.contains("<w:jc w:val=\"right\" />"), "{}", p.0);
+            let right = p.0.split_once("w:right=\"").and_then(|(_, v)| v.split('"').next()).and_then(|v| v.parse::<i32>().ok());
+            units.push(right);
         }
-        assert_eq!(units, [356, 160, 356]);
+        assert_eq!(units, [Some(196), Some(0), Some(196)]);
         // The rows of the list keep their indents from the column top.
         let mark = ps.iter().find(|p| p.1 == "（あ）").unwrap();
         assert!(mark.0.contains("w:left=\"960\"") && !mark.0.contains("w:jc"), "{}", mark.0);
@@ -3945,7 +3994,7 @@ mod tests {
                 let props = p.split_once("<w:pPr>").and_then(|(_, r)| r.split_once("</w:pPr>")).map_or(String::new(), |(r, _)| r.to_string());
                 let mut runs: Vec<(String, bool)> = vec![];
                 for r in p.split("<w:r>").skip(1) {
-                    let text = r.split("<w:t xml:space=\"preserve\">").skip(1).filter_map(|s| s.split_once("</w:t>").map(|(s, _)| s)).collect::<String>();
+                    let text = xml_text(r);
                     let underlined = r.contains("<w:u w:val=\"single\"");
                     match runs.last_mut().filter(|l| l.1 == underlined) {
                         Some(last) => last.0.push_str(&text),
@@ -4097,7 +4146,9 @@ mod tests {
         assert_eq!(runs("内"), [vec![("内　　　　用　　　　薬".to_string(), true)]]);
         // Audit 4-b row 6: the rule runs from 「品」 to 「名」 (115.3 to 235.3)
         // and from 「規」 to 「位」 (283.3 to 363.3), with none between 「名」 and
-        // 「規」 or before 「薬」.
+        // 「規」 or before 「薬」. The heading's groups end where the columns
+        // under them do, so the blanks between them are the columns' tabs
+        // (D25).
         let heads = runs("品");
         assert_eq!(heads.len(), 3);
         for head in heads {
@@ -4105,9 +4156,9 @@ mod tests {
                 head,
                 [
                     ("品　　　　名".to_string(), true),
-                    ("　　　　".to_string(), false),
+                    ("\t".to_string(), false),
                     ("規　　格　　単　　位".to_string(), true),
-                    ("　　　　".to_string(), false),
+                    ("\t".to_string(), false),
                     ("薬　価".to_string(), true),
                 ]
             );

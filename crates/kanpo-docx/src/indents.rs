@@ -1656,6 +1656,13 @@ impl Indents {
         self.set_against_end(fi, position, text, size)
     }
 
+    /// Whether the paragraph of `text` at `position` is set against the end
+    /// of its column (a signature, a note set toward the foot): Word aligns
+    /// it to the end, so its blanks already line it up.
+    pub(crate) fn against_end(&self, field: Field, position: usize, text: &str) -> bool {
+        self.set_against_end(index(field), position, text, 1).is_some()
+    }
+
     /// The end indent of a signature or a note ([`Indents::end_indent`]).
     fn set_against_end(&self, fi: usize, position: usize, text: &str, size: usize) -> Option<i32> {
         let n = compact(text).chars().count();

@@ -63,6 +63,9 @@ pub(crate) struct Styles {
     /// Blanks inside original lines (`spacing::line_gaps`), keyed by (field,
     /// scalar position of the character they precede).
     gaps: RefCell<BTreeMap<(usize, usize), crate::spacing::LineGap>>,
+    /// Per run of lines set in columns ([`crate::tabs`]), whether every line
+    /// of it has room for its stops: a run takes tabs whole or not at all.
+    runs: RefCell<BTreeMap<usize, bool>>,
     indents: RefCell<crate::indents::Indents>,
     comments: std::cell::Cell<usize>,
     /// Whether the writer is inside a block frame's own box.
@@ -198,6 +201,7 @@ impl SourceStyles {
             base_font: self.base_font,
             insertions: RefCell::default(),
             gaps: RefCell::default(),
+            runs: RefCell::default(),
             indents: RefCell::default(),
             comments: std::cell::Cell::new(0),
             framed: std::cell::Cell::new(false),
@@ -445,6 +449,11 @@ impl Styles {
             .map(|g| ((index(g.field), g.position), g))
             .collect();
     }
+    /// [`Styles::place_columns`] with no tabs.
+    #[cfg(test)]
+    pub fn place_gaps(&self, field: Field, line: Vec<(String, bool)>) -> Vec<(String, bool)> {
+        self.place_columns(field, line, None).0
+    }
     /// Put the original in-line blanks into `line` of `field`, about to be
     /// written at the field's current position. A blank goes only between two
     /// characters of the line that are still the two source characters it was
@@ -454,9 +463,15 @@ impl Styles {
     /// stays as written. A blank between two underlined characters is
     /// underlined as the page's rule runs across it or stops, where the page
     /// shows that.
-    pub fn place_gaps(&self, field: Field, line: Vec<(String, bool)>) -> Vec<(String, bool)> {
+    ///
+    /// In a text area `area` = (width in twips, scale) wide, where the
+    /// paragraph is one original line whose columns line up with the lines
+    /// around it ([`crate::tabs`], D25), the blanks before its columns are
+    /// tabs instead, returned with the paragraph's tab stops. Tabs are never
+    /// underlined.
+    pub fn place_columns(&self, field: Field, line: Vec<(String, bool)>, area: Option<(usize, f32)>) -> (Vec<(String, bool)>, Vec<(crate::tabs::Stop, usize)>) {
         let Some(state) = self.fields[index(field)].as_ref() else {
-            return line;
+            return (line, vec![]);
         };
         let (start, expected) = {
             let s = state.borrow();
@@ -464,8 +479,53 @@ impl Styles {
         };
         let gaps = self.gaps.borrow();
         if gaps.range((index(field), start)..(index(field), usize::MAX)).next().is_none() {
-            return line;
+            return (line, vec![]);
         }
+        // The gaps written as tabs, and the paragraph's stops.
+        let n = line.iter().flat_map(|(s, _)| s.chars()).filter(|c| !c.is_whitespace()).count();
+        let tabs = gaps
+            .range((index(field), start)..(index(field), start + n))
+            .filter_map(|(&(_, p), g)| Some((p, g.tab?)))
+            .collect::<Vec<_>>();
+        // The blanks that can be tabs: between their two characters, with
+        // nothing written there but full-width spaces. A line takes its tabs
+        // all or none.
+        let mut clear = BTreeSet::new();
+        let (mut position, mut previous, mut plain) = (start, None, true);
+        for c in line.iter().flat_map(|(s, _)| s.chars()) {
+            if c.is_whitespace() {
+                plain &= c == '\u{3000}';
+                continue;
+            }
+            if let (Some(gap), Some(before)) = (gaps.get(&(index(field), position)), previous) {
+                if plain && before == gap.before && c == gap.after {
+                    clear.insert(position);
+                }
+            }
+            (position, previous, plain) = (position + 1, Some(c), true);
+        }
+        let column = self.column(field);
+        let text = line.iter().map(|(s, _)| s.as_str()).collect::<String>();
+        let stops = area
+            .zip(column)
+            .filter(|_| !tabs.is_empty() && tabs.iter().all(|(p, t)| t.head == start && t.len == n && clear.contains(p)))
+            .filter(|_| !self.indents.borrow().against_end(field, start, &text))
+            .filter(|_| tabs.iter().all(|(_, t)| t.run == tabs[0].1.run))
+            .and_then(|((width, scale), column)| {
+                let stops = |own: &[crate::tabs::Tab]| crate::tabs::stops(own, column.top, column.end, width, scale);
+                let run = tabs[0].1.run;
+                let whole = *self.runs.borrow_mut().entry(run).or_insert_with(|| {
+                    let mut lines = BTreeMap::<usize, Vec<crate::tabs::Tab>>::new();
+                    for t in gaps.values().filter_map(|g| g.tab).filter(|t| t.run == run) {
+                        lines.entry(t.head).or_default().push(t);
+                    }
+                    lines.values().all(|own| stops(own).is_some())
+                });
+                let own = tabs.iter().map(|(_, t)| *t).collect::<Vec<_>>();
+                stops(&own).filter(|_| whole)
+            })
+            .unwrap_or_default();
+        let tabbed = if stops.is_empty() { BTreeSet::new() } else { tabs.iter().map(|(p, _)| *p).collect() };
         // The line's own chunks are kept as they are; a blank widens the
         // whitespace already written before its character, in that
         // whitespace's style (a space the text keeps between two underlined
@@ -488,7 +548,31 @@ impl Styles {
                     written = written.filter(|_| c == '\u{3000}').map(|n| n + 1);
                     space_style = Some(style);
                 } else {
-                    if let (Some(gap), Some((before, before_style)), Some(written)) =
+                    if tabbed.contains(&position) {
+                        // The blank is a tab: the full-width spaces already
+                        // written before the character go.
+                        let mut left = written.unwrap_or(0);
+                        while left > 0 && own.ends_with('\u{3000}') {
+                            own.pop();
+                            left -= 1;
+                        }
+                        while left > 0 && own.is_empty() {
+                            match out.last_mut() {
+                                Some((t, _)) if t.ends_with('\u{3000}') => {
+                                    t.pop();
+                                    left -= 1;
+                                    if t.is_empty() {
+                                        out.pop();
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        if !own.is_empty() {
+                            out.push((std::mem::take(&mut own), style));
+                        }
+                        out.push(("\t".into(), false));
+                    } else if let (Some(gap), Some((before, before_style)), Some(written)) =
                         (gaps.get(&(index(field), position)), previous, written)
                     {
                         // Between two underlined characters the page
@@ -546,7 +630,7 @@ impl Styles {
             }
             out.push((own, style));
         }
-        out
+        (out, stops)
     }
     /// Add the runs for `text` to `p`, placing any pending painted-character
     /// reading right before its source character: highlighted, inside a
@@ -616,6 +700,7 @@ impl Styles {
         let mut parts: Vec<(String, Underline, crate::annotations::Mark)> = Vec::new();
         for (text, underline) in chunks {
             for c in text.chars() {
+                let underline = if c == '\t' { Underline::None } else { underline };
                 let mark = if c.is_whitespace() {
                     // Spaces inherit neighboring native typography, never
                     // ruby, baseline shifts or the text enclosure.
@@ -657,7 +742,7 @@ impl Styles {
                 };
                 if let Some((text, _, _)) = parts
                     .last_mut()
-                    .filter(|(_, u, m)| *u == underline && *m == mark)
+                    .filter(|(t, u, m)| *u == underline && *m == mark && (c == '\t') == t.ends_with('\t'))
                 {
                     text.push(c);
                 } else {
@@ -668,7 +753,15 @@ impl Styles {
         parts
             .into_iter()
             .map(|(text, underline, mark)| {
-                let mut r = docx_rs::Run::new().add_text(text);
+                let mut r = docx_rs::Run::new();
+                for (k, piece) in text.split('\t').enumerate() {
+                    if k > 0 {
+                        r = r.add_tab();
+                    }
+                    if !piece.is_empty() {
+                        r = r.add_text(piece);
+                    }
+                }
                 if mark.font == 0 && scale != 1. {
                     r = r.size((self.default_font() as f32 * scale).round().max(1.) as usize);
                 }
@@ -766,7 +859,7 @@ mod tests {
         let mut source = SourceStyles::default();
         source.fields[0] = Some(SourceField { expected: "甲乙".into(), double: vec![false, false] });
         let styles = source.bind(&[document("甲乙")]);
-        let gap = crate::spacing::LineGap { field: Field::Paragraph, position: 1, spaces: 4, before: '甲', after: '乙', ruled: None };
+        let gap = crate::spacing::LineGap { field: Field::Paragraph, position: 1, spaces: 4, before: '甲', after: '乙', ruled: None, tab: None };
         styles.set_gaps(&["甲乙".into(), String::new(), String::new()], vec![gap]);
         assert_eq!(
             styles.place_gaps(Field::Paragraph, vec![("甲".into(), true), ("　".into(), false), ("乙".into(), true)]),
@@ -867,7 +960,7 @@ mod tests {
         let mut source = SourceStyles::default();
         source.fields[0] = Some(SourceField { expected: "甲乙".into(), double: vec![false, false] });
         let styles = source.bind(&[document("甲乙")]);
-        let gap = |ruled| crate::spacing::LineGap { field: Field::Paragraph, position: 1, spaces: 4, before: '甲', after: '乙', ruled };
+        let gap = |ruled| crate::spacing::LineGap { field: Field::Paragraph, position: 1, spaces: 4, before: '甲', after: '乙', ruled, tab: None };
         let streams = ["甲乙".to_string(), String::new(), String::new()];
         let spaced = || vec![("甲".to_string(), true), ("　".to_string(), false), ("乙".to_string(), true)];
         let solid = || vec![("甲".to_string(), true), ("乙".to_string(), true)];

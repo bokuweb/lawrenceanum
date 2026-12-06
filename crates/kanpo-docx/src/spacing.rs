@@ -858,6 +858,9 @@ pub(crate) struct LineGap {
     /// Whether a rule set beside the line (an underline, a 傍線) runs on
     /// across the blank ([`ruled`]); `None` where the page does not show it.
     pub ruled: Option<bool>,
+    /// The column this blank opens, where it lines up with the same column
+    /// of the lines around it (D25): written as a tab to that column's stop.
+    pub tab: Option<crate::tabs::Tab>,
 }
 
 /// Whether a rule set beside a line runs on across the space between two
@@ -949,8 +952,22 @@ pub(crate) fn line_gaps(
     paint: &[Option<Vec<[f64; 4]>>],
     sources: &[kanpo_pdf::Page],
     rule_glyphs: &[std::collections::BTreeSet<(usize, u32)>],
+    documents: &[kanpo_parser::media::Document],
 ) -> ([String; 3], Vec<LineGap>) {
     let (streams, offsets) = kanpo_parser::media::ruby::offsets(analysis);
+    // The Word paragraphs of each field: only a line written as a paragraph
+    // of its own can take tab stops (`crate::tabs`).
+    use kanpo_parser::media::Field;
+    let paragraphs = [Field::Paragraph, Field::After, Field::Before]
+        .map(|f| crate::indents::paragraphs(documents, f).into_iter().collect::<std::collections::BTreeSet<_>>());
+    let own = |field: Field, head: usize, len: usize| {
+        let i = match field {
+            Field::Paragraph => 0,
+            Field::After => 1,
+            Field::Before => 2,
+        };
+        paragraphs[i].contains(&(head, len))
+    };
     let mut out = Vec::new();
     for (pi, page) in analysis.pages.iter().enumerate() {
         // What the page paints, every glyph it sets that is not a space, and
@@ -993,7 +1010,7 @@ pub(crate) fn line_gaps(
             let (fa, fb) = (own(a)?, own(b)?);
             ruled(paint, signs, fa, fb).or_else(|| ruled_at(&[], upright, fa, fb, true))
         };
-        let mut runs = |ids: &[usize]| {
+        let runs = |ids: &[usize], out: &mut Vec<LineGap>| {
             // Each blank found, and whether its space is known to be empty.
             let mut found = Vec::new();
             // Whether the line's blanks are kept only because an alignment
@@ -1045,15 +1062,21 @@ pub(crate) fn line_gaps(
                 if let Some(above) = lane_break(&page.words, ids, a, b) {
                     let lead = above
                         .and_then(|id| offsets.get(&(pi, id)))
-                        .and_then(|&(f, p)| found.iter().find(|(g, _): &&(LineGap, bool)| g.field == f && g.position == p))
-                        .map_or(1, |(g, _)| g.spaces.max(1));
-                    found.push((LineGap { field, position: next, spaces: lead, before, after, ruled: None }, true));
+                        .and_then(|&(f, p)| found.iter().find(|(g, _, _): &&(LineGap, bool, (usize, bool))| g.field == f && g.position == p))
+                        .map_or(1, |(g, _, _)| g.spaces.max(1));
+                    found.push((LineGap { field, position: next, spaces: lead, before, after, ruled: None, tab: None }, true, (k, false)));
                     continue;
                 }
                 let width = |n: usize| if n == 0 { 0 } else { blank_width(&page.words, ids, a, b) };
+                // Whether the blank parts two fields of the line (measured
+                // between Words that show the line's axis), not a label of
+                // one square cell or letters of a word spread apart: only
+                // such a blank may open a column.
+                let mut column = false;
                 let spaces = match &spread {
                     Some(gaps) => Some(gaps[k]),
                     None => measured(a, b)
+                        .inspect(|_| column = true)
                         .or_else(|| {
                             (k == 0 && ids.len() > 2 && square(a) && square(b)).then(|| line_gap(a, b)).flatten()
                         })
@@ -1085,6 +1108,7 @@ pub(crate) fn line_gaps(
                         .or_else(|| {
                             let n = aligned(a, b).filter(|_| !occupied(&page.words, a, b) && empty(a, b))?;
                             rescued |= line_gap(a, b).is_some_and(|n| n > 0);
+                            column = true;
                             Some(n.min(width(n)))
                         }),
                 };
@@ -1094,9 +1118,9 @@ pub(crate) fn line_gaps(
                     // it (an inline framed pair, a sideways run) is content
                     // the stream carries elsewhere, not a printed space.
                     Some(spaces) if !occupied(&page.words, a, b) => {
-                        found.push((LineGap { field, position: next, spaces, before, after, ruled: rule(a, b) }, empty(a, b)))
+                        found.push((LineGap { field, position: next, spaces, before, after, ruled: rule(a, b), tab: None }, empty(a, b), (k, column)))
                     }
-                    Some(_) => return,
+                    Some(_) => return None,
                     // Letters spread to fill a width (「（純　資　産　の　部）」
                     // half a character apart) or two square Words with no
                     // measurable axis: the line's blanks are not all known.
@@ -1104,16 +1128,39 @@ pub(crate) fn line_gaps(
                     // A sign set alone (`sign`) is no letter of such a word:
                     // the blank beside it stays as the parser wrote it and
                     // the line keeps its other blanks.
-                    None if line_gap(a, b).is_some_and(|n| n > 0) && !sign(a) && !sign(b) => return,
+                    None if line_gap(a, b).is_some_and(|n| n > 0) && !sign(a) && !sign(b) => return None,
                     None => {}
                 }
             }
-            out.extend(found.into_iter().filter(|&(_, empty)| empty || !rescued).map(|(gap, _)| gap));
+            // The blanks kept: the pair of Words each stands between, the
+            // gap written for it, its whole characters, and whether it parts
+            // two fields.
+            let mut blanks = vec![];
+            for (gap, _, (k, column)) in found.into_iter().filter(|&(_, empty, _)| empty || !rescued) {
+                blanks.push((k, out.len(), gap.spaces, column && spread.is_none() && stack.is_none()));
+                out.push(gap);
+            }
+            tab_line(&page.words, ids, blanks, |id| offsets.get(&(pi, id)).copied(), &own)
         };
-        for line in page.regions.iter().flat_map(|r| &r.lines) {
-            match &line.table {
-                Some(table) => table.cells.iter().for_each(|c| runs(&c.words)),
-                None => runs(&line.words),
+        for region in &page.regions {
+            // The region's lines in reading order. A cell of a ruled table
+            // is a column already, and the table parts the lines around it;
+            // a line whose place along its axis is not known (no two glyphs
+            // on one line) is left out.
+            let mut lines = vec![];
+            for line in &region.lines {
+                match &line.table {
+                    Some(table) => {
+                        table.cells.iter().for_each(|c| {
+                            runs(&c.words, &mut out);
+                        });
+                        lines.push(crate::tabs::Line::barrier());
+                    }
+                    None => lines.extend(runs(&line.words, &mut out)),
+                }
+            }
+            for (gap, tab) in crate::tabs::assign(&lines) {
+                out[gap].tab = Some(tab);
             }
         }
         for region in &page.regions {
@@ -1121,6 +1168,41 @@ pub(crate) fn line_gaps(
         }
     }
     (streams, out)
+}
+
+/// A printed line along one axis for [`crate::tabs`]: its Words and the
+/// blanks kept between them (`blanks`: the pair of Words each stands
+/// between, the gap written for it, its whole characters, and whether it
+/// parts two fields), with the line's own field position and length
+/// (`offset`), and whether it is a Word paragraph of its own (`own`).
+fn tab_line(
+    words: &[Word],
+    ids: &[usize],
+    blanks: Vec<(usize, usize, usize, bool)>,
+    offset: impl Fn(usize) -> Option<(kanpo_parser::media::Field, usize)>,
+    own: impl Fn(kanpo_parser::media::Field, usize, usize) -> bool,
+) -> Option<crate::tabs::Line> {
+    let (axis, _, _, em) = line_extent(words, ids)?;
+    let (field, head) = offset(*ids.first()?)?;
+    let line = ids.iter().map(|&id| words.get(id)).collect::<Option<Vec<_>>>()?;
+    let len = line.iter().map(|w| compact(&w.text).chars().count()).sum();
+    Some(crate::tabs::Line {
+        axis,
+        em,
+        words: line
+            .iter()
+            .map(|w| {
+                let f = glyph_frame(w);
+                let text = compact(&w.text);
+                let narrow = text.chars().filter(char::is_ascii).count();
+                (f[axis], f[axis + 2], matches!(text.as_str(), "." | "．"), [narrow, text.chars().count() - narrow])
+            })
+            .collect(),
+        blanks,
+        head,
+        len,
+        own: own(field, head, len),
+    })
 }
 
 /// A line's extent along its writing axis: `(axis, start, end, em)`, with
@@ -1273,7 +1355,7 @@ fn line_end_blanks(
         {
             continue;
         }
-        out.push(LineGap { field, position: next, spaces: 1, before, after, ruled: None });
+        out.push(LineGap { field, position: next, spaces: 1, before, after, ruled: None, tab: None });
     }
     out
 }
