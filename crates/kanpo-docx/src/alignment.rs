@@ -335,6 +335,42 @@ pub(crate) fn start_set(table: &Table, page: &PageTrace, axis: usize) -> std::co
     out
 }
 
+/// The cells of `table` whose lines all start at the cell's inset and fill
+/// it: no line leaves three quarters of an em more room after it than
+/// before it, so the cell alone does not tell start from middle
+/// ([`start_set`] lists the cells that do). A cell set with spaces between
+/// its letters is not judged.
+pub(crate) fn filled(table: &Table, page: &PageTrace, axis: usize) -> std::collections::BTreeSet<(usize, usize)> {
+    let mut out = std::collections::BTreeSet::new();
+    for c in &table.cells {
+        let Some((bounds, words, false)) = placed(c, page, axis) else { continue };
+        if infer(bounds, &words, axis).is_some() {
+            continue;
+        }
+        let Some((em, lines)) = lines(bounds, &words, axis) else { continue };
+        let lead = |l: &CellLine| l.0 - bounds[axis];
+        let trail = |l: &CellLine| bounds[axis + 2] - l.1;
+        if lines.iter().all(|l| l.2 && lead(l) <= 0.75 * em && (lead(l) - lead(&lines[0])).abs() <= 0.2 * em && trail(l) - lead(l) < 0.75 * em) {
+            out.insert((c.row, c.col));
+        }
+    }
+    out
+}
+
+/// How far in from its cell's start each measured cell of `table` sets its
+/// first line, in ems of the cell's text.
+pub(crate) fn leads(table: &Table, page: &PageTrace, axis: usize) -> BTreeMap<(usize, usize), f32> {
+    table
+        .cells
+        .iter()
+        .filter_map(|c| {
+            let (bounds, words, _) = placed(c, page, axis)?;
+            let (em, lines) = lines(bounds, &words, axis)?;
+            Some(((c.row, c.col), (lines.first()?.0 - bounds[axis]) / em))
+        })
+        .collect()
+}
+
 /// Where the lines of a cell stand across its reading axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Across {

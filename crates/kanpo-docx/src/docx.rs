@@ -65,6 +65,7 @@ pub(crate) fn write_documents(
     }
     let layout = Layout::new(analysis);
     layout.set_rules(source_styles.rules());
+    layout.set_em(source_styles.default_font() as f32 / 2.);
     let mut docx = Docx::new()
         .default_fonts(RunFonts::new().ascii(FONT).east_asia(FONT).hi_ansi(FONT))
         .default_size(source_styles.default_font());
@@ -184,14 +185,11 @@ pub(crate) fn write_documents(
                             }
                             Item::Table(t) => {
                                 paragraph_cursor += table_scalar_count(t);
-                                let mut docx_table = table(
-                                    t,
-                                    width,
-                                    &layout,
-                                    pictures,
-                                    &styles,
-                                    Field::Paragraph,
-                                );
+                                let mut docx_table = if contains_images(t) {
+                                    table(t, width, &layout, pictures, &styles, Field::Paragraph)
+                                } else {
+                                    inset_table(t, width, &layout, pictures, &styles, Field::Paragraph, 1.).0
+                                };
                                 if contains_images(t)
                                     && layout
                                         .physical_image_table(&plain_table(t), width, 596.)
@@ -687,7 +685,7 @@ fn cell_runs(
 fn cell_runs_in_canvas(runs:&[Inline],width:usize,header:bool,prose:bool,layout:&Layout<'_>,pictures:&Pictures,styles:&Styles,field:Field,scale:f32)->TableCell{
     let items = paragraph_items(runs);
     let (frames, tails) = framed_items(&items, styles, field);
-    let (mut cell, any) = cell_items(items, &frames, &tails, width, header, prose, layout, pictures, styles, field, scale);
+    let (mut cell, any) = cell_items(items, &frames, &tails, None, width, header, prose, layout, pictures, styles, field, scale);
     if !any {
         cell = cell.add_paragraph(Paragraph::new());
     }
@@ -698,13 +696,17 @@ fn cell_runs_in_canvas(runs:&[Inline],width:usize,header:bool,prose:bool,layout:
 }
 
 /// A cell holding `items`, the runs `frames` names boxed in their block
-/// frames, and whether it holds anything.
-fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], tails: &[(std::ops::Range<usize>, u8)], width: usize, header: bool, prose: bool, layout: &Layout<'_>, pictures: &Pictures, styles: &Styles, field: Field, scale: f32) -> (TableCell, bool) {
+/// frames, and whether it holds anything. Inside a frame that stands as far
+/// in as its tables (`framed`), tables fill the cell and lines start that
+/// much less far in.
+fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], tails: &[(std::ops::Range<usize>, u8)], framed: Option<Inset>, width: usize, header: bool, prose: bool, layout: &Layout<'_>, pictures: &Pictures, styles: &Styles, field: Field, scale: f32) -> (TableCell, bool) {
     let mut cell = TableCell::new();
     let mut any = false;
     // Word needs a paragraph between two tables and at the end of a cell, but
     // not between a nested table and the text that follows it.
     let mut after_table = false;
+    // How far in the table before the current line stands.
+    let mut inset = Inset::default();
     let mut items = items.into_iter().enumerate().peekable();
     while let Some((i, item)) = items.next() {
         let table = if let Some((span, size)) = frames.iter().find(|(span, _)| span.start == i) {
@@ -718,20 +720,25 @@ fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], tai
                 Item::Line(line) => {
                     after_table = false;
                     let mut p = cell_line(line, header, prose, layout, styles, field, scale);
+                    if let (Some(frame), Some(indent)) = (framed, p.property.indent.as_mut()) {
+                        let hanging = match indent.special_indent {
+                            Some(docx_rs::SpecialIndentType::Hanging(v)) => v,
+                            _ => 0,
+                        };
+                        indent.start = indent.start.map(|start| (start - frame.before as i32).max(hanging));
+                    }
                     if let Some((span, size)) = tails.iter().find(|(span, _)| span.contains(&i)) {
-                        p = frame_tail(p, *size, i + 1 == span.end);
+                        p = frame_tail(p, *size, i + 1 == span.end, inset);
                     }
                     cell = cell.add_paragraph(p);
                     any = true;
                     continue;
                 }
+                Item::Table(t) if framed.is_some() => table_in_canvas(t, width, layout, pictures, styles, field, scale),
                 Item::Table(t) => {
-                    // A table the page sets inside its column starts and ends as many ems in.
-                    let em = (styles.default_font() as f32 * scale * 10.).round() as usize;
-                    match layout.insets(&plain_table(t), styles.column(field)).filter(|i| (i.0 + i.1) * em < width / 2) {
-                        Some((before, after)) => table_in_canvas(t, width - (before + after) * em, layout, pictures, styles, field, scale).indent((before * em) as i32),
-                        None => table_in_canvas(t, width, layout, pictures, styles, field, scale),
-                    }
+                    let (table, own) = inset_table(t, width, layout, pictures, styles, field, scale);
+                    inset = own;
+                    table
                 }
                 Item::Image(asset) => {
                     if let Some(p) = pictures.paragraph(asset, width, 500.) {
@@ -754,6 +761,30 @@ fn cell_items(items: Vec<Item<'_>>, frames: &[(std::ops::Range<usize>, u8)], tai
         cell = cell.add_paragraph(Paragraph::new());
     }
     (cell, any)
+}
+
+/// How far inside its column a table stands at its start and end, in twips.
+#[derive(Clone, Copy, Default)]
+struct Inset {
+    before: usize,
+    after: usize,
+}
+
+/// How far inside a column `width` wide the page sets table `t`
+/// ([`Layout::insets`]): whole ems, together under half the column.
+fn table_inset(t: &MediaTable, width: usize, layout: &Layout<'_>, styles: &Styles, field: Field, scale: f32) -> Option<Inset> {
+    let em = (styles.default_font() as f32 * scale * 10.).round() as usize;
+    let (before, after) = layout.insets(&plain_table(t), styles.column(field)).filter(|i| (i.0 + i.1) * em < width / 2)?;
+    Some(Inset { before: before * em, after: after * em })
+}
+
+/// Table `t` in a column `width` wide, and how far in it stands: a table
+/// the page sets inside its column starts and ends as many ems in.
+fn inset_table(t: &MediaTable, width: usize, layout: &Layout<'_>, pictures: &Pictures, styles: &Styles, field: Field, scale: f32) -> (Table, Inset) {
+    match table_inset(t, width, layout, styles, field, scale) {
+        Some(inset) => (table_in_canvas(t, width - inset.before - inset.after, layout, pictures, styles, field, scale).indent(inset.before as i32), inset),
+        None => (table_in_canvas(t, width, layout, pictures, styles, field, scale), Inset::default()),
+    }
 }
 
 fn cell_line(line: Vec<(String, bool)>, header: bool, prose: bool, layout: &Layout<'_>, styles: &Styles, field: Field, scale: f32) -> Paragraph {
@@ -835,49 +866,71 @@ fn framed_items(items: &[Item<'_>], styles: &Styles, field: Field) -> (Framed, F
 /// The dashed sides of a frame that runs on from the table before `p`, and
 /// its closing side under the `last` paragraph. Word draws a paragraph's
 /// borders around its text, so the left one is set as far out as the text
-/// stands in (up to the 31 points Word allows), on the edge the table's
-/// rows are dashed at.
-fn frame_tail(p: Paragraph, size: u8, last: bool) -> Paragraph {
+/// stands in from the table's edge (up to the 31 points Word allows), and
+/// the right one as far in as the table ends: both on the edges the table's
+/// rows are dashed at. `inset` tells how far in the table stands.
+fn frame_tail(p: Paragraph, size: u8, last: bool, inset: Inset) -> Paragraph {
     use docx_rs::{BorderType, ParagraphBorder, ParagraphBorderPosition as Side, ParagraphBorders, SpecialIndentType};
+    let mut p = p;
+    if inset.after > 0 {
+        let indent = p.property.indent.get_or_insert_with(|| docx_rs::Indent::new(None, None, None, None));
+        indent.end = Some(indent.end.unwrap_or(0) + inset.after as i32);
+    }
     let indent = p.property.indent.as_ref();
     let start = indent.and_then(|i| i.start).unwrap_or(0);
     let hanging = match indent.and_then(|i| i.special_indent) {
         Some(SpecialIndentType::Hanging(v)) => v,
         _ => 0,
     };
-    let out = ((start - hanging).max(0) as usize / 20).min(31);
+    let out = ((start - hanging - inset.before as i32).max(0) as usize / 20).min(31);
     let dashed = |side| ParagraphBorder::new(side).val(BorderType::Dashed).size(size as usize);
     let mut borders = ParagraphBorders::with_empty().set(dashed(Side::Left).space(out)).set(dashed(Side::Right));
     if last {
         borders = borders.set(dashed(Side::Bottom));
     }
-    let mut p = p;
     p.property = p.property.set_borders(borders);
     p
 }
 
+/// How far outside the table it holds the page draws a dashed frame, in
+/// twips (two points).
+const FRAME_GAP: usize = 40;
+
 /// A one-cell table with dashed sides around `items`: Word splits it at a
-/// page break as the source frame continues on the next page.
+/// page break as the source frame continues on the next page. A frame that
+/// opens with a table the page sets inside its column stands that far in
+/// itself, [`FRAME_GAP`] outside the table.
 fn block_frame(items: Vec<Item<'_>>, width: usize, size: u8, header: bool, prose: bool, layout: &Layout<'_>, pictures: &Pictures, styles: &Styles, field: Field, scale: f32) -> Table {
-    let inner = width.saturating_sub(SHINKYU_CELL_MARGINS);
-    let (cell, _) = cell_items(items, &[], &[], inner, header, prose, layout, pictures, styles, field, scale);
+    let inset = match items.first() {
+        Some(Item::Table(t)) => table_inset(t, width, layout, styles, field, scale).filter(|i| i.before >= FRAME_GAP),
+        _ => None,
+    };
+    let (outer, inner) = match inset {
+        Some(i) => (width - i.before - i.after + 2 * FRAME_GAP, width - i.before - i.after),
+        None => (width, width.saturating_sub(SHINKYU_CELL_MARGINS)),
+    };
+    let (cell, _) = cell_items(items, &[], &[], inset, inner, header, prose, layout, pictures, styles, field, scale);
     let dashed = |side| {
         docx_rs::TableCellBorder::new(side)
             .border_type(docx_rs::BorderType::Dashed)
             .size(size as usize)
     };
     use docx_rs::TableCellBorderPosition as Side;
-    let cell = cell.width(width, WidthType::Dxa).set_borders(
+    let cell = cell.width(outer, WidthType::Dxa).set_borders(
         docx_rs::TableCellBorders::with_empty()
             .set(dashed(Side::Top))
             .set(dashed(Side::Left))
             .set(dashed(Side::Bottom))
             .set(dashed(Side::Right)),
     );
-    Table::new(vec![TableRow::new(vec![cell])])
-        .set_grid(vec![width])
-        .width(width, WidthType::Dxa)
-        .layout(TableLayoutType::Fixed)
+    let table = Table::new(vec![TableRow::new(vec![cell])])
+        .set_grid(vec![outer])
+        .width(outer, WidthType::Dxa)
+        .layout(TableLayoutType::Fixed);
+    match inset {
+        Some(i) => table.indent((i.before - FRAME_GAP) as i32).margins(TableCellMargins::new().margin(0, FRAME_GAP, 0, FRAME_GAP)),
+        None => table,
+    }
 }
 
 /// 罫線の表（結合セル付き）を DOCX の表にする。
@@ -1121,7 +1174,7 @@ fn table_in_canvas(t:&MediaTable,width:usize,layout:&Layout<'_>,pictures:&Pictur
             row
         });
     }
-    let padding=layout.padding(&plain,width);
+    let padding = if plan.is_none() { layout.margin(&plain, width, &grid) } else { layout.padding(&plain, width) };
     let out=Table::new(rows)
         .set_grid(grid)
         .width(
@@ -2571,12 +2624,19 @@ mod tests {
                 }));
             }
             assert_eq!(t.rows[0][2].iter().map(|r|r.text.as_str()).collect::<String>(),"電気通信番号により識別する電気通信設備又は提供すべき電気通信役務の種類若しくは内容");
-            assert_eq!(layout.columns(t, 6718 - SHINKYU_CELL_MARGINS), vec![634, 1268, 1268, 3328]);
+            // The page's columns are 32, 64, 64 and 168pt and hold 3, 7, 7
+            // and 20 characters of 8pt; 6498 twips in those shares would
+            // leave the first 476 twips for its three characters.
+            assert_eq!(layout.columns(t, 6718 - SHINKYU_CELL_MARGINS), vec![625, 1265, 1265, 3343]);
         }
         let doc = xml(&write(&analysis).unwrap());
         assert!(doc.contains("w:orient=\"landscape\""));
-        assert!(doc.contains("<w:gridCol w:w=\"634\""));
-        assert!(doc.contains("<w:gridCol w:w=\"3328\""));
+        // Written without the source's fonts the table stands one
+        // character of the default size inside its column on both sides,
+        // in the printed shares (main wrote 634 and 3328 for the whole
+        // 6498): no fitted grid of 6078 leaves its cells a point and a half.
+        assert!(doc.contains("<w:gridCol w:w=\"593\""));
+        assert!(doc.contains("<w:gridCol w:w=\"3113\""));
         assert!(doc.contains("<w:vAlign w:val=\"center\""));
         let headers=doc.split("<w:tr>").skip(1).filter_map(|row|row.split_once("</w:tr>").map(|p|p.0)).filter(|row|row.contains("<w:tblHeader")).collect::<Vec<_>>();
         assert_eq!(headers.iter().map(|row|row.matches("w:vMerge w:val=\"restart\"").count()).sum::<usize>(),4);
@@ -3931,8 +3991,10 @@ mod tests {
         // Audit 4-b row 9 (pp.2-9): the tables of ⑴ and ⑵ start at 99.2pt
         // and tables 3 and 4 at 90.8pt in a column that starts at 75.1pt:
         // three and two characters in, on both sides of the comparison.
+        // The dashed frames around the tables of ⑴, ⑵ and 3 stand two
+        // points outside them (audit 5-b row 2) and carry the indent.
         let indents = |w: u32| doc.matches(&format!("<w:tblInd w:w=\"{w}\" w:type=\"dxa\" />")).count();
-        assert_eq!((indents(480), indents(320)), (4, 4));
+        assert_eq!((indents(440), indents(280), indents(320)), (4, 2, 2));
         assert_eq!(doc.matches("<w:tblInd ").count(), 8);
         // Audit 4-b row 8 (pp.5-9): the text of table 4 stands 4pt from its
         // rules like that of the other tables. One line of it opens with a
@@ -3943,8 +4005,13 @@ mod tests {
             .skip(1)
             .map(|m| m.split_once("<w:left w:w=\"").unwrap().1.split('"').next().unwrap().parse::<u32>().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(margins.len(), 8);
-        assert!(margins.iter().all(|m| (60..=80).contains(m)), "{margins:?}");
+        // The six frames keep two points; a table whose columns would lose
+        // a character of their lines with four points keeps what they
+        // leave; table 4 keeps the page's four points on both sides.
+        assert_eq!(margins.len(), 14);
+        assert_eq!(margins.iter().filter(|m| **m == 40).count(), 6, "{margins:?}");
+        assert!(margins.iter().all(|m| (30..=80).contains(m)), "{margins:?}");
+        assert_eq!(margins[12..], [72, 72], "{margins:?}");
     }
 
     #[test]
@@ -4102,21 +4169,29 @@ mod tests {
         // column rules 87pt, 128pt and 128pt apart (y 69.5, 156.5, 284.5,
         // 412.5 in the upper tier, the same widths in the lower one).
         let case13 = grids(include_bytes!("../../kanpo-parser/tests/data/workbook/case-13.pdf"));
-        assert_eq!(count(&case13, &[2157, 3173, 3174]), 3, "{case13:?}");
+        // Two of them stand one character inside the text on both sides
+        // (audit 5-b rows 4 and 5): the same shares of a narrower table.
+        assert_eq!(count(&case13, &[2157, 3173, 3174]) + count(&case13, &[2076, 3054, 3054]), 3, "{case13:?}");
         assert_eq!(count(&case13, &[2834, 2835, 2835]), 0, "{case13:?}");
         // The boxes quoted inside its amendment sentences (pp8, 20) draw
         // theirs 112pt and 143pt apart.
-        assert_eq!(count(&case13, &[3735, 4769]) + count(&case13, &[3718, 4786]), 6, "{case13:?}");
-        // The two boxes of p8 cut at the foot of the tier have no rule at
-        // the cut, and the cells of four other boxes give no one set of
-        // column bounds: these keep the equal split.
-        assert_eq!(count(&case13, &[4252, 4252]), 6, "{case13:?}");
+        // A box broken at the foot of its tier is as long as its two
+        // pieces (audit 5-c row 5): on p8 115.5pt before the break and
+        // 27.5pt after it, on p20 19.5pt and 92pt, on p12 two boxes of
+        // 104pt and 143pt.
+        assert_eq!(count(&case13, &[3735, 4769]) + count(&case13, &[3718, 4786]), 8, "{case13:?}");
+        assert_eq!(count(&case13, &[3581, 4923]), 2, "{case13:?}");
+        // The cells of two boxes of p8 give no one set of column bounds:
+        // these keep the equal split.
+        assert_eq!(count(&case13, &[4252, 4252]), 2, "{case13:?}");
         // Case 14 pp9, 10, 12: rules 71pt, 112pt and 152pt apart in four
         // tables, 79pt, 112pt and 144pt in the one of p10.
         let case14 = grids(include_bytes!("../../kanpo-parser/tests/data/workbook/case-14.pdf"));
+        // They stand two characters inside the text at their start and
+        // one at their end (8024 of 8504 twips), in the same shares.
         assert_eq!(
             case14,
-            [[1802, 2843, 3859], [1802, 2843, 3859], [2005, 2844, 3655], [1802, 2843, 3859], [1802, 2843, 3859]]
+            [[1701, 2682, 3641], [1701, 2682, 3641], [1892, 2683, 3449], [1701, 2682, 3641], [1701, 2682, 3641]]
         );
         // Audit 4-c row 3, case 15 pp31-34: the two tables inside the
         // comparison cell draw their rules 112pt and 216pt apart on every
@@ -4167,5 +4242,231 @@ mod tests {
         found.sort();
         assert_eq!(found, ["H[２]遮断剤", "H[２]遮断剤", "I[２]製剤、", "I[２]製剤、"]);
         assert!(!doc.contains("superscript"));
+    }
+
+    /// The tables of the converted document in document order: (width,
+    /// indent, cell margin, grid).
+    fn table_geometry(doc: &str) -> Vec<(usize, Option<usize>, Option<usize>, Vec<usize>)> {
+        let number = |s: &str, key: &str| s.split_once(key).map(|(_, v)| v.split('"').next().unwrap().parse::<usize>().unwrap());
+        doc.split("<w:tblPr>")
+            .skip(1)
+            .map(|t| {
+                let (properties, rest) = t.split_once("</w:tblPr>").unwrap();
+                let grid = rest.split_once("<w:tblGrid>").unwrap().1.split("</w:tblGrid>").next().unwrap();
+                (
+                    number(properties, "<w:tblW w:w=\"").unwrap(),
+                    number(properties, "<w:tblInd w:w=\""),
+                    properties.split_once("<w:tblCellMar>").and_then(|(_, m)| number(m, "<w:left w:w=\"")),
+                    grid.split("w:w=\"").skip(1).map(|w| w.split('"').next().unwrap().parse().unwrap()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tables_continued_onto_a_next_page_take_their_columns_from_the_rules_too() {
+        // Audit 5-b row 1, case 11 pp2-9: the tables of ⑴ and ⑵ draw their
+        // column rules at y 99.25, 171.25, 235.25, 291.25, 411.25 (23.1,
+        // 20.5, 17.9, 38.5%), table 3 改正後 at 91.25, 147.25, 243.25,
+        // 411.25, table 4 at 91.25, 203.25, 411.25 (35, 65%) on both
+        // sides. The parser bounds the fragments cut at a page between
+        // those rules and the dashed frame two points outside them.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf"), &[]).unwrap());
+        let tables = table_geometry(&doc);
+        let count = |grid: &[usize]| tables.iter().filter(|t| t.3 == grid).count();
+        // ⑴ and ⑵ 改正後 are twins: the same width and the same grid, with
+        // 8, 7, 6 and 14 characters to the line as on the page.
+        assert_eq!(count(&[1345, 1185, 1025, 2303]), 2, "{tables:?}");
+        assert_eq!(count(&[1044, 1690, 3284]), 1, "{tables:?}");
+        assert_eq!(count(&[2106, 3912]), 2, "{tables:?}");
+        for equal in [[1409, 1410, 1409, 1410].as_slice(), &[1449, 1450, 1449, 1450], &[1986, 1986, 1986], &[3009, 3009]] {
+            assert_eq!(count(equal), 0, "{tables:?}");
+        }
+        // The tables on the two sides of a comparison row are as wide.
+        let widths = tables.iter().filter(|t| t.3.len() > 1 && t.0 < 6718).map(|t| t.0).collect::<Vec<_>>();
+        assert_eq!(widths, [5858, 5858, 5858, 5858, 6018, 6018, 6018, 6018], "{tables:?}");
+        // 「（−）五〇デシベル」 has its 9 characters in a column of 14.
+        assert!((2303 - 2 * 31) / 160 >= 9);
+    }
+
+    #[test]
+    fn a_nested_table_holds_the_characters_the_page_sets_to_the_line_and_stands_inside_its_cell() {
+        // Audit 5-a rows 1 and 2, case 04 pp1-8: the 第３ table runs from
+        // x 83.25 to 411.25 in a column whose text runs from 75.25 to
+        // 419.25, one character in on both sides, with column rules at
+        // 115.25, 179.25 and 243.25 and lines of 3, 7, 7 and 20 characters.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-04.pdf"), &[]).unwrap());
+        let nested = table_geometry(&doc).into_iter().filter(|t| t.3.len() == 4).collect::<Vec<_>>();
+        assert_eq!(nested.len(), 2);
+        for (width, indent, margin, grid) in nested {
+            assert_eq!((width, indent), (6178, Some(160)));
+            assert_eq!(grid, [545, 1185, 1185, 3263]);
+            let margin = margin.unwrap();
+            for (column, characters) in grid.iter().zip([3, 7, 7, 20]) {
+                assert!((column - 2 * margin) / 160 >= characters, "{column} {margin} {characters}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dashed_frame_stands_as_far_in_as_the_table_it_opens_with() {
+        // Audit 5-b row 2, case 11 pp2-3: column text from 75.1pt, frame at
+        // 97.2pt, table at 99.2pt. The frame is indented three characters
+        // less two points, the table fills it, and the notes under the
+        // table start level with the table.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf"), &[]).unwrap());
+        let tables = table_geometry(&doc);
+        let frames = tables.iter().filter(|t| t.3.len() == 1).collect::<Vec<_>>();
+        assert_eq!(frames.iter().map(|t| (t.0, t.1, t.2)).collect::<Vec<_>>(), [
+            (5938, Some(440), Some(40)), (5938, Some(440), Some(40)), (5938, Some(440), Some(40)), (5938, Some(440), Some(40)),
+            (6098, Some(280), Some(40)), (6098, Some(280), Some(40)),
+        ]);
+        // The tables inside have no indent of their own and fill the frame.
+        for (at, t) in tables.iter().enumerate().filter(|(_, t)| t.3.len() == 1) {
+            let inner = &tables[at + 1];
+            assert_eq!((inner.0, inner.1), (t.0 - 80, None), "{tables:?}");
+        }
+        let note = doc.find(">注１　チャネル間隔が").unwrap();
+        let paragraph = &doc[doc[..note].rfind("<w:p ").unwrap()..note];
+        assert!(paragraph.contains("<w:ind w:left=\"320\" w:right=\"0\" w:hanging=\"320\" />"), "{paragraph}");
+    }
+
+    #[test]
+    fn the_frame_under_a_table_runs_on_at_the_table_s_edges() {
+        // Audit 5-b row 3, case 11 pp5-9, table 4 on both sides: the page
+        // draws one straight dashed line beside the framed rows and the 注
+        // (frame 88.5pt, table 91pt). The table is indented two characters
+        // and ends one before the column; the 注 starts two characters in,
+        // so its left border stands at its text and its right one a
+        // character in.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf"), &[]).unwrap());
+        for note in [">注　七一〇<", ">注　九<"] {
+            let at = doc.find(note).unwrap();
+            let p = &doc[doc[..at].rfind("<w:p ").unwrap()..at];
+            assert!(p.contains("<w:ind w:left=\"480\" w:right=\"160\" w:hanging=\"160\" />"), "{p}");
+            assert!(p.contains("<w:left w:val=\"dashed\" w:space=\"0\""), "{p}");
+            assert!(p.contains("<w:right w:val=\"dashed\" w:space=\"0\""), "{p}");
+        }
+        let framed = table_geometry(&doc).into_iter().filter(|t| t.3 == [2106, 3912]).map(|t| (t.0, t.1)).collect::<Vec<_>>();
+        assert_eq!(framed, [(6018, Some(320)), (6018, Some(320))]);
+    }
+
+    #[test]
+    fn tables_set_inside_their_text_are_indented_wherever_they_open() {
+        // Audit 5-b row 4, case 12 p1: the table in body text runs from
+        // 445.5 to 780.5pt where the text runs from 428.8 to 788.8pt: two
+        // characters in at the start and one at the end.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-12.pdf"), &[]).unwrap());
+        let tables = table_geometry(&doc).into_iter().map(|t| (t.0, t.1)).collect::<Vec<_>>();
+        assert_eq!(tables, [(8024, Some(320))]);
+        // Audit 5-b row 5, case 09 pp1-2: the 許容偏差 tables run from 83 to
+        // 411pt in a column from 75.1 to 419.1pt. Their header is set on
+        // the grid of the next page.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-09.pdf"), &[]).unwrap());
+        let nested = table_geometry(&doc).into_iter().filter(|t| t.3.len() >= 4 && t.0 < 6718).map(|t| (t.0, t.1)).collect::<Vec<_>>();
+        assert_eq!(nested, [(6178, Some(160)), (6178, Some(160))]);
+        // Audit 5-c row 4, case 15 pp32-34: both nested tables stand one
+        // character inside the cell rule; the second one's first row goes
+        // on over the page.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-15.pdf"), &[]).unwrap());
+        let nested = table_geometry(&doc).into_iter().filter(|t| t.0 < 4252).map(|t| (t.0, t.1)).collect::<Vec<_>>();
+        assert_eq!(nested, [(3712, Some(160)), (3712, Some(160))]);
+        // A box that follows other text on its line stands where that text
+        // ends, not inside its column (case 13 p8: the second box starts
+        // 21pt below the end of the first, broken over from the line before).
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-13.pdf"), &[]).unwrap());
+        assert!(table_geometry(&doc).iter().filter(|t| t.3.len() == 2).all(|t| t.1.is_none()));
+    }
+
+    #[test]
+    fn a_caption_set_in_the_middle_between_its_neighbours_lines_is_centred_in_a_cut_table_too() {
+        // Audit 5-b row 6, case 11 p2: 「三　周波数幅」 stands mid-height
+        // between the two lines of the captions beside it in ⑴ and in ⑵
+        // alike. The table of ⑵ goes on over the page with a cell merged
+        // over the break.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-11.pdf"), &[]).unwrap());
+        let cells = doc
+            .match_indices(">三　周波数幅<")
+            .map(|(at, _)| &doc[doc[..at].rfind("<w:tc>").unwrap()..at])
+            .collect::<Vec<_>>();
+        assert_eq!(cells.len(), 2);
+        assert!(cells.iter().all(|c| c.contains("<w:vAlign w:val=\"center\" />")), "{cells:?}");
+    }
+
+    #[test]
+    fn a_caption_that_fills_its_cell_is_set_as_the_captions_of_its_row_that_show_it() {
+        // Audit 5-c row 1, case 17 pp5, 10, 11: every caption of these
+        // tables starts at the top left of its cell; these fill theirs
+        // from edge to edge (2pt or 4pt on both sides, like the captions
+        // beside them that leave room after their lines).
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-17.pdf"), &[]).unwrap());
+        let captions = |label: &str| {
+            doc.match_indices(&format!(">{label}<"))
+                .map(|(at, _)| &doc[doc[..at].rfind("<w:tc>").unwrap()..at])
+                .filter(|c| c.contains("<w:keepLines />") && c.matches("<w:p ").count() == 1)
+                .collect::<Vec<_>>()
+        };
+        for (label, cells) in [
+            ("株主資本合計", 2),
+            ("その他有価証券評価差額金", 2),
+            ("評価・換算差額等合計", 1),
+            ("その他資本剰余金", 1),
+            ("為替換算調整勘定", 1),
+            ("退職給付に係る調整累計額", 1),
+            ("当期首残高", 1),
+            ("当期増加額", 1),
+            ("当期末残高", 1),
+            ("計上理由及び算定方法", 1),
+        ] {
+            let found = captions(label);
+            assert_eq!(found.len(), cells, "{label}");
+            assert!(found.iter().all(|c| c.contains("<w:jc w:val=\"left\" />")), "{label}: {found:?}");
+        }
+        // 「その他利益剰余金」 over two columns stands 4pt in where the
+        // captions of its row stand 2pt in: nothing shows it set from the
+        // start, and it stays in the middle.
+        let centred = captions("その他利益剰余金");
+        assert_eq!(centred.len(), 1);
+        assert!(centred[0].contains("<w:jc w:val=\"center\" />"), "{centred:?}");
+    }
+
+    #[test]
+    fn a_table_whose_header_is_set_on_the_grid_of_its_next_page_holds_its_printed_lines() {
+        // Case 09 pp2-3: the 許容偏差 tables on both sides of the comparison
+        // go on over the page, and their header takes the grid of the next
+        // page. The page prints lines of 12, 7, 7, 3 and 3 characters of 8pt
+        // in 改正後 (「第四十九条の二／十三の七におい」) and of 12, 15, 4
+        // and 4 in 改正前 (「第四十九条の二十三の七において」). Set one
+        // character inside the cell, the 改正前 table in the printed shares
+        // with Word's own margin held 10 and 13 in its first two columns.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/data/workbook/case-09.pdf"), &[]).unwrap());
+        let nested = table_geometry(&doc).into_iter().filter(|t| t.3.len() >= 4 && t.0 < 6718).collect::<Vec<_>>();
+        assert_eq!(nested.len(), 2, "{nested:?}");
+        for ((width, indent, margin, grid), printed) in nested.iter().zip([&[12, 7, 7, 3, 3][..], &[12, 15, 4, 4]]) {
+            assert_eq!((*width, *indent), (6178, Some(160)));
+            assert_eq!(grid.len(), printed.len());
+            let margin = margin.unwrap_or(108);
+            for (column, characters) in grid.iter().zip(printed) {
+                assert!((column - 2 * margin) / 160 >= *characters, "{grid:?} {margin} {printed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn columns_the_page_prints_alike_stay_alike_when_the_grid_is_fitted_to_the_lines() {
+        // 20260724g001660033: two statement tables print a caption column,
+        // nine amount columns 45pt wide and three 46pt wide. Fitted to the
+        // longest printed line of each column, the amount columns of a
+        // width keep one width: each takes the longest line of any of them.
+        // The cell margin is not cut below a point and a half.
+        let doc = xml(&crate::convert(include_bytes!("../../kanpo-parser/tests/archive/pages/20260724g00166/20260724g001660033.pdf"), &[]).unwrap());
+        let tables = table_geometry(&doc);
+        assert_eq!(tables.len(), 2, "{tables:?}");
+        for (_, _, margin, grid) in &tables {
+            assert_eq!(grid.len(), 14, "{grid:?}");
+            assert!(grid[2..11].iter().all(|w| *w == grid[2]), "{grid:?}");
+            assert!(grid[11..].iter().all(|w| w.abs_diff(grid[11]) <= 3), "{grid:?}");
+            assert!(margin.is_some_and(|m| m >= 30), "{margin:?}");
+        }
     }
 }
