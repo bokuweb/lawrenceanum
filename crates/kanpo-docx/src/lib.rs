@@ -28,6 +28,7 @@ pub(crate) mod painted;
 mod paragraph_gaps;
 mod spacing;
 mod table_seams;
+mod tabs;
 
 pub use images::{page_images, GrayImage, PageImage};
 pub use kanpo_parser::{OcrPage, OcrRegion};
