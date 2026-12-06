@@ -431,6 +431,12 @@ impl Styles {
             None => p,
         }
     }
+    /// How far before the end of the text area the right tab stop of the
+    /// paragraph about to be written stands ([`crate::indents::Indents::tab_stop`]).
+    pub fn tab_stop(&self, field: Field, size: usize) -> Option<usize> {
+        let position = self.fields[index(field)].as_ref()?.borrow().position;
+        self.indents.borrow().tab_stop(field, position, size)
+    }
     /// Readings to insert, keyed by field and source scalar position.
     pub fn set_insertions(&self, insertions: &[(Field, usize, String)]) {
         *self.insertions.borrow_mut() = insertions.iter().map(|(f, p, t)| ((index(*f), *p), t.clone())).collect();

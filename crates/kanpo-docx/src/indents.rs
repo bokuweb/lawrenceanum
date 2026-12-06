@@ -41,6 +41,17 @@ pub(crate) struct Indents {
     /// Per field: positions where a line's second part, set apart at the
     /// foot of its column, starts a Word paragraph of its own.
     splits: [std::collections::BTreeSet<usize>; 3],
+    /// Per field: start position of an original line whose second part is
+    /// set at the foot of its column ([`parts`], or a line or region of its
+    /// own the page sets in that line) → that part's position, how many em
+    /// before the end of the column it ends, the em the line needs in a Word
+    /// line (indent, characters, one em for the tab and that end) and its
+    /// type size in points.
+    pairs: [BTreeMap<usize, (usize, i32, usize, f32)>; 3],
+    /// Per field: start position of a line written as one Word paragraph,
+    /// its second part after a tab ([`Indents::split`]) → that part's
+    /// position and how many em before the end it ends.
+    tabbed: [BTreeMap<usize, (usize, i32)>; 3],
     /// Per field: start position of every bound measured line → its page,
     /// axis, center across the reading axis, and its column's top.
     origins: [BTreeMap<usize, (usize, usize, f32, f32)>; 3],
@@ -528,6 +539,67 @@ fn parts(page: &PageTrace, line: &Line, axis: usize) -> Option<(usize, Extent, E
     let (head, _) = extent(page, &line.words[..k], Some(axis)).filter(|e| e.1 == axis)?;
     let (tail, _) = extent(page, &line.words[k..], Some(axis)).filter(|e| e.1 == axis)?;
     Some((words[..k].iter().map(|w| w.1).sum(), head, tail))
+}
+
+/// Replace the blank before scalar `at` of `runs` (spaces, or the newline
+/// that ends the line before) with one tab: the text from `at` goes on in
+/// the Word paragraph before it, after a tab stop.
+fn join(runs: &mut [Inline], at: usize) {
+    let mut seen = 0;
+    // The blank written since the last character (run, byte offset,
+    // length) and where scalar `at` is written (run, byte offset).
+    let mut blank: Vec<(usize, usize, usize)> = vec![];
+    let mut here = None;
+    'runs: for (k, run) in runs.iter().enumerate() {
+        match run {
+            Inline::Text { text, .. } => {
+                for (i, c) in text.char_indices() {
+                    if c.is_whitespace() {
+                        blank.push((k, i, c.len_utf8()));
+                    } else if seen == at {
+                        here = Some((k, i));
+                        break 'runs;
+                    } else {
+                        blank.clear();
+                        seen += 1;
+                    }
+                }
+            }
+            Inline::Table { .. } | Inline::Image { .. } => {
+                seen += scalars(std::slice::from_ref(run));
+                blank.clear();
+                if seen > at {
+                    return;
+                }
+            }
+        }
+    }
+    let Some((k, i)) = here.filter(|_| at > 0) else { return };
+    // The tab goes right before the character, in its run.
+    if let Inline::Text { text, .. } = &mut runs[k] {
+        text.insert(i, '\t');
+    }
+    for &(k, i, len) in blank.iter().rev() {
+        if let Inline::Text { text, .. } = &mut runs[k] {
+            text.replace_range(i..i + len, "");
+        }
+    }
+}
+
+/// The scalars of `runs`, counted as [`paragraphs`] counts them.
+fn scalars(runs: &[Inline]) -> usize {
+    runs.iter()
+        .map(|r| match r {
+            Inline::Text { text, .. } => text.chars().filter(|c| !c.is_whitespace()).count(),
+            Inline::Table { table } => table.rows.iter().flatten().map(|cell| scalars(cell)).sum(),
+            Inline::Image { .. } => 0,
+        })
+        .sum()
+}
+
+/// Whether the `n` scalars at `position` are exactly one bound original line.
+fn single_line(lines: &BTreeMap<usize, Option<i32>>, position: usize, n: usize) -> bool {
+    lines.range(position..position + n).map(|(p, _)| *p).eq([position])
 }
 
 /// The runs that end a line, from each Word after its first to its end
@@ -1168,6 +1240,8 @@ impl Indents {
         // em step with their depth in half ems.
         let mut placed: Vec<Placed> = vec![];
         let mut steps: Vec<(Placed, i32)> = vec![];
+        // The type size in points of every measured line, by field.
+        let mut ems: [BTreeMap<usize, f32>; 3] = Default::default();
         for (ri, (r, (columns, column_tops, column_ends, tabled))) in bound.iter().zip(&plans).enumerate() {
             for (c, top) in column_tops {
                 out.frames.push((r.field, r.axis, *top, column_ends.get(c).copied()));
@@ -1192,6 +1266,7 @@ impl Indents {
                 if let (Some((_, _, _, cross)), Some(c)) = (l.extent, c) {
                     let origin = (r.page, r.axis, (cross[0] + cross[1]) / 2., column_tops[c]);
                     out.origins[r.field].insert(l.position, origin);
+                    ems[r.field].insert(l.position, l.extent.map_or(0., |e| e.2));
                 }
             }
             // How many em before the end of column `c` a line ending at `end`
@@ -1340,6 +1415,10 @@ impl Indents {
                             out.lines[r.field].insert(position + n, Some(second));
                             out.ends[r.field].insert(position + n, (gap, len - n));
                             out.splits[r.field].insert(position + n);
+                            if within[p - 1].0 == position {
+                                let need = (first + gap + 1) as usize + len;
+                                out.pairs[r.field].insert(position, (position + n, gap, need, head.2));
+                            }
                             continue;
                         }
                     }
@@ -1459,6 +1538,41 @@ impl Indents {
                     && (other.length - step.length).abs() >= 0.5 * step.em
             })
         };
+        // Two Word paragraphs of one original line each that the page sets
+        // in one line, read as two lines or regions: the first at an indent
+        // of the column, the second deeper than any provision and set
+        // against its end (a date at the head, the signer at the foot). They
+        // are paired as [`parts`] pairs the parts of one line.
+        {
+            let fi = index(Field::Paragraph);
+            for w in word_paragraphs[fi].windows(2) {
+                let [(a, n), (b, m)] = [w[0], w[1]];
+                let (Some(Some(first)), Some(Some(second)), Some(&(gap, len)), Some(oa), Some(ob), Some(&em)) = (
+                    out.lines[fi].get(&a),
+                    out.lines[fi].get(&b),
+                    out.ends[fi].get(&b),
+                    out.origins[fi].get(&a),
+                    out.origins[fi].get(&b),
+                    ems[fi].get(&a),
+                ) else {
+                    continue;
+                };
+                if a + n == b
+                    && single_line(&out.lines[fi], a, n)
+                    && single_line(&out.lines[fi], b, m)
+                    && len == m
+                    && *first <= MAX_LEVEL
+                    && *second > MAX_LEVEL
+                    && (0..=4).contains(&gap)
+                    && (oa.0, oa.1, oa.3) == (ob.0, ob.1, ob.3)
+                    && (oa.2 - ob.2).abs() <= 0.2 * em
+                    && ems[fi].get(&b).is_some_and(|e| (e - em).abs() <= 0.1)
+                    && out.ends[fi].get(&a).is_some_and(|e| e.0 - m as i32 - gap > SET_APART as i32)
+                {
+                    out.pairs[fi].insert(a, (b, gap, (first + gap + 1) as usize + n + m, em));
+                }
+            }
+        }
         let shown = steps.iter().map(|s| s.0).filter(together).collect::<Vec<_>>();
         for (step, half) in &steps {
             if shown.iter().any(|s| s.page == step.page && set(s, step)) {
@@ -1498,10 +1612,48 @@ impl Indents {
         self.centred.clone()
     }
 
-    /// Start a Word paragraph where an original line's second part, set
-    /// apart at the foot of its column, begins (see [`parts`]). The blank the
-    /// text holds between the two parts goes; no character is added.
-    pub(crate) fn split(&self, documents: &mut [Document]) {
+    /// Write an original line whose second part is set apart at the foot of
+    /// its column (see [`parts`]: a date at the head, the signer at the foot)
+    /// as the page sets it: one Word paragraph of the prose `width` twips
+    /// wide, the blank between the parts a tab, where the whole line fits a
+    /// Word line; otherwise, and in the columns of a comparison table, a
+    /// Word paragraph of its own starts where the second part begins. The
+    /// blank the text holds between the two parts goes; no character is
+    /// added.
+    pub(crate) fn split(&mut self, documents: &mut [Document], width: usize) {
+        let fi = index(Field::Paragraph);
+        for (&position, &(tail, gap, need, em)) in &self.pairs[fi] {
+            if need as f32 * em * 20. <= width as f32 {
+                self.splits[fi].remove(&tail);
+                self.lines[fi].remove(&tail);
+                self.ends[fi].remove(&tail);
+                self.tabbed[fi].insert(position, (tail, gap));
+            }
+        }
+        // The blank before each second part becomes a tab. A second part
+        // read as a block of its own moves to the end of the block before.
+        let tails = self.tabbed[fi].values().map(|t| t.0).collect::<std::collections::BTreeSet<_>>();
+        let mut position = 0;
+        for doc in documents.iter_mut() {
+            for bi in 0..doc.blocks.len() {
+                let after_paragraph = bi > 0 && matches!(doc.blocks[bi - 1], Block::Paragraph { .. });
+                let Block::Paragraph { runs } = &mut doc.blocks[bi] else { continue };
+                let start = position;
+                position += scalars(runs);
+                for &tail in tails.range(start..position).filter(|&&t| t > start) {
+                    join(runs, tail - start);
+                }
+                if after_paragraph && tails.contains(&start) {
+                    let moved = std::mem::take(runs);
+                    if let Block::Paragraph { runs } = &mut doc.blocks[bi - 1] {
+                        let before = scalars(runs);
+                        runs.push(Inline::Text { text: "\n".into(), underline: false });
+                        runs.extend(moved);
+                        join(runs, before);
+                    }
+                }
+            }
+        }
         for (fi, field) in [Field::Paragraph, Field::After, Field::Before].into_iter().enumerate() {
             let at = &self.splits[fi];
             if at.is_empty() {
@@ -1530,6 +1682,13 @@ impl Indents {
                 }
             }
         }
+    }
+
+    /// How far before the end of the text area, in twips of `size`
+    /// half-points, the right tab stop of the paragraph at `position` stands,
+    /// where [`Indents::split`] wrote it as one line with a tab.
+    pub(crate) fn tab_stop(&self, field: Field, position: usize, size: usize) -> Option<usize> {
+        self.tabbed[index(field)].get(&position).map(|&(_, gap)| gap as usize * size * 10)
     }
 
     /// Word indentation (left indent in twips, first-line adjustment) for the
