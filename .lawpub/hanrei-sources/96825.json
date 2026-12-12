@@ -1,0 +1,47 @@
+{
+  "kind": "hanrei",
+  "case_id": 96825,
+  "case": {
+    "case_id": 96825,
+    "case_number": "令和8(わ)87",
+    "case_name": "公職選挙法違反被告事件",
+    "judged_on": "令和8年5月27日",
+    "court": "津地方裁判所",
+    "judgment_type": "",
+    "result": "",
+    "reporter": "",
+    "lower_court": "",
+    "lower_case_number": "",
+    "lower_judged_on": "",
+    "holding": "",
+    "summary": "",
+    "referenced_laws": "",
+    "body_citations": [],
+    "body_text": "L?P?L?\n?\n????????\n?\n?\n????????\n?\n?\n?\n?\n\n\n\n\n\n\n\n\n?\n?\n\n\n\n?\n?\n???\n?????\n?\nL?Q?L?\n?\n?\n????????????????????????\n?",
+    "detail_url": "https://www.courts.go.jp/hanrei/96825/detail2/index.html",
+    "pdf_url": "https://www.courts.go.jp/assets/hanrei/hanrei-pdf-96825.pdf"
+  },
+  "laws": [],
+  "excerpts": [
+    {
+      "ref": "hanrei:96825#body",
+      "url": "https://www.courts.go.jp/assets/hanrei/hanrei-pdf-96825.pdf",
+      "text": "L?P?L?\n?\n????????\n?\n?\n????????\n?\n?\n?\n?\n\n\n\n\n\n\n\n\n?\n?\n\n\n\n?\n?\n???\n?????\n?\nL?Q?L?\n?\n?\n????????????????????????\n?",
+      "scope": "判決PDFの機械抽出本文。文字・読み順の誤りがあり得る"
+    }
+  ],
+  "has_case_text": true,
+  "scope": "判決PDFの機械抽出本文・判示事項・裁判要旨",
+  "captured_on": "2026-12-12",
+  "summary_format_version": 4,
+  "prompt_version": "hanrei-rag-v4",
+  "generation_model": "claude-sonnet-5-5",
+  "summary_input": {
+    "total_chars": 107,
+    "included_chars": 107,
+    "partial_refs": [],
+    "omitted_refs": [],
+    "selection": "資料ごとの文字数上限。長い資料は冒頭・中盤・末尾の離れた抜粋（末尾を多めに収録）"
+  },
+  "source_fingerprint": "ce8369de637e0f9fe36b12b5f544612bc431a8a95d462af1a61f2c16a29acecc"
+}

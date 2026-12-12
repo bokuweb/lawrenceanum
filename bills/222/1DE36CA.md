@@ -1,23 +1,23 @@
 ---
 type: "bill"
 title: "重要施設周辺及び国境離島等における土地等の利用状況の調査及び利用の規制等に関する法律の一部を改正する法律案"
-description: "重要施設の対象拡大や規制区域の指定等を定める改正案。2026-11-24に衆議院本会議で可決し参議院で受理"
+description: "閣法（第222回国会）: 2026-12-10 参議院 委員会で可決"
 resource: "https://www.shugiin.go.jp/internet/itdb_gian.nsf/html/gian/keika/1DE36CA.htm"
-timestamp: "2026-11-26T00:08:53Z"
-date: "2026-11-24"
+timestamp: "2026-12-12T00:09:32Z"
+date: "2026-12-10"
 session: 222
 bill_id: "1DE36CA"
 bill_type: "閣法"
 result: "可決"
-latest_date: "2026-11-24"
+latest_date: "2026-12-02"
 law_num_text: null
 laws: ["503AC0000000084"]
 votes: [{"house":"衆議院","side":"賛成","groups":["自由民主党・無所属の会","中道","日本維新の会","国民民主党・無所属クラブ","参政党","チームみらい","志士の会"]},{"house":"衆議院","side":"反対","groups":["日本共産党"]}]
 proposer_groups: []
-stages: [{"date":"2026-10-23","kind":"received","label":"衆議院で受理"},{"date":"2026-11-10","kind":"referred","label":"衆議院 内閣に付託"},{"date":"2026-11-20","kind":"committee","label":"衆議院 委員会で可決"},{"date":"2026-11-24","kind":"plenary","label":"衆議院 本会議で可決"},{"date":"2026-11-24","kind":"received","label":"参議院で受理"}]
+stages: [{"date":"2026-10-23","kind":"received","label":"衆議院で受理"},{"date":"2026-11-10","kind":"referred","label":"衆議院 内閣に付託"},{"date":"2026-11-20","kind":"committee","label":"衆議院 委員会で可決"},{"date":"2026-11-24","kind":"plenary","label":"衆議院 本会議で可決"},{"date":"2026-11-24","kind":"received","label":"参議院で受理"},{"date":"2026-12-02","kind":"referred","label":"参議院 内閣に付託"},{"date":"2026-12-10","kind":"committee","label":"参議院 委員会で可決"}]
 tags: []
 render_version: 3
-llm_latest_date: "2026-11-24"
+llm_latest_date: "2026-12-02"
 ---
 
 # 重要施設周辺及び国境離島等における土地等の利用状況の調査及び利用の規制等に関する法律の一部を改正する法律案
@@ -35,8 +35,10 @@ llm_latest_date: "2026-11-24"
 - 2026-11-10 衆議院の内閣に付託。
 - 2026-11-20 衆議院の委員会で可決。
 - 2026-11-24 衆議院本会議で可決（賛成: 自由民主党・無所属の会、中道、日本維新の会、国民民主党・無所属クラブ、参政党、チームみらい、志士の会／反対: 日本共産党）。同日、参議院で受理。
+- 2026-12-02 参議院の内閣委員会に付託。
+- 2026-12-10 参議院の委員会で可決。
 
-**結果**: 2026-11-24時点で衆議院を可決して参議院に送付された段階で、参議院での審議結果や成立・公布は収録資料に含まれていない。
+**結果**: 2026-12-10時点で参議院の委員会で可決された段階で、参議院本会議での議決・成立や公布は収録資料に含まれていない。
 
 [^1]: [gian:222/1DE36CA#reason](https://www.shugiin.go.jp/internet/itdb_gian.nsf/html/gian/honbun/houan/g22209018.htm) 「重要施設又は国境離島の機能を阻害する行為の用に供されることを未然に防止する重要性が増大している」
 [^2]: [gian:222/1DE36CA#reason](https://www.shugiin.go.jp/internet/itdb_gian.nsf/html/gian/honbun/houan/g22209018.htm) 「重要施設の対象の拡大並びに規制区域の指定、規制区域内にある土地等の所有権の移転の許可」
@@ -62,6 +64,8 @@ llm_latest_date: "2026-11-24"
 | 2026-11-20 | 衆議院 委員会で可決 |
 | 2026-11-24 | 衆議院 本会議で可決 |
 | 2026-11-24 | 参議院で受理 |
+| 2026-12-02 | 参議院 内閣に付託 |
+| 2026-12-10 | 参議院 委員会で可決 |
 
 ## 会派の賛否
 
