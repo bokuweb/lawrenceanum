@@ -1,9 +1,9 @@
 {
-  "date": "2026-12-17",
-  "since": "2026-11-02",
+  "date": "2026-12-18",
+  "since": "2026-11-03",
   "entries": {
     "kokkai:122104037X00220260826": "budget_pending",
-    "kokkai:122203815X00420261204": "completed",
+    "kokkai:122203815X00420261204": "budget_pending",
     "kokkai:122203895X00220261130": "budget_pending",
     "kokkai:122203968X00320261104": "budget_pending",
     "kokkai:122204024X00720261106": "budget_pending",
@@ -11,7 +11,7 @@
     "kokkai:122204024X00920261124": "budget_pending",
     "kokkai:122204024X01020261126": "budget_pending",
     "kokkai:122204024X01120261201": "budget_pending",
-    "kokkai:122204024X01220261211": "completed",
+    "kokkai:122204024X01220261211": "budget_pending",
     "kokkai:122204033X00520261111": "budget_pending",
     "kokkai:122204033X00620261120": "budget_pending",
     "kokkai:122204033X00720261204": "no_substantive_text",
@@ -32,12 +32,14 @@
     "kokkai:122204780X00120261124": "budget_pending",
     "kokkai:122205124X00420261111": "budget_pending",
     "kokkai:122205124X00520261201": "budget_pending",
-    "kokkai:122205124X00620261204": "completed",
+    "kokkai:122205124X00620261204": "budget_pending",
     "kokkai:122205206X00520261106": "budget_pending",
     "kokkai:122205253X00220261120": "budget_pending",
     "kokkai:122205253X00320261125": "budget_pending",
     "kokkai:122205254X00720261106": "budget_pending",
     "kokkai:122205254X00820261110": "budget_pending",
+    "kokkai:122205254X00920261124": "budget_pending",
+    "kokkai:122205254X01020261126": "completed",
     "kokkai:122205367X00320261106": "budget_pending",
     "kokkai:122205387X00220261119": "budget_pending",
     "kokkai:122205387X00320261124": "budget_pending",
@@ -56,7 +58,7 @@
     "kokkai:122214080X00320261112": "budget_pending",
     "kokkai:122214080X00420261117": "budget_pending",
     "kokkai:122214080X00520261119": "budget_pending",
-    "kokkai:122214080X00620261126": "budget_pending",
+    "kokkai:122214080X00620261126": "completed",
     "kokkai:122214080X00720261201": "summary_pending",
     "kokkai:122214260X00320261105": "budget_pending",
     "kokkai:122214260X00420261110": "budget_pending",
@@ -90,7 +92,8 @@
     "kokkai:122215392X00120261104": "budget_pending",
     "kokkai:122215392X00220261113": "budget_pending",
     "kokkai:122215392X00320261116": "budget_pending",
-    "shingikai:shingi04900001_00344": "budget_pending"
+    "shingikai:shingi04900001_00344": "budget_pending",
+    "shingikai:shingi06100001_00169": "completed"
   },
   "scope": "日付窓内の未完了会議・処理済み会議の原資料再取得と旧形式ページ。取得・要約件数に上限があり、窓外の現行形式ページ・未収集資料は集計外。source_unchanged は取得時点の比較結果、planned は完了ではない。"
 }
