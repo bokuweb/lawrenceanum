@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "corpus": "shingikai",
+  "id": "mhlw_shingi-idou_127786_20261216",
+  "date": "2026-12-16",
+  "title": "医道分科会 －",
+  "organization": "厚生労働省",
+  "committee": "医道分科会",
+  "url": "https://www.mhlw.go.jp/stf/newpage_78228.html",
+  "laws": [
+    {
+      "law_id": "335AC0000000105",
+      "title": "道路交通法"
+    },
+    {
+      "law_id": "335AC0000000145",
+      "title": "医薬品、医療機器等の品質、有効性及び安全性の確保等に関する法律"
+    },
+    {
+      "law_id": "411AC0000000136",
+      "title": "組織的な犯罪の処罰及び犯罪収益の規制等に関する法律"
+    },
+    {
+      "law_id": "411AC0100000052",
+      "title": "児童買春、児童ポルノに係る行為等の規制及び処罰並びに児童の保護等に関する法律"
+    }
+  ],
+  "speakers": []
+}
