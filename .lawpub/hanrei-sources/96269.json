@@ -198,7 +198,7 @@
   ],
   "has_case_text": true,
   "scope": "判決PDFの機械抽出本文・判示事項・裁判要旨",
-  "captured_on": "2026-12-17",
+  "captured_on": "2026-12-25",
   "summary_format_version": 4,
   "prompt_version": "hanrei-rag-v4",
   "generation_model": "claude-sonnet-5-5",
@@ -209,5 +209,5 @@
     "omitted_refs": [],
     "selection": "資料ごとの文字数上限。長い資料は冒頭・中盤・末尾の離れた抜粋（末尾を多めに収録）"
   },
-  "source_fingerprint": "76f1436f90623f31da26ad4f122ba0344fad818dd3ee1690f9cbca276a3125c5"
+  "source_fingerprint": "9e33221e3a992b4883bc742a2ad3aae40afbbd6731e2967bb6016a8cfe48e2c0"
 }
