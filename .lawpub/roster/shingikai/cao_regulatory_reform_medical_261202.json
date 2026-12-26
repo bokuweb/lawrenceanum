@@ -1,0 +1,145 @@
+{
+  "schema_version": 2,
+  "corpus": "shingikai",
+  "id": "cao_regulatory_reform_medical_261202",
+  "date": "2026-12-02",
+  "title": "医療・介護等 ワーキング・グループ 第１回",
+  "organization": "内閣府",
+  "committee": "医療・介護等 ワーキング・グループ",
+  "url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_02medical/261202/medical01_agenda.html",
+  "laws": [
+    {
+      "law_id": "323CO0000000326",
+      "title": "医療法施行令"
+    },
+    {
+      "law_id": "336M50000100002",
+      "title": "薬局等構造設備規則"
+    },
+    {
+      "law_id": "323AC0000000205",
+      "title": "医療法"
+    }
+  ],
+  "speakers": [
+    {
+      "name": "一般社団法人日本フランチャイズチェーン協会（荻原座長）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "一般社団法人日本プライマリ・ケア連合学会（前野理事長）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "中司大臣",
+      "role": "official",
+      "laws": []
+    },
+    {
+      "name": "伊藤座長",
+      "role": "member",
+      "laws": [
+        "323AC0000000205"
+      ],
+      "excerpt": "…体病院協議会から望月泉会長。公益社団法人全日本病院協会から 神野正博会長。社会医療法人祐愛会織田病院から織田良正院長にお越しいただいており ます。 3 そして、厚生労働省から、局長、審議官が他の公務により御出席が難しくなったこと から、吉田拓野医政局医療経営改革課長、そし…",
+      "excerpt_url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_02medical/261202/medical01_agenda.html"
+    },
+    {
+      "name": "佐々木専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "佐藤専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "公益社団法人全国自治体病院協議会（望月会長）",
+      "role": "member",
+      "laws": [
+        "323AC0000000205"
+      ],
+      "excerpt": "…健康管理の要として役割が期待される総合診療専門医の存在を明確にす るためにも、医療法上で制限されている総合診療科で標榜ができるようにすること、こ ういう要望書を出しております。 実際、右側が総合診療医の養成ということで、これは日本病院会、我々の全国自治体 病院協議会と全国国民健康保険診療施設協議会（国診協）、この３…",
+      "excerpt_url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_02medical/261202/medical01_agenda.html"
+    },
+    {
+      "name": "公益社団法人全日本病院協会（神野会長）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "厚生労働省（吉田課長）",
+      "role": "member",
+      "laws": [
+        "323AC0000000205"
+      ],
+      "excerpt": "…明していきたいと思いますけれども、まず資料の方、１枚おめくりい ただきますと、医療法における広告規制の基本的な考え方というものがございます。医 療法における広告があります。正に医療機関が患者さんを誘引するために国民が受動的 に得ることができる情報についての規制を課しているという考え方でございます。 …",
+      "excerpt_url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_02medical/261202/medical01_agenda.html"
+    },
+    {
+      "name": "厚生労働省（西平課長）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "大石専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "杉本委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "松尾専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "桜井専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "森下座長代理",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "武藤専門委員",
+      "role": "member",
+      "laws": [
+        "323AC0000000205"
+      ],
+      "excerpt": "今回、専門委員にならせていただきました医療法人社団鉄祐会の武藤と申します。あ りがとうございます。 ゼネラリストが重要であるとか、ドクターのキャリアパス上、必要であるとか、アイ デンティティ上、重要であるとか、患者さん、経営の目線で重要であるというのはもう 皆さんもおっしゃ…",
+      "excerpt_url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_02medical/261202/medical01_agenda.html"
+    },
+    {
+      "name": "社会医療法人祐愛会織田病院（織田院長/総合診療科部長）",
+      "role": "member",
+      "laws": [
+        "323AC0000000205"
+      ],
+      "excerpt_url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_02medical/261202/medical01_agenda.html"
+    },
+    {
+      "name": "紀伊専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "落合委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "高山専門委員",
+      "role": "member",
+      "laws": []
+    }
+  ]
+}

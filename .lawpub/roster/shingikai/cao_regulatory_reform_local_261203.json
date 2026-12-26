@@ -1,0 +1,236 @@
+{
+  "schema_version": 2,
+  "corpus": "shingikai",
+  "id": "cao_regulatory_reform_local_261203",
+  "date": "2026-12-03",
+  "title": "地域活性化 ワーキング・グループ 第１回",
+  "organization": "内閣府",
+  "committee": "地域活性化 ワーキング・グループ",
+  "url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_04local/261203/local01_agenda.html",
+  "laws": [
+    {
+      "law_id": "322AC0000000026",
+      "title": "学校教育法"
+    },
+    {
+      "law_id": "322AC0000000118",
+      "title": "災害救助法"
+    },
+    {
+      "law_id": "324AC0000000195",
+      "title": "土地改良法"
+    },
+    {
+      "law_id": "324AC0000000207",
+      "title": "社会教育法"
+    },
+    {
+      "law_id": "325AC0000000118",
+      "title": "図書館法"
+    },
+    {
+      "law_id": "325AC0000000201",
+      "title": "建築基準法"
+    },
+    {
+      "law_id": "326AC0000000045",
+      "title": "社会福祉法"
+    },
+    {
+      "law_id": "326AC0000000183",
+      "title": "道路運送法"
+    },
+    {
+      "law_id": "326AC0100000219",
+      "title": "土地収用法"
+    },
+    {
+      "law_id": "329AC0000000051",
+      "title": "ガス事業法"
+    },
+    {
+      "law_id": "332AC0000000106",
+      "title": "駐車場法"
+    },
+    {
+      "law_id": "333AC0000000079",
+      "title": "下水道法"
+    },
+    {
+      "law_id": "333AC0000000084",
+      "title": "工業用水道事業法"
+    },
+    {
+      "law_id": "339AC0000000170",
+      "title": "電気事業法"
+    },
+    {
+      "law_id": "343AC0000000098",
+      "title": "騒音規制法"
+    },
+    {
+      "law_id": "351AC0000000064",
+      "title": "振動規制法"
+    },
+    {
+      "law_id": "359AC0000000086",
+      "title": "電気通信事業法"
+    },
+    {
+      "law_id": "361AC0000000092",
+      "title": "鉄道事業法"
+    },
+    {
+      "law_id": "414AC0000000182",
+      "title": "独立行政法人水資源機構法"
+    },
+    {
+      "law_id": "417AC0000000100",
+      "title": "日本郵便株式会社法"
+    },
+    {
+      "law_id": "430AC0000000035",
+      "title": "森林経営管理法"
+    },
+    {
+      "law_id": "129AC0000000089",
+      "title": "民法"
+    },
+    {
+      "law_id": "132AC0000000048",
+      "title": "商法"
+    },
+    {
+      "law_id": "210AC0000000076",
+      "title": "軌道法"
+    },
+    {
+      "law_id": "323AC1000000186",
+      "title": "消防法"
+    },
+    {
+      "law_id": "324AC0000000193",
+      "title": "水防法"
+    },
+    {
+      "law_id": "325AC0000000218",
+      "title": "港湾法"
+    },
+    {
+      "law_id": "327AC1000000180",
+      "title": "道路法"
+    },
+    {
+      "law_id": "332AC0000000177",
+      "title": "水道法"
+    },
+    {
+      "law_id": "417AC0000000086",
+      "title": "会社法"
+    }
+  ],
+  "speakers": [
+    {
+      "name": "井上専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "原内閣府特命顧問",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "国土交通省（鳥海審議官）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "坪谷専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "大槌町（福島主任）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "札幌市（坂田課長）",
+      "role": "member",
+      "laws": [
+        "132AC0000000048"
+      ],
+      "excerpt": "…ております。都 市近郊林ゾーンで対策を進めていく上で課題となっているのが、原野商法などによる利 用価値の乏しい負の不動産の不在地主問題になります。こちらは南区藤野地区の地図で すけれども、このエリアは2019年７月末から８月中旬にかけて毎晩のようにヒグマが市 街地の家庭菜園に出没して大きな問題になった場所です。黄色…",
+      "excerpt_url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_04local/261203/local01_agenda.html"
+    },
+    {
+      "name": "林専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "林野庁（増山課長）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "永岡専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "法務省（伊賀参事官）",
+      "role": "member",
+      "laws": [
+        "129AC0000000089"
+      ],
+      "excerpt": "…民事局で参事官をしております、伊賀と申します。私から、所有者不明土地に 関する民法上の制度について御説明させていただきます。 次のページをお願いいたします。こちらの資料は、令和３年の民法改正により導入さ れ、令和５年に施行された所有者不明土地・建物管理制度に関するものでございます。 …",
+      "excerpt_url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_04local/261203/local01_agenda.html"
+    },
+    {
+      "name": "環境省（佐々木室長）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "由利本荘市（斎藤課長）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "石山委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "細川座長代理",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "落合座長",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "藤沢専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "須田専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "黒田参事官",
+      "role": "official",
+      "laws": [
+        "325AC0000000201"
+      ],
+      "excerpt": "…とされていることにより、自治体によっては農 業用施設ではなく一般の工場と同様に建築基準法を適用するものと誤解し、調整に時間 を要することがあるとの声がありました。 そのため、農林水産省は、太陽光型植物工場を設置する際、法令の適用や手続等を分 かりやすく解説するガイドブックの作成を進めており、建築基準法を所管する国土交通…",
+      "excerpt_url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_04local/261203/local01_agenda.html"
+    }
+  ]
+}
