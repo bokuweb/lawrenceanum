@@ -45042,9 +45042,37 @@
     97673,
     97704,
     97709,
-    97710
+    97710,
+    97726
   ],
   "pending": {
+    "90312": {
+      "first_seen": "2026-12-29",
+      "attempts": 1,
+      "status": "summary_incomplete",
+      "origin": "backfill",
+      "next_attempt": "2026-12-30",
+      "selection_reason": "shared_article",
+      "refresh": false
+    },
+    "90330": {
+      "first_seen": "2026-12-29",
+      "attempts": 1,
+      "status": "summary_incomplete",
+      "origin": "backfill",
+      "next_attempt": "2026-12-30",
+      "selection_reason": "shared_article",
+      "refresh": false
+    },
+    "90537": {
+      "first_seen": "2026-12-29",
+      "attempts": 1,
+      "status": "summary_incomplete",
+      "origin": "backfill",
+      "next_attempt": "2026-12-30",
+      "selection_reason": "shared_article",
+      "refresh": false
+    },
     "90988": {
       "first_seen": "2026-12-26",
       "attempts": 2,
@@ -45065,10 +45093,19 @@
     },
     "95982": {
       "first_seen": "2026-12-28",
+      "attempts": 2,
+      "status": "summary_incomplete",
+      "origin": "backfill",
+      "next_attempt": "2027-01-01",
+      "selection_reason": "corpus_cursor",
+      "refresh": false
+    },
+    "95990": {
+      "first_seen": "2026-12-29",
       "attempts": 1,
       "status": "summary_incomplete",
       "origin": "backfill",
-      "next_attempt": "2026-12-29",
+      "next_attempt": "2026-12-30",
       "selection_reason": "corpus_cursor",
       "refresh": false
     },
@@ -45306,33 +45343,6 @@
       "selection_reason": "",
       "refresh": false
     },
-    "97667": {
-      "first_seen": "2026-12-24",
-      "attempts": 0,
-      "status": "pending",
-      "origin": "",
-      "next_attempt": null,
-      "selection_reason": "",
-      "refresh": false
-    },
-    "97668": {
-      "first_seen": "2026-12-24",
-      "attempts": 0,
-      "status": "pending",
-      "origin": "",
-      "next_attempt": null,
-      "selection_reason": "",
-      "refresh": false
-    },
-    "97673": {
-      "first_seen": "2026-12-24",
-      "attempts": 0,
-      "status": "pending",
-      "origin": "",
-      "next_attempt": null,
-      "selection_reason": "",
-      "refresh": false
-    },
     "97704": {
       "first_seen": "2026-12-24",
       "attempts": 0,
@@ -45359,14 +45369,23 @@
       "next_attempt": null,
       "selection_reason": "",
       "refresh": false
+    },
+    "97726": {
+      "first_seen": "2026-12-29",
+      "attempts": 0,
+      "status": "pending",
+      "origin": "",
+      "next_attempt": null,
+      "selection_reason": "",
+      "refresh": false
     }
   },
-  "backfill_cursor": 96014,
+  "backfill_cursor": 95990,
   "daily": {
-    "date": "2026-12-28",
+    "date": "2026-12-29",
     "new_planned": 3,
     "backfill_planned": 20,
     "new_probes": 3,
-    "backfill_probes": 21
+    "backfill_probes": 20
   }
 }

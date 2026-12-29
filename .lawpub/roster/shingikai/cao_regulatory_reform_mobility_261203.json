@@ -1,0 +1,144 @@
+{
+  "schema_version": 2,
+  "corpus": "shingikai",
+  "id": "cao_regulatory_reform_mobility_261203",
+  "date": "2026-12-03",
+  "title": "自動運転・モビリティ サブワーキング・グループ 第１回",
+  "organization": "内閣府",
+  "committee": "自動運転・モビリティ サブワーキング・グループ",
+  "url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_05mobility/261203/mobility01_agenda.html",
+  "laws": [
+    {
+      "law_id": "326AC0000000183",
+      "title": "道路運送法"
+    },
+    {
+      "law_id": "326AC0000000185",
+      "title": "道路運送車両法"
+    },
+    {
+      "law_id": "335AC0000000105",
+      "title": "道路交通法"
+    }
+  ],
+  "speakers": [
+    {
+      "name": "Tesla",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "newmo",
+      "role": "member",
+      "laws": [
+        "326AC0000000183"
+      ],
+      "excerpt": "…す手段が限定されているということ が大きなチャレンジとなっております。この中で道路運送法の改正ということになると かなり足が長い議論になってしまってなかなか進まないというところが一方であると 思っております。 これをＮＲＳ（日本版ライドシェア）のときに行ったような運用という形なのか、も しくは副首都の枠組みの中で何か…",
+      "excerpt_url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_05mobility/261203/mobility01_agenda.html"
+    },
+    {
+      "name": "いすゞ自動車株式会社（興津部長）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "デジタル庁（佐野審議官）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "中司大臣",
+      "role": "official",
+      "laws": []
+    },
+    {
+      "name": "中室委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "事務局",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "伊藤専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "加藤専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "原内閣府特命顧問",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "国土交通省（大辻審議官）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "堀委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "宮木専門委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "森下委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "瀧委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "石山委員",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "細川座長代理",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "落合座長",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "警察庁（中嶋室長）",
+      "role": "member",
+      "laws": [
+        "335AC0000000105"
+      ],
+      "excerpt": "… 20 先ほど国土交通省様からもございましたが、警察庁としましても、既に道路交通法を 改正いたしておりまして、特定自動運行許可制度というものを設けております。したが いまして、2028（令和 10）年に自動運転の商業運行について何か差し障りがあるような ものはない、制度としては既に整っているという認識でございます。…",
+      "excerpt_url": "https://www8.cao.go.jp/kisei-kaikaku/kisei/meeting/wg/2611_05mobility/261203/mobility01_agenda.html"
+    },
+    {
+      "name": "静岡県",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "静岡県（鈴木知事）",
+      "role": "member",
+      "laws": []
+    },
+    {
+      "name": "須田専門委員",
+      "role": "member",
+      "laws": []
+    }
+  ]
+}
