@@ -2,65 +2,65 @@
   "version": 2,
   "corpora": {
     "procurement": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "failure",
       "last_success_at": "2026-12-28T21:13:09Z"
     },
     "proceedings": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "success",
-      "last_success_at": "2026-12-30T21:13:00Z"
+      "last_success_at": "2026-12-31T21:12:21Z"
     },
     "pubcomment": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "failure",
       "last_success_at": "2026-12-27T21:14:39Z"
     },
     "gian": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "success",
-      "last_success_at": "2026-12-30T21:13:00Z"
+      "last_success_at": "2026-12-31T21:12:21Z"
     },
     "tsutatsu": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "success",
-      "last_success_at": "2026-12-30T21:13:00Z"
+      "last_success_at": "2026-12-31T21:12:21Z"
     },
     "shingikai": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "success",
-      "last_success_at": "2026-12-30T21:13:00Z"
+      "last_success_at": "2026-12-31T21:12:21Z"
     },
     "budget": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "success",
-      "last_success_at": "2026-12-30T21:13:00Z"
+      "last_success_at": "2026-12-31T21:12:21Z"
     },
     "hanrei": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "success",
-      "last_success_at": "2026-12-30T21:13:00Z"
+      "last_success_at": "2026-12-31T21:12:21Z"
     },
     "shitsumon": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "success",
-      "last_success_at": "2026-12-30T21:13:00Z"
+      "last_success_at": "2026-12-31T21:12:21Z"
     },
     "guidance": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "success",
-      "last_success_at": "2026-12-30T21:13:00Z"
+      "last_success_at": "2026-12-31T21:12:21Z"
     },
     "jlt": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "success",
-      "last_success_at": "2026-12-30T21:13:00Z"
+      "last_success_at": "2026-12-31T21:12:21Z"
     },
     "treaties": {
-      "last_attempt_at": "2026-12-30T21:13:00Z",
+      "last_attempt_at": "2026-12-31T21:12:21Z",
       "status": "failure"
     }
   },
-  "updated_at": "2026-12-30T21:13:00Z",
+  "updated_at": "2026-12-31T21:12:21Z",
   "last_run_domains": "kokkai,pubcomment,procurement,gian,tsutatsu,shingikai,budget,hanrei,shitsumon,guidance,jlt,treaty"
 }
