@@ -1,6 +1,6 @@
 {
-  "date": "2026-12-29",
-  "since": "2026-11-14",
+  "date": "2026-12-31",
+  "since": "2026-11-16",
   "entries": {
     "kokkai:122104037X00220260826": "budget_pending",
     "kokkai:122203815X00420261204": "budget_pending",
@@ -39,7 +39,7 @@
     "kokkai:122205254X01220261211": "budget_pending",
     "kokkai:122205387X00220261119": "budget_pending",
     "kokkai:122205387X00320261124": "budget_pending",
-    "kokkai:122205387X00420261203": "budget_pending",
+    "kokkai:122205387X00420261203": "summary_pending",
     "kokkai:122213950X00520261119": "budget_pending",
     "kokkai:122213950X00620261126": "budget_pending",
     "kokkai:122213950X00720261201": "budget_pending",
@@ -76,7 +76,7 @@
     "shingikai:cao_regulatory_reform_local_261203": "budget_pending",
     "shingikai:cao_regulatory_reform_medical_261202": "budget_pending",
     "shingikai:cao_regulatory_reform_mobility_261203": "budget_pending",
-    "shingikai:cao_regulatory_reform_mobility_261207": "completed",
+    "shingikai:cao_regulatory_reform_mobility_261207": "budget_pending",
     "shingikai:mhlw_shingi-idou_127786_20261216": "budget_pending",
     "shingikai:shingi06100001_00169": "budget_pending"
   },
