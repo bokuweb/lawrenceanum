@@ -1,6 +1,6 @@
 {
-  "date": "2026-12-31",
-  "since": "2026-11-16",
+  "date": "2027-01-01",
+  "since": "2026-11-17",
   "entries": {
     "kokkai:122104037X00220260826": "budget_pending",
     "kokkai:122203815X00420261204": "budget_pending",
@@ -56,7 +56,6 @@
     "kokkai:122214080X00920261208": "summary_pending",
     "kokkai:122214080X01020261210": "budget_pending",
     "kokkai:122214103X00120261211": "budget_pending",
-    "kokkai:122214281X00120261116": "budget_pending",
     "kokkai:122214319X00320261201": "budget_pending",
     "kokkai:122214370X00320261119": "budget_pending",
     "kokkai:122214601X00520261208": "summary_pending",
@@ -68,7 +67,6 @@
     "kokkai:122215383X00320261118": "budget_pending",
     "kokkai:122215384X00420261204": "budget_pending",
     "kokkai:122215386X00320261120": "budget_pending",
-    "kokkai:122215392X00320261116": "budget_pending",
     "shingikai:cao_regulatory_reform_ai_261202": "budget_pending",
     "shingikai:cao_regulatory_reform_general_261127": "budget_pending",
     "shingikai:cao_regulatory_reform_human_261204": "budget_pending",
